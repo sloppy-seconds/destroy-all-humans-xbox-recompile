@@ -3727,6 +3727,48 @@ int arrays_writes_vec3_keys_allocate(GuestRange *out, int max)
     return array_allocate_writes(out, max, VEC3_KEY_BYTES);
 }
 
+/* 0x000CC060 (from 0x000CC410): room for the entries of a clip's track, which nothing plays yet: every
+ * word but an entry's first is set to 0. The block starts with the count, the entries follow it. */
+enum { TRACK_ENTRY_CLEARED = 8 };
+typedef struct { uint32_t unknown_0x00; uint32_t cleared[TRACK_ENTRY_CLEARED]; } NewTrackEntry;
+typedef struct { int32_t count; NewTrackEntry entry[]; } NewTrackEntries;
+_Static_assert(sizeof(NewTrackEntry) == 0x24, "NewTrackEntry layout");
+_Static_assert(offsetof(NewTrackEntries, entry) == 0x04, "NewTrackEntries layout");
+
+static void track_entries_allocate(uint32_t self, int32_t count)
+{
+    AllocatedArray *a = GUEST(AllocatedArray, self);
+    const uint32_t bytes = (uint32_t)count * (uint32_t)sizeof(NewTrackEntry) + (uint32_t)sizeof(NewTrackEntries);
+    const uint32_t block = guest_thiscall(HEAP_ALLOC_16_VA, bytes, 1, &bytes);
+    if (block) {
+        NewTrackEntries *entries = GUEST(NewTrackEntries, block);
+        entries->count = count;
+        for (int32_t i = 0; i < count; i++)
+            memset(entries->entry[i].cleared, 0, sizeof entries->entry[i].cleared);
+    }
+    a->block = block ? block + (uint32_t)offsetof(NewTrackEntries, entry) : 0;
+    a->count = count;
+}
+
+/* thiscall (count); ret 4; two saved registers; the one caller reads no result */
+void arrays_glue_track_entries_allocate(void)
+{
+    const uint32_t entry = g_esp, count = guest_arg(0);
+    g_esp = entry - 8u;
+    track_entries_allocate(g_ecx, (int32_t)count);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int arrays_writes_track_entries_allocate(GuestRange *out, int max)
+{
+    const int32_t count = (int32_t)guest_arg(0);
+    if (count < 0 || (uint32_t)count > READABLE_SNAP_BYTES / sizeof(NewTrackEntry))
+        return -1;                       /* more than the harness holds */
+    const int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(AllocatedArray));
+    return memory_alloc_16_object_writes(out, max, n, (uint32_t)count * (uint32_t)sizeof(NewTrackEntry) + (uint32_t)sizeof(NewTrackEntries));
+}
+
 /* 0x000E7C90: the same for 24-byte entries that start out linked to nothing: two indices
  * of -1 and a zero. The caller (0x000E7CF0) makes eight. Returns the block. */
 typedef struct {
@@ -4029,6 +4071,1257 @@ void arrays_glue_doomed_destroy(void)
     const uint32_t entry = g_esp;
     g_esp = entry - 4u;
     doomed_destroy();
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ---- the saved values' tables: an object (small.c, 0x00089840 gives it) keeps four arrays sorted by
+ * key from +0x3A4C on, each of a fixed capacity. ---- */
+typedef struct {
+    uint8_t  has_fixed_storage;  /* +0x00  the data is not a block of the heap */
+    uint8_t  unknown_0x01[3];
+    int32_t  count;              /* +0x04  SortedRecords, from here on */
+    int32_t  capacity;           /* +0x08 */
+    uint32_t data;               /* +0x0C */
+} RecordTable;
+_Static_assert(offsetof(RecordTable, count) == offsetof(SortedRecords, count), "RecordTable layout");
+_Static_assert(offsetof(RecordTable, data) == offsetof(SortedRecords, data), "RecordTable layout");
+typedef struct { uint32_t key, flag, value; } TableEntry12;    /* the flag's low byte only is ever set */
+_Static_assert(sizeof(TableEntry12) == sizeof(KeyedEntry12), "TableEntry12 size");
+enum { RECORD_TEXT_BYTES = 64 };
+typedef struct {
+    uint32_t key;
+    uint8_t  flag, unknown_0x05[3];
+    uint8_t  text[RECORD_TEXT_BYTES];
+} TextRecord;
+_Static_assert(sizeof(TextRecord) == sizeof(Record72), "TextRecord size");
+typedef struct {
+    uint8_t     unknown_0x0000[0x3A4C];
+    RecordTable flags;           /* +0x3A4C  KeyValuePair[]: a key and a flag */
+    RecordTable first;           /* +0x3A5C  TableEntry12[] */
+    RecordTable second;          /* +0x3A6C  TableEntry12[] */
+    RecordTable texts;           /* +0x3A7C  TextRecord[] */
+} ValueTables;
+_Static_assert(offsetof(ValueTables, first) == ENTRY12_ARRAY_OFFSET, "ValueTables layout");
+_Static_assert(offsetof(ValueTables, second) == ENTRY12_SECOND_ARRAY_OFFSET, "ValueTables layout");
+_Static_assert(offsetof(ValueTables, texts) == offsetof(RecordTableOwner, records), "ValueTables layout");
+#define SECOND_TABLE_FIND_VA  0x0008ADC0u    /* thiscall (key) -> the record or 0; this: the tables' owner */
+#define TEXT_TABLE_FIND_VA    0x0008AE20u
+#define SECOND_TABLE_ADD_VA   0x0008B190u    /* thiscall (the record by value); this: the table */
+#define TEXT_TABLE_ADD_VA     0x0008B1E0u
+
+/* how one table is searched and added to */
+typedef struct { uint32_t table, record_bytes, find, add; } RecordTableUse;
+static const RecordTableUse k_second_table =
+    { (uint32_t)offsetof(ValueTables, second), sizeof(TableEntry12), SECOND_TABLE_FIND_VA, SECOND_TABLE_ADD_VA };
+static const RecordTableUse k_text_table =
+    { (uint32_t)offsetof(ValueTables, texts), sizeof(TextRecord), TEXT_TABLE_FIND_VA, TEXT_TABLE_ADD_VA };
+
+/* 0x0008B2D0 (the second table) and 0x0008B340 (the texts): store a record: over the one with its key, or
+ * as a new one. False when it would be new and the table is full. */
+static bool table_record_store(uint32_t owner, const RecordTableUse *use, uint32_t record_va)
+{
+    const RecordTable *table = GUEST(const RecordTable, owner + use->table);
+    uint32_t record[sizeof(TextRecord) / sizeof(uint32_t)];
+    const uint32_t key = *GUEST(const uint32_t, record_va);
+    const uint32_t there = guest_thiscall(use->find, owner, 1, &key);
+    if (!there && table->count == table->capacity)
+        return false;
+    memcpy(record, GUEST(const uint8_t, record_va), use->record_bytes);
+    if (there)
+        memcpy(GUEST(uint8_t, there), record, use->record_bytes);
+    else
+        guest_thiscall(use->add, owner + use->table, use->record_bytes / (uint32_t)sizeof(uint32_t), record);
+    return true;
+}
+
+/* both: thiscall, one argument (the record's address), ret 4; al; two saved registers here, three below */
+void arrays_glue_second_table_store(void)
+{
+    const uint32_t entry = g_esp, record = guest_arg(0);
+    g_esp = entry - 8u;
+    const bool stored = table_record_store(g_ecx, &k_second_table, record);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (stored ? 1u : 0u);
+    guest_return(4);
+}
+
+void arrays_glue_text_table_store(void)
+{
+    const uint32_t entry = g_esp, record = guest_arg(0);
+    g_esp = entry - 12u;
+    const bool stored = table_record_store(g_ecx, &k_text_table, record);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (stored ? 1u : 0u);
+    guest_return(4);
+}
+
+/* the record with the key, or what adding one writes */
+static int table_record_store_writes(GuestRange *out, int max, const RecordTableUse *use)
+{
+    const uint32_t table_va = g_ecx + use->table, key = *GUEST(const uint32_t, guest_arg(0));
+    const RecordTable *table = GUEST(const RecordTable, table_va);
+    const SortedRecords *records = GUEST(const SortedRecords, table_va);
+    uint32_t place;
+    if (!sorted_records_insertion(records, use->record_bytes, key, &place))
+        return add_write_range(out, max, 0, place, use->record_bytes);
+    if (table->count == table->capacity)
+        return 0;
+    return sorted_records_add_ranges(out, max, table_va, use->record_bytes, key);
+}
+
+int arrays_writes_second_table_store(GuestRange *out, int max) { return table_record_store_writes(out, max, &k_second_table); }
+int arrays_writes_text_table_store(GuestRange *out, int max)   { return table_record_store_writes(out, max, &k_text_table); }
+
+/* 0x0008B090: take the text with a key out of the tables; nothing when there is none. The original makes a
+ * whole default record around the key, and a copy of it, to search with; only the key is read. */
+#define TEXT_RECORD_FIND_VA  0x0008A620u     /* thiscall (where the place goes, the key's address) */
+#define TEXT_RECORD_ERASE_VA 0x0008A730u     /* thiscall (from, to) */
+#define TEXT_COPY_VA         0x000D52A0u     /* registers: to, from; (bytes) */
+#define DEFAULT_TEXT_VA      0x00226E4Cu     /* "" */
+typedef struct { uint32_t place; TextRecord made, search; } TextEraseFrame;
+_Static_assert(sizeof(TextEraseFrame) == 0x94, "TextEraseFrame size");
+
+static void text_record_default(TextRecord *record, uint32_t record_va, uint32_t key)
+{
+    const uint32_t bytes = RECORD_TEXT_BYTES;
+    record->key = key;
+    record->flag = 1;
+    guest_call(TEXT_COPY_VA, record_va + (uint32_t)offsetof(TextRecord, text), DEFAULT_TEXT_VA, 1, &bytes);
+}
+
+static uint32_t text_records_end(const RecordTable *texts)
+{
+    return texts->data + (uint32_t)texts->count * (uint32_t)sizeof(TextRecord);
+}
+
+static void text_table_remove(uint32_t owner, uint32_t key, uint32_t frame_va)
+{
+    TextEraseFrame *f = GUEST(TextEraseFrame, frame_va);
+    const uint32_t texts_va = owner + (uint32_t)offsetof(ValueTables, texts);
+    const uint32_t find[2] = { frame_va, frame_va + (uint32_t)offsetof(TextEraseFrame, search) };
+    text_record_default(&f->made, frame_va + (uint32_t)offsetof(TextEraseFrame, made), key);
+    f->search = f->made;
+    guest_thiscall(TEXT_RECORD_FIND_VA, texts_va, 2, find);
+    if (f->place != text_records_end(GUEST(const RecordTable, texts_va))) {
+        const uint32_t erase[2] = { f->place, f->place + (uint32_t)sizeof(TextRecord) };
+        guest_thiscall(TEXT_RECORD_ERASE_VA, texts_va, 2, erase);
+    }
+}
+
+/* thiscall, one argument, ret 4; the locals, then three saved registers; no result */
+void arrays_glue_text_table_remove(void)
+{
+    const uint32_t entry = g_esp, key = guest_arg(0);
+    const uint32_t frame = entry - (uint32_t)sizeof(TextEraseFrame);
+    g_esp = frame - 12u;
+    text_table_remove(g_ecx, key, frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the count, and the records after the one that goes, which move down */
+int arrays_writes_text_table_remove(GuestRange *out, int max)
+{
+    const uint32_t texts_va = g_ecx + (uint32_t)offsetof(ValueTables, texts), bytes = (uint32_t)sizeof(TextRecord);
+    const SortedRecords *records = GUEST(const SortedRecords, texts_va);
+    const uint32_t end = sorted_records_end(records, bytes);
+    uint32_t place;
+    const int n = add_write_range(out, max, 0, texts_va + (uint32_t)offsetof(RecordTable, count), sizeof(int32_t));
+    if (sorted_records_insertion(records, bytes, guest_arg(0), &place))
+        return n;
+    return add_write_range(out, max, n, place, end - place - bytes);
+}
+
+/* 0x0008B440: empty the four tables, the last one first, and give back the storage of those that have a
+ * block of their own. */
+#define PAIR_TABLE_ERASE_VA    0x0001E770u   /* thiscall (from, to), the next too */
+#define ENTRY12_TABLE_ERASE_VA 0x0008A690u
+enum { VALUE_TABLES = 4 };
+static const struct { uint32_t table, record_bytes, erase; } k_table_erasers[VALUE_TABLES] = {
+    { (uint32_t)offsetof(ValueTables, texts),  sizeof(TextRecord),   TEXT_RECORD_ERASE_VA },
+    { (uint32_t)offsetof(ValueTables, second), sizeof(TableEntry12), ENTRY12_TABLE_ERASE_VA },
+    { (uint32_t)offsetof(ValueTables, first),  sizeof(TableEntry12), ENTRY12_TABLE_ERASE_VA },
+    { (uint32_t)offsetof(ValueTables, flags),  sizeof(KeyValuePair), PAIR_TABLE_ERASE_VA },
+};
+
+static void value_tables_destroy(uint32_t owner)
+{
+    for (int i = 0; i < VALUE_TABLES; i++) {
+        const uint32_t table_va = owner + k_table_erasers[i].table;
+        const RecordTable *table = GUEST(const RecordTable, table_va);
+        const uint32_t all[2] = { table->data, table->data + (uint32_t)table->count * k_table_erasers[i].record_bytes };
+        guest_thiscall(k_table_erasers[i].erase, table_va, 2, all);
+        if (!table->has_fixed_storage)
+            game_free(table->data);
+    }
+}
+
+/* thiscall, plain ret, two saved registers; no result */
+void arrays_glue_value_tables_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    value_tables_destroy(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the four counts (no record moves: every erase runs to the end) and the frees, worked out together */
+int memory_free_many_writes(GuestRange *out, int max, int n, const uint32_t *blocks, int count);
+int arrays_writes_value_tables_destroy(GuestRange *out, int max)
+{
+    uint32_t blocks[VALUE_TABLES];
+    int n = 0, count = 0;
+    for (int i = 0; i < VALUE_TABLES; i++) {
+        const uint32_t table_va = g_ecx + k_table_erasers[i].table;
+        n = add_write_range(out, max, n, table_va + (uint32_t)offsetof(RecordTable, count), sizeof(int32_t));
+        if (!GUEST(const RecordTable, table_va)->has_fixed_storage)
+            blocks[count++] = GUEST(const RecordTable, table_va)->data;
+    }
+    return count ? memory_free_many_writes(out, max, n, blocks, count) : n;
+}
+
+/* 0x0008B530: fill the four tables from a saved game's block. Each part is a count and its records:
+ *   the flags: a key; the first table: a key and a value; the second: a key and a value;
+ *   the texts: a key, a length in a byte and the text.
+ * A record whose key is there already is overwritten (a flag is left); a new one is dropped when the table
+ * is full. A record that cannot be read is passed over, and the next is tried. */
+#define SAVED_READ_VA            0x0008C120u   /* thiscall (to, bytes) -> bool */
+#define FLAG_TABLE_ADD_VA        0x0008B120u   /* thiscall (key, flag) */
+#define FIRST_TABLE_STORE_VA     0x0008B260u   /* thiscall (the record's address); this: the owner */
+#define ENTRY12_FIND_VA          0x0008A5B0u   /* thiscall (where the place goes, the record) */
+#define ENTRY12_LOWER_BOUND_VA   0x0008A850u   /* the same: where it belongs */
+#define ENTRY12_INSERT_VA        0x0008AE80u   /* thiscall (where the place goes, place, the record) */
+#define TEXT_LOWER_BOUND_VA      0x0008A8E0u   /* as for the entries */
+#define TEXT_OPEN_GAP_VA         0x0008A970u   /* thiscall (to, from) */
+
+/* The original's locals, in its own places: the unset bytes beside a flag end up in the tables (kept). */
+typedef struct {
+    uint8_t      unknown_0x00[0x0C];
+    int32_t      count;              /* +0x0C */
+    uint8_t      unknown_0x10[3];
+    uint8_t      length;             /* +0x13 */
+    uint32_t     key;                /* +0x14 */
+    uint32_t     place_or_key;       /* +0x18 */
+    uint32_t     value_or_place;     /* +0x1C */
+    uint32_t     found;              /* +0x20 */
+    uint32_t     word;               /* +0x24  the first table's value, the second's key */
+    uint32_t     owner;              /* +0x28 */
+    TableEntry12 entry;              /* +0x2C */
+    uint32_t     inserted;           /* +0x38 */
+    uint32_t     flag;               /* +0x3C */
+    TableEntry12 search;             /* +0x40 */
+    TableEntry12 given;              /* +0x4C  of the second table: only its flag is kept here */
+    TextRecord   text;               /* +0x58 */
+    TextRecord   text_new;           /* +0xA0 */
+    TextRecord   text_search;        /* +0xE8 */
+    uint8_t      characters[0x40];   /* +0x130 */
+} TableLoadFrame;
+_Static_assert(offsetof(TableLoadFrame, count) == 0x0C, "TableLoadFrame layout");
+_Static_assert(offsetof(TableLoadFrame, length) == 0x13, "TableLoadFrame layout");
+_Static_assert(offsetof(TableLoadFrame, entry) == 0x2C, "TableLoadFrame layout");
+_Static_assert(offsetof(TableLoadFrame, search) == 0x40, "TableLoadFrame layout");
+_Static_assert(offsetof(TableLoadFrame, text) == 0x58, "TableLoadFrame layout");
+_Static_assert(offsetof(TableLoadFrame, text_search) == 0xE8, "TableLoadFrame layout");
+_Static_assert(offsetof(TableLoadFrame, characters) == 0x130, "TableLoadFrame layout");
+_Static_assert(sizeof(TableLoadFrame) == 0x170, "TableLoadFrame size");
+#define FLAG_SET(word) (*(uint8_t *)&(word) = 1)     /* the other three bytes stay as they are */
+
+typedef struct { uint32_t saved, owner, frame_va; TableLoadFrame *f; } TableLoad;
+
+static uint32_t load_local(const TableLoad *l, size_t local) { return l->frame_va + (uint32_t)local; }
+
+static bool load_read(const TableLoad *l, size_t local, uint32_t bytes)
+{
+    const uint32_t arguments[2] = { load_local(l, local), bytes };
+    return (uint8_t)guest_thiscall(SAVED_READ_VA, l->saved, 2, arguments) != 0;
+}
+
+/* the call that takes two of the locals by address */
+static void load_search(const TableLoad *l, uint32_t routine, uint32_t table, size_t place, size_t record)
+{
+    const uint32_t arguments[2] = { load_local(l, place), load_local(l, record) };
+    guest_thiscall(routine, table, 2, arguments);
+}
+
+static void load_flags(const TableLoad *l)
+{
+    const uint32_t table_va = l->owner + (uint32_t)offsetof(ValueTables, flags);
+    const RecordTable *table = GUEST(const RecordTable, table_va);
+    if (!load_read(l, offsetof(TableLoadFrame, count), sizeof(int32_t)))
+        return;
+    for (int32_t i = 0; i < l->f->count; i++) {
+        if (!load_read(l, offsetof(TableLoadFrame, key), sizeof(uint32_t)))
+            continue;
+        FLAG_SET(l->f->flag);
+        const uint32_t pair[2] = { l->f->key, l->f->flag };
+        if (table->count != table->capacity)
+            guest_thiscall(FLAG_TABLE_ADD_VA, table_va, 2, pair);
+    }
+}
+
+static void load_first_table(const TableLoad *l)
+{
+    const uint32_t record = load_local(l, offsetof(TableLoadFrame, entry));
+    if (!load_read(l, offsetof(TableLoadFrame, count), sizeof(int32_t)))
+        return;
+    for (int32_t i = 0; i < l->f->count; i++) {
+        if (!load_read(l, offsetof(TableLoadFrame, key), sizeof(uint32_t))
+            || !load_read(l, offsetof(TableLoadFrame, word), sizeof(uint32_t)))
+            continue;
+        l->f->entry.value = l->f->word;
+        l->f->entry.key = l->f->key;
+        FLAG_SET(l->f->entry.flag);
+        guest_thiscall(FIRST_TABLE_STORE_VA, l->owner, 1, &record);
+    }
+}
+
+static uint32_t entries12_end(const RecordTable *t) { return t->data + (uint32_t)t->count * (uint32_t)sizeof(TableEntry12); }
+
+/* put l->f->entry in, unless its key is there */
+static void load_entry_insert(const TableLoad *l, uint32_t table_va)
+{
+    const RecordTable *table = GUEST(const RecordTable, table_va);
+    load_search(l, ENTRY12_LOWER_BOUND_VA, table_va, offsetof(TableLoadFrame, place_or_key), offsetof(TableLoadFrame, entry));
+    const uint32_t place = l->f->place_or_key;
+    if (place != entries12_end(table) && l->f->entry.key >= *GUEST(const uint32_t, place))
+        return;
+    const uint32_t insert[3] = { load_local(l, offsetof(TableLoadFrame, inserted)), place,
+                                 load_local(l, offsetof(TableLoadFrame, entry)) };
+    guest_thiscall(ENTRY12_INSERT_VA, table_va, 3, insert);
+}
+
+static void load_second_entry(const TableLoad *l)
+{
+    TableLoadFrame *f = l->f;
+    const uint32_t table_va = f->owner + (uint32_t)offsetof(ValueTables, second);
+    const RecordTable *table = GUEST(const RecordTable, table_va);
+    const uint32_t key = f->word, value = f->value_or_place;
+    FLAG_SET(f->given.flag);
+    f->search.key = key;
+    FLAG_SET(f->search.flag);
+    f->search.value = 0;
+    load_search(l, ENTRY12_FIND_VA, table_va, offsetof(TableLoadFrame, found), offsetof(TableLoadFrame, search));
+    const TableEntry12 entry = { key, f->given.flag, value };
+    if (f->found != entries12_end(table) && f->found) {
+        *GUEST(TableEntry12, f->found) = entry;
+    } else if (table->count != table->capacity) {
+        f->entry = entry;
+        load_entry_insert(l, table_va);
+    }
+}
+
+static void load_second_table(const TableLoad *l)
+{
+    if (!load_read(l, offsetof(TableLoadFrame, key), sizeof(int32_t)))
+        return;
+    l->f->count = 0;                 /* the two change places here: this one goes up */
+    for (; l->f->count < (int32_t)l->f->key; l->f->count++)
+        if (load_read(l, offsetof(TableLoadFrame, word), sizeof(uint32_t))
+            && load_read(l, offsetof(TableLoadFrame, value_or_place), sizeof(uint32_t)))
+            load_second_entry(l);
+}
+
+/* put l->f->text_new in, unless its key is there */
+static void load_text_insert(const TableLoad *l, uint32_t table_va)
+{
+    const RecordTable *table = GUEST(const RecordTable, table_va);
+    const int32_t bytes = (int32_t)sizeof(TextRecord);
+    load_search(l, TEXT_LOWER_BOUND_VA, table_va, offsetof(TableLoadFrame, value_or_place), offsetof(TableLoadFrame, text_new));
+    const uint32_t place = l->f->value_or_place;
+    if (place != text_records_end(table) && l->f->text_new.key >= *GUEST(const uint32_t, place))
+        return;
+    const int32_t index = (int32_t)(place - table->data) / bytes;
+    const uint32_t gap[2] = { place + (uint32_t)bytes, place };
+    guest_thiscall(TEXT_OPEN_GAP_VA, table_va, 2, gap);
+    const uint32_t opened = table->data + (uint32_t)index * (uint32_t)bytes;
+    if (opened)
+        *GUEST(TextRecord, opened) = l->f->text_new;
+}
+
+static void load_text(const TableLoad *l)
+{
+    TableLoadFrame *f = l->f;
+    const uint32_t table_va = f->owner + (uint32_t)offsetof(ValueTables, texts), bytes = RECORD_TEXT_BYTES;
+    const RecordTable *table = GUEST(const RecordTable, table_va);
+    const uint32_t characters = load_local(l, offsetof(TableLoadFrame, characters));
+    f->text.key = f->place_or_key;
+    *GUEST(uint8_t, characters + f->length) = 0;
+    f->text.flag = 1;
+    guest_call(TEXT_COPY_VA, load_local(l, offsetof(TableLoadFrame, text) + offsetof(TextRecord, text)), characters, 1, &bytes);
+    text_record_default(&f->text_search, load_local(l, offsetof(TableLoadFrame, text_search)), f->text.key);
+    load_search(l, TEXT_RECORD_FIND_VA, table_va, offsetof(TableLoadFrame, found), offsetof(TableLoadFrame, text_search));
+    if (f->found != text_records_end(table) && f->found) {
+        *GUEST(TextRecord, f->found) = f->text;
+    } else if (table->count != table->capacity) {
+        f->text_new = f->text;
+        load_text_insert(l, table_va);
+    }
+}
+
+static void load_texts(const TableLoad *l)
+{
+    if (!load_read(l, offsetof(TableLoadFrame, count), sizeof(int32_t)))
+        return;
+    l->f->key = 0;                   /* counts up */
+    for (; (int32_t)l->f->key < l->f->count; l->f->key++)
+        if (load_read(l, offsetof(TableLoadFrame, place_or_key), sizeof(uint32_t))
+            && load_read(l, offsetof(TableLoadFrame, length), 1)
+            && load_read(l, offsetof(TableLoadFrame, characters), l->f->length))
+            load_text(l);
+}
+
+static void value_tables_load(uint32_t owner, uint32_t saved, uint32_t frame_va)
+{
+    const TableLoad load = { saved, owner, frame_va, GUEST(TableLoadFrame, frame_va) };
+    load.f->owner = owner;
+    load_flags(&load);
+    load_first_table(&load);
+    load_second_table(&load);
+    load_texts(&load);
+}
+
+/* thiscall, one argument, ret 4; the frame pointer is pushed, then the locals on a multiple of 8, three
+ * saved registers (the frame's first 12 bytes here) below them; no result */
+void arrays_glue_value_tables_load(void)
+{
+    const uint32_t entry = g_esp, saved = guest_arg(0);
+    const uint32_t frame = ((entry - 4u) & ~7u) - (uint32_t)sizeof(TableLoadFrame);
+    g_esp = frame;
+    value_tables_load(g_ecx, saved, frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* how far the block was read, and the four tables: their counts and their storage up to its capacity,
+ * past which nothing is added */
+int arrays_writes_value_tables_load(GuestRange *out, int max)
+{
+    typedef struct { uint8_t unknown_0x0000[0x2240]; uint32_t position; } ReadBlock;
+    int n = add_write_range(out, max, 0, guest_arg(0) + (uint32_t)offsetof(ReadBlock, position), sizeof(uint32_t));
+    for (int i = 0; i < VALUE_TABLES; i++) {
+        const uint32_t table_va = g_ecx + k_table_erasers[i].table;
+        const RecordTable *table = GUEST(const RecordTable, table_va);
+        n = add_write_range(out, max, n, table_va + (uint32_t)offsetof(RecordTable, count), sizeof(int32_t));
+        if (table->data && table->capacity > 0)
+            n = add_write_range(out, max, n, table->data, (uint32_t)table->capacity * k_table_erasers[i].record_bytes);
+    }
+    return n;
+}
+
+/* ---- a named set of up to 64 flags (the class made by 0x0007B380) ---- */
+typedef struct {
+    uint32_t names;              /* +0x00  FlagNames *, 0 when it is not loaded */
+    uint32_t bits[2];            /* +0x04 */
+    uint32_t unknown_0x0C;
+    int32_t  count;              /* +0x10  -1 without the names' last word */
+} NamedFlags;
+_Static_assert(offsetof(NamedFlags, bits) == 0x04, "NamedFlags layout");
+_Static_assert(offsetof(NamedFlags, count) == 0x10, "NamedFlags layout");
+enum { NAMED_FLAGS = 64 };
+typedef struct { int32_t count; uint32_t words[NAMED_FLAGS + 1]; } FlagNames;    /* a resource */
+_Static_assert(offsetof(FlagNames, words[NAMED_FLAGS]) == 0x104, "FlagNames layout");
+
+/* 0x0007B380: construct a set: its names are the resource 59CE7BCB of the type 0818FD4A, whose word after the
+ * 64 names, when it has one, is the count to begin with. */
+#define FLAG_RESOURCES_VA  0x000DAAF0u       /* () -> the resource system */
+#define FLAG_NAMES_TYPE    0x0818FD4Au
+#define FLAG_NAMES_NAME    0x59CE7BCBu
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t find; } ResourceFindVtable;     /* +0x10: (type, name) */
+_Static_assert(offsetof(ResourceFindVtable, find) == 0x10, "ResourceFindVtable layout");
+
+static uint32_t named_flags_construct(uint32_t set_va)
+{
+    const uint32_t which[2] = { FLAG_NAMES_TYPE, FLAG_NAMES_NAME };
+    NamedFlags *set = GUEST(NamedFlags, set_va);
+    *set = (NamedFlags){ .count = -1 };
+    const uint32_t resources = guest_thiscall(FLAG_RESOURCES_VA, 0, 0, NULL);
+    set->names = guest_thiscall(GUEST(const ResourceFindVtable, GUEST_U32(resources))->find, resources, 2, which);
+    if (set->names && GUEST(const FlagNames, set->names)->count > NAMED_FLAGS)
+        set->count = (int32_t)GUEST(const FlagNames, set->names)->words[NAMED_FLAGS];
+    return set_va;
+}
+
+/* thiscall, plain ret, one saved register; the set's address */
+void arrays_glue_named_flags_construct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = named_flags_construct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the set; finding a resource writes nothing (resources.c) */
+int arrays_writes_named_flags_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(NamedFlags));
+}
+
+/* 0x0007B2C0: how many flags are set, stored through the first argument: in the set itself, or, given a
+ * name, in the two words saved under it (named_pair_lookup). Returns the count that goes with them. */
+#define NAMED_PAIR_LOOKUP_VA 0x0007B180u     /* registers: the name, where the two words go -> their count */
+
+static uint32_t bits_set(uint32_t word)
+{
+    uint32_t n = 0;
+    for (; word; word &= word - 1u)
+        n++;
+    return n;
+}
+
+static uint32_t named_flags_total(uint32_t set_va, uint32_t name, uint32_t *total, uint32_t local_va)
+{
+    const NamedFlags *set = GUEST(const NamedFlags, set_va);
+    const uint32_t *bits = set->bits;
+    uint32_t count = (uint32_t)set->count;
+    GUEST(uint32_t, local_va)[0] = 0;
+    GUEST(uint32_t, local_va)[1] = 0;
+    if (name) {
+        count = guest_call(NAMED_PAIR_LOOKUP_VA, name, local_va, 0, NULL);
+        bits = GUEST(const uint32_t, local_va);
+    }
+    *total = bits_set(bits[0]) + bits_set(bits[1]);
+    return count;
+}
+
+/* thiscall, two arguments, ret 8; two words of locals, then four saved registers; eax the count */
+void arrays_glue_named_flags_total(void)
+{
+    const uint32_t entry = g_esp, total = guest_arg(0), name = guest_arg(1);
+    g_esp = entry - 24u;
+    g_eax = named_flags_total(g_ecx, name, GUEST(uint32_t, total), entry - 8u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+int arrays_writes_named_flags_total(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+}
+
+/* 0x000811A0: put a key and a value into the sorted tree map 0x000810F0 searches, unless the key is there:
+ * walk down as it does and hang a new node where the walk ends. A new node at either end of the order takes
+ * over the link to the marker there, whose third word goes back to it. The node's address, the end
+ * marker's when the key was there, or 0 when no memory was left (the count goes up all the same: kept), is
+ * stored through the first argument. */
+typedef struct { uint32_t left, right, parent, key, value; } SortedMapEntry;
+_Static_assert(sizeof(SortedMapEntry) == 0x14, "SortedMapEntry size");
+typedef struct {
+    uint32_t root;
+    uint32_t first_marker[5];    /* +0x04  a node: its parent is the least key's */
+    uint32_t last_marker[5];     /* +0x18  the same of the greatest */
+    int32_t  count;              /* +0x2C */
+} CountedSortedMap;
+_Static_assert(offsetof(CountedSortedMap, last_marker) == offsetof(SortedMap, end_marker), "CountedSortedMap layout");
+_Static_assert(offsetof(CountedSortedMap, count) == 0x2C, "CountedSortedMap layout");
+
+/* where a new node goes: the link it is put in, and what it takes over */
+typedef struct { uint32_t link, left, right, parent; } SortedMapPlace;
+
+static bool sorted_map_place(uint32_t map_va, uint32_t key, SortedMapPlace *at)
+{
+    const uint32_t first = map_va + (uint32_t)offsetof(CountedSortedMap, first_marker);
+    const uint32_t last = map_va + (uint32_t)offsetof(CountedSortedMap, last_marker);
+    uint32_t node = GUEST(const CountedSortedMap, map_va)->root;
+    *at = (SortedMapPlace){ map_va, first, last, 0 };
+    while (node) {
+        const SortedMapEntry *n = GUEST(const SortedMapEntry, node);
+        const bool goes_left = n->key > key;
+        const uint32_t child = goes_left ? n->left : n->right, marker = goes_left ? first : last;
+        if (n->key == key)
+            return false;
+        if (!child || child == marker) {
+            *at = (SortedMapPlace){ goes_left ? node : node + (uint32_t)offsetof(SortedMapEntry, right),
+                                    goes_left ? child : 0, goes_left ? 0 : child, node };
+            return true;
+        }
+        node = child;
+    }
+    return true;
+}
+
+static uint32_t sorted_map_insert(uint32_t map_va, uint32_t key_va, uint32_t value)
+{
+    const uint32_t bytes = (uint32_t)sizeof(SortedMapEntry);
+    SortedMapPlace at;
+    if (!sorted_map_place(map_va, *GUEST(const uint32_t, key_va), &at))
+        return map_va + (uint32_t)offsetof(CountedSortedMap, last_marker);
+    const uint32_t node = guest_thiscall(HEAP_ALLOC_16_VA, 0, 1, &bytes);
+    if (node)
+        *GUEST(SortedMapEntry, node) =
+            (SortedMapEntry){ at.left, at.right, at.parent, *GUEST(const uint32_t, key_va), value };
+    GUEST_U32(at.link) = node;
+    if (at.left)
+        GUEST(SortedMapEntry, at.left)->parent = node;
+    if (at.right)
+        GUEST(SortedMapEntry, at.right)->parent = node;
+    GUEST(CountedSortedMap, map_va)->count++;
+    return node;
+}
+
+/* thiscall, (where to store the node, pointer to the key, value); ret 12; a local and four saved
+ * registers; eax = where it stored */
+void arrays_glue_sorted_map_insert(void)
+{
+    const uint32_t entry = g_esp, out_va = guest_arg(0), key = guest_arg(1), value = guest_arg(2);
+    g_esp = entry - 20u;
+    GUEST_U32(out_va) = sorted_map_insert(g_ecx, key, value);
+    g_eax = out_va;
+    g_esp = entry;
+    guest_return(12);
+}
+
+/* the answer; for a new node also the map with its markers, the link, and the node's memory */
+int arrays_writes_sorted_map_insert(GuestRange *out, int max)
+{
+    SortedMapPlace at;
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+    if (!sorted_map_place(g_ecx, *GUEST(const uint32_t, guest_arg(1)), &at))
+        return n;
+    n = add_write_range(out, max, n, g_ecx, sizeof(CountedSortedMap));
+    n = add_write_range(out, max, n, at.link, sizeof(uint32_t));
+    return memory_alloc_16_object_writes(out, max, n, (uint32_t)sizeof(SortedMapEntry));
+}
+
+
+/* 0x0005A240, 0x0005D390: let go of a vector of 76-byte records, or of the one vector of 28-byte records
+ * kept at 0x002867A4, which goes itself too: take every record out, and free the block unless it is not
+ * the vector's own. */
+#define ERASE_RANGE_76_VA   0x00059C40u      /* thiscall (first, last) */
+#define ERASE_RANGE_28_VA   0x0005CA70u      /* thiscall (first, last) */
+#define VECTOR28_GLOBAL_VA  0x002867A4u
+typedef struct {
+    uint8_t  block_not_owned;    /* +0x00 */
+    uint8_t  unknown_0x01[3];
+    uint32_t count, capacity;    /* +0x04, +0x08 */
+    uint32_t block;              /* +0x0C */
+} RecordVector;
+_Static_assert(offsetof(RecordVector, count) == 0x04, "RecordVector layout");
+_Static_assert(offsetof(RecordVector, block) == 0x0C, "RecordVector layout");
+
+static void record_vector_empty(uint32_t vector_va, uint32_t erase_va, uint32_t record_bytes)
+{
+    const RecordVector *v = GUEST(const RecordVector, vector_va);
+    const uint32_t all[2] = { v->block, v->block + v->count * record_bytes };
+    guest_thiscall(erase_va, vector_va, 2, all);
+    if (!v->block_not_owned)
+        game_free(v->block);
+}
+
+static void vector28_kept_destroy(void)
+{
+    const uint32_t vector_va = GUEST_U32(VECTOR28_GLOBAL_VA);
+    if (vector_va) {
+        record_vector_empty(vector_va, ERASE_RANGE_28_VA, 28);
+        game_free(vector_va);
+    }
+    GUEST_U32(VECTOR28_GLOBAL_VA) = 0;
+}
+
+/* thiscall, plain ret, one saved register; the shutdown 0x0005D3F0 reads no result */
+void arrays_glue_vector76_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    record_vector_empty(g_ecx, ERASE_RANGE_76_VA, REC76);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* no arguments, plain ret, two saved registers; the same caller */
+void arrays_glue_vector28_kept_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    vector28_kept_destroy();
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the count (nothing is moved when all is erased) and the free */
+int arrays_writes_vector76_destroy(GuestRange *out, int max)
+{
+    const RecordVector *v = GUEST(const RecordVector, g_ecx);
+    const int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(RecordVector, count), sizeof(uint32_t));
+    return v->block_not_owned || !v->block ? n : memory_free_writes(out, max, n, v->block);
+}
+
+int arrays_writes_vector28_kept_destroy(GuestRange *out, int max)
+{
+    const uint32_t vector_va = GUEST_U32(VECTOR28_GLOBAL_VA);
+    int n = add_write_range(out, max, 0, VECTOR28_GLOBAL_VA, sizeof(uint32_t));
+    if (!vector_va)
+        return n;
+    const RecordVector *v = GUEST(const RecordVector, vector_va);
+    n = add_write_range(out, max, n, vector_va + (uint32_t)offsetof(RecordVector, count), sizeof(uint32_t));
+    if (v->block_not_owned || !v->block)
+        return memory_free_writes(out, max, n, vector_va);
+    return memory_free_two_writes(out, max, n, v->block, vector_va);
+}
+
+/* 0x0005C7A0: let go of a vector of objects: tell each from the last to the first to go (slot +0x2C, with
+ * 1), taking it out after, and free the block. */
+typedef struct { uint8_t unknown_0x00[0x2C]; uint32_t dismiss; } DismissedVtable;              /* +0x2C  (1) */
+_Static_assert(offsetof(DismissedVtable, dismiss) == 0x2C, "DismissedVtable layout");
+typedef struct { uint32_t count, capacity, block; } ObjectVector;                              /* uint32_t[] */
+
+/* The original takes the last one out with the general erase, whose move has nothing above it to move:
+ * left out. */
+static void object_vector_destroy(uint32_t vector_va)
+{
+    static const uint32_t yes = 1;
+    ObjectVector *v = GUEST(ObjectVector, vector_va);
+    while (v->count != 0) {
+        const uint32_t object = GUEST(const uint32_t, v->block)[v->count - 1u];
+        if (object)
+            guest_thiscall(GUEST(const DismissedVtable, GUEST_U32(object))->dismiss, object, 1, &yes);
+        v->count--;
+    }
+    const uint32_t all[2] = { v->block, v->block };
+    guest_thiscall(DWORD_ARRAY_ERASE_VA, vector_va, 2, all);
+    game_free(v->block);
+}
+
+/* thiscall, plain ret, four saved registers; its caller 0x0005D3F0 reads no result. What an object does
+ * has no bound: objects_writes_decline. */
+void arrays_glue_object_vector_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    object_vector_destroy(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0005C620: step such a vector of objects: one whose step (0x0005C570) says it is over is told to go (slot
+ * +0x2C, with 1) and taken out, as is an entry that is empty. While more than three are left the first is
+ * marked as over, and what it holds at +0x14 is told so. */
+#define TIMED_OBJECT_STEP_VA 0x0005C570u     /* thiscall (dt) -> al: 0 when it is over */
+enum { TIMED_OBJECTS_KEPT = 3 };
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t effect;             /* +0x14 */
+    uint8_t  unknown_0x18[0x3C];
+    uint8_t  is_over;            /* +0x54 */
+} TimedObject;
+_Static_assert(offsetof(TimedObject, effect) == 0x14, "TimedObject layout");
+_Static_assert(offsetof(TimedObject, is_over) == 0x54, "TimedObject layout");
+typedef struct { uint8_t unknown_0x00[0x4C]; uint32_t stop; } TimedEffectVtable;               /* +0x4C  (0, 0) */
+_Static_assert(offsetof(TimedEffectVtable, stop) == 0x4C, "TimedEffectVtable layout");
+
+/* the entry is read again after each call */
+static bool timed_object_stays(uint32_t entry_va, uint32_t dt)
+{
+    static const uint32_t yes = 1;
+    const uint32_t object = GUEST_U32(entry_va);
+    if (!object)
+        return false;
+    if ((uint8_t)guest_thiscall(TIMED_OBJECT_STEP_VA, object, 1, &dt))
+        return GUEST_U32(entry_va) != 0;
+    const uint32_t over = GUEST_U32(entry_va);
+    if (over)
+        guest_thiscall(GUEST(const DismissedVtable, GUEST_U32(over))->dismiss, over, 1, &yes);
+    GUEST_U32(entry_va) = 0;
+    return false;
+}
+
+static void timed_objects_step(ObjectVector *v, uint32_t dt)
+{
+    static const uint32_t none[2] = { 0, 0 };
+    for (uint32_t at = v->block; at != v->block + v->count * (uint32_t)sizeof(uint32_t);) {
+        if (timed_object_stays(at, dt)) {
+            at += (uint32_t)sizeof(uint32_t);
+            continue;
+        }
+        const int32_t index = (int32_t)(at - v->block) >> 2, after = (int32_t)v->count - index - 1;
+        for (int32_t i = 0; i < after; i++)
+            GUEST(uint32_t, v->block)[index + i] = GUEST(const uint32_t, v->block)[index + 1 + i];
+        v->count--;
+    }
+    if ((int32_t)v->count <= TIMED_OBJECTS_KEPT)
+        return;
+    TimedObject *oldest = GUEST(TimedObject, GUEST_U32(v->block));
+    guest_thiscall(GUEST(const TimedEffectVtable, GUEST_U32(oldest->effect))->stop, oldest->effect, 2, none);
+    oldest->is_over = 1;
+}
+
+/* thiscall (dt), ret 4; two locals and four saved registers; its caller 0x0005C930 reads no result. What an
+ * object does has no bound: objects_writes_decline. */
+void arrays_glue_timed_objects_step(void)
+{
+    const uint32_t entry = g_esp, dt = guest_arg(0);
+    g_esp = entry - 24u;
+    timed_objects_step(GUEST(ObjectVector, g_ecx), dt);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00059EB0: add a named record with a number to a vector of 76-byte records, unless it is full or has the
+ * name (by its hash) already. Was it added? */
+#define VECTOR76_APPEND_VA   0x00059E50u     /* thiscall (out, position, record) */
+#define RECORD_NAME_COPY_VA  0x000D52A0u     /* registers: to, from; (size) */
+enum { RECORD_NAME_SIZE = 0x40 };
+typedef struct {
+    char     name[RECORD_NAME_SIZE];
+    uint32_t hash;               /* +0x40  of the name as kept */
+    uint32_t number;             /* +0x44 */
+    uint32_t unknown_0x48;       /* +0x48  0 */
+} NamedRecord76;
+_Static_assert(offsetof(NamedRecord76, hash) == 0x40, "NamedRecord76 layout");
+_Static_assert(sizeof(NamedRecord76) == REC76, "NamedRecord76 size");
+typedef struct { uint32_t name, number; } NamedRecordArguments;
+
+/* the new record is made at `made`; the append tells where it went in the first argument's place (kept) */
+static bool named_record_add(uint32_t vector_va, uint32_t arguments_va, uint32_t made)
+{
+    const RecordVector *v = GUEST(const RecordVector, vector_va);
+    const NamedRecordArguments *arguments = GUEST(const NamedRecordArguments, arguments_va);
+    const uint32_t name = arguments->name, name_size = RECORD_NAME_SIZE;
+    if (v->count == v->capacity)
+        return false;
+    const uint32_t hash = guest_call(NAME_HASH_APPEND_VA, name, 0, 0, NULL);
+    const NamedRecord76 *records = GUEST(const NamedRecord76, v->block);
+    for (uint32_t i = 0; i != v->count; i++)
+        if (records[i].hash == hash)
+            return false;
+    NamedRecord76 *record = GUEST(NamedRecord76, made);
+    guest_call(RECORD_NAME_COPY_VA, made, name, 1, &name_size);
+    record->hash = guest_call(NAME_HASH_APPEND_VA, made, 0, 0, NULL);
+    record->number = arguments->number;
+    record->unknown_0x48 = 0;
+    const uint32_t append[3] = { arguments_va, v->block + v->count * REC76, made };
+    guest_thiscall(VECTOR76_APPEND_VA, vector_va, 3, append);
+    return true;
+}
+
+/* thiscall, two arguments, ret 8; the record is a local, two saved registers; the result is a byte */
+void arrays_glue_named_record_add(void)
+{
+    const uint32_t entry = g_esp, made = entry - (uint32_t)sizeof(NamedRecord76);
+    g_esp = made - 8u;
+    const bool added = named_record_add(g_ecx, entry + 4u, made);
+    g_esp = entry;
+    g_eax = added;
+    guest_return(8);
+}
+
+/* the count, the record after the last, and the first argument's slot */
+int arrays_writes_named_record_add(GuestRange *out, int max)
+{
+    const RecordVector *v = GUEST(const RecordVector, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(RecordVector, count), sizeof(uint32_t));
+    n = add_write_range(out, max, n, v->block + v->count * REC76, REC76);
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+}
+
+
+/* 0x00095700: bsearch_u32 (0x00096930) in a sorted vector: the address of the word, or of the end. */
+typedef struct { int32_t count, capacity; uint32_t words; } SortedWords;             /* +0x08  uint32_t[] */
+_Static_assert(offsetof(SortedWords, words) == 8, "SortedWords layout");
+
+static uint32_t sorted_words_find(const SortedWords *v, uint32_t word)
+{
+    int32_t low = 0, high = v->count - 1;
+    while (low <= high) {
+        const int32_t middle = (low + high) / 2;
+        const uint32_t at = GUEST(const uint32_t, v->words)[middle];
+        if (at == word)
+            return v->words + (uint32_t)middle * (uint32_t)sizeof(uint32_t);
+        if (at > word)
+            high = middle - 1;
+        else
+            low = middle + 1;
+    }
+    return v->words + (uint32_t)v->count * (uint32_t)sizeof(uint32_t);
+}
+
+/* thiscall (result place, pointer to the word), ret 8; eax = the result place */
+void arrays_glue_sorted_words_find(void)
+{
+    const uint32_t result = guest_arg(0);
+    GUEST_U32(result) = sorted_words_find(GUEST(const SortedWords, g_ecx), GUEST_U32(guest_arg(1)));
+    g_eax = result;
+    guest_return(8);
+}
+
+
+/* 0x000E4900: destroy everything in all three and free them. The pointers stay (kept). */
+#define DOOMED_ELEMENTS_ERASE_VA 0x00011C50u /* thiscall (first, last): the elements are plain dwords here */
+
+static void doomed_free_all(void)
+{
+    const uint32_t *vectors = GUEST(const uint32_t, DOOMED_VECTORS_VA);
+
+    for (int i = 0; i < DOOMED_VECTORS; i++) {
+        const OwnedVector *v = GUEST(const OwnedVector, vectors[i]);
+        const uint32_t objects[2] = { v->data, v->data + (uint32_t)v->count * (uint32_t)sizeof(uint32_t) };
+        guest_thiscall(OWNED_VECTOR_ERASE_VA, vectors[i], 2, objects);
+        const uint32_t vector_va = vectors[i];
+        if (!vector_va)
+            continue;
+        v = GUEST(const OwnedVector, vector_va);
+        const uint32_t rest[2] = { v->data, v->data + (uint32_t)v->count * (uint32_t)sizeof(uint32_t) };
+        guest_thiscall(DOOMED_ELEMENTS_ERASE_VA, vector_va, 2, rest);
+        game_free(v->data);
+        game_free(vector_va);
+    }
+}
+
+/* no arguments; plain ret; two saved registers; its one caller (0x0005D3F0) uses no result.
+ * lod_writes_decline, as above. */
+void arrays_glue_doomed_free_all(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    doomed_free_all();
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E32B0: a picture is done: tell the listeners at 0x00258154 (0x000F3540; `skip` tells none), then
+ * destroy what was put off two pictures ago. */
+#define PICTURE_LISTENERS_VA  0x00258154u    /* -> the list */
+#define LISTENERS_TELL_VA     0x000F3540u    /* thiscall (what, skip: a byte) */
+#define DOOMED_DESTROY_VA     0x000E4850u    /* () */
+
+static void picture_done(uint32_t what, uint32_t skip)
+{
+    const uint32_t arguments[2] = { what, skip };
+    guest_thiscall(LISTENERS_TELL_VA, GUEST_U32(PICTURE_LISTENERS_VA), 2, arguments);
+    guest_call(DOOMED_DESTROY_VA, 0, 0, 0, NULL);
+}
+
+/* `skip` in cl, `what` on the stack; ret 4; its one caller (0x00104A70) uses no result. The caller's
+ * whole ecx is handed on, as the original does. lod_writes_decline. */
+void arrays_glue_picture_done(void)
+{
+    picture_done(guest_arg(0), g_ecx);
+    guest_return(4);
+}
+
+
+/* 0x0010F270: erase the elements [start, end) of an array of 48-byte elements: those after them move
+ * down, and the count goes down by as many. The original moves them four at a time and then singly; the
+ * argument slots count for it, and are left holding, when four or more moved, how many went in fours and
+ * 0. */
+typedef struct { uint32_t word[12]; } Element48;
+typedef struct { int32_t count, capacity; uint32_t elements; } Array48;
+_Static_assert(sizeof(Element48) == 48, "Element48 size");
+enum { ELEMENTS48_AT_ONCE = 4 };
+
+typedef struct { int32_t first, erased, after; } Array48Erase;       /* element numbers */
+static Array48Erase array48_erase_of(const Array48 *array, uint32_t start, uint32_t end)
+{
+    const int32_t size = (int32_t)sizeof(Element48);
+    return (Array48Erase){
+        .first = (int32_t)(start - array->elements) / size,
+        .erased = (int32_t)(end - start) / size,
+        .after = (int32_t)((uint32_t)array->count * sizeof(Element48) - end + array->elements) / size,
+    };
+}
+
+static void array48_erase(Array48 *array, uint32_t *start_slot, uint32_t *end_slot)
+{
+    const Array48Erase e = array48_erase_of(array, *start_slot, *end_slot);
+    if (e.after >= ELEMENTS48_AT_ONCE) {
+        *start_slot = (uint32_t)e.after & ~(uint32_t)(ELEMENTS48_AT_ONCE - 1);
+        *end_slot = 0;
+    }
+    for (int32_t i = 0; i < e.after; i++) {
+        Element48 *elements = GUEST(Element48, array->elements);
+        for (unsigned w = 0; w < sizeof(Element48) / sizeof(uint32_t); w++)
+            elements[e.first + i].word[w] = elements[e.first + e.erased + i].word[w];
+    }
+    array->count -= e.erased;
+}
+
+/* thiscall (start, end); ret 8; its caller reads no result */
+void arrays_glue_array48_erase(void)
+{
+    array48_erase(GUEST(Array48, g_ecx), GUEST(uint32_t, g_esp + 4u), GUEST(uint32_t, g_esp + 8u));
+    guest_return(8);
+}
+
+int arrays_writes_array48_erase(GuestRange *out, int max)
+{
+    const Array48 *array = GUEST(const Array48, g_ecx);
+    const Array48Erase e = array48_erase_of(array, guest_arg(0), guest_arg(1));
+    int n = add_write_range(out, max, 0, g_esp + 4u, 2u * (uint32_t)sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(Array48, count), sizeof(int32_t));
+    if (e.after > 0)
+        n = add_write_range(out, max, n, array->elements + (uint32_t)e.first * (uint32_t)sizeof(Element48),
+                            (uint32_t)e.after * (uint32_t)sizeof(Element48));
+    return n;
+}
+
+/* 0x0010C340: open a gap of (end - at) / 28 elements in an array of 28-byte elements, as 0x00040890 does
+ * for words: the elements after the gap move up, last first, the count goes up, and those of the gap that
+ * lie over old elements are constructed again (0x00029B30: nothing for this class). The capacity is the
+ * caller's business (0x0010C650 sees to it first). Of the two moves only the one past the old end tests
+ * where it writes (kept). The argument slots count, and are left holding what is left of it. */
+#define ELEMENT28_CONSTRUCT_VA 0x00029B30u   /* thiscall () */
+typedef struct { uint32_t word[7]; } Element28;
+typedef struct { uint32_t unknown_0x00; int32_t count; uint32_t unknown_0x08, elements; } Array28;
+_Static_assert(sizeof(Element28) == 28, "Element28 size");
+_Static_assert(offsetof(Array28, elements) == 0x0C, "Array28 layout");
+
+typedef struct {
+    int32_t gap;                 /* how many to make room for */
+    int32_t after;               /* old elements from the place on */
+    int32_t onto_old;            /* of those, how many land on old elements (negative: the gap is longer) */
+    int32_t past_end;            /* and how many past the old end */
+} Array28Gap;
+
+static Array28Gap array28_gap_of(const Array28 *array, uint32_t end, uint32_t at)
+{
+    const int32_t size = (int32_t)sizeof(Element28);
+    Array28Gap g;
+    g.gap = (int32_t)(end - at) / size;
+    g.after = (int32_t)((uint32_t)array->count * sizeof(Element28) - at + array->elements) / size;
+    g.onto_old = g.after > 0 ? g.after - g.gap : 0;
+    g.past_end = g.after > 0 ? g.after - g.onto_old : 0;
+    return g;
+}
+
+static void element28_copy(Element28 *to, const Element28 *from)
+{
+    for (unsigned w = 0; w < sizeof(Element28) / sizeof(uint32_t); w++)
+        to->word[w] = from->word[w];
+}
+
+static void array28_make_room(Array28 *array, uint32_t *end_slot, uint32_t *at_slot)
+{
+    const Array28Gap g = array28_gap_of(array, *end_slot, *at_slot);
+    int32_t last = array->count - 1;
+
+    *end_slot = (uint32_t)g.onto_old;
+    *at_slot = (uint32_t)g.past_end;
+    for (int32_t i = 0; i < g.past_end; i++, last--) {
+        const uint32_t to = array->elements + (uint32_t)(last + g.gap) * (uint32_t)sizeof(Element28);
+        if (to)
+            element28_copy(GUEST(Element28, to), &GUEST(const Element28, array->elements)[last]);
+    }
+    for (int32_t i = 0; i < g.onto_old; i++, last--)
+        element28_copy(&GUEST(Element28, array->elements)[last + g.gap], &GUEST(const Element28, array->elements)[last]);
+    if (g.onto_old > 0)
+        *end_slot = 0;
+    array->count += g.gap;
+    for (int32_t i = 0; i < g.past_end; i++)
+        guest_thiscall(ELEMENT28_CONSTRUCT_VA,
+                       array->elements + (uint32_t)(last + 1 + i) * (uint32_t)sizeof(Element28), 0, NULL);
+}
+
+/* thiscall (end, at); ret 8; its caller reads no result */
+void arrays_glue_array28_make_room(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x18u;
+    array28_make_room(GUEST(Array28, g_ecx), GUEST(uint32_t, entry + 4u), GUEST(uint32_t, entry + 8u));
+    g_esp = entry;
+    guest_return(8);
+}
+
+int arrays_writes_array28_make_room(GuestRange *out, int max)
+{
+    const Array28 *array = GUEST(const Array28, g_ecx);
+    const Array28Gap g = array28_gap_of(array, guest_arg(0), guest_arg(1));
+    int n = add_write_range(out, max, 0, g_esp + 4u, 2u * (uint32_t)sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(Array28, count), sizeof(int32_t));
+    if (g.after > 0) {           /* a gap longer than what is after it takes elements before it along (kept) */
+        const int32_t moved = g.after > g.gap ? g.after : g.gap;
+        n = add_write_range(out, max, n,
+                            array->elements + (uint32_t)(array->count + g.gap - moved) * (uint32_t)sizeof(Element28),
+                            (uint32_t)moved * (uint32_t)sizeof(Element28));
+    }
+    return n;
+}
+
+/* ---- a table of objects made from a list in the data ----
+ *
+ * The objects come from a pool inside the table and are found by key in the map at its start. */
+#define NAMED_POOL_LIST_TYPE   0x7FDB970Fu   /* resource type and name CRCs; the words are not known */
+#define NAMED_POOL_LIST_NAME   0x59CE7BCBu
+#define NAMED_POOL_MANAGER_VA  0x000DAAF0u   /* () -> the resource manager */
+#define NAMED_POOL_ITEM_VA     0x0011D500u   /* thiscall (name): construct_236bcc */
+#define NAMED_POOL_INSERT_VA   0x00110270u   /* thiscall (entry out, key *, value): map_insert */
+#define NAMED_POOL_RELEASE_VA  0x000909C0u   /* thiscall (place): slot_table_release */
+#define NAMED_POOL_ERASE_VA    0x00111BD0u   /* thiscall (first, end), of the array below */
+#define NAMED_POOL_CONTEXT_VA  0x000D8110u   /* () -> the allocator in force */
+
+typedef struct { uint32_t key, name; } NamedPoolPair;        /* a pair with the key 0 is passed over */
+typedef struct { int32_t last; NamedPoolPair pair[]; } NamedPoolList;        /* the count is last + 1 */
+typedef struct { uint32_t nodes; uint8_t owned; uint8_t unknown_0x05[3]; } NamedPoolStore;
+typedef struct {
+    OpenMap  map;                /* +0x00 */
+    uint8_t  array_borrowed;     /* +0x10  an array of words: not its own block */
+    uint8_t  unknown_0x11[3];
+    uint32_t array_count;        /* +0x14 */
+    uint32_t unknown_0x18;
+    uint32_t array_words;        /* +0x1C */
+    uint32_t used;               /* +0x20  the pool */
+    uint32_t capacity;           /* +0x24 */
+    uint32_t unknown_0x28;
+    NamedPoolStore store;        /* +0x2C */
+    uint32_t free_items;         /* +0x34  each points to the next */
+    uint8_t  unknown_0x0038[0xC8C];
+    NamedPoolStore second_store; /* +0xCC4  of two more pools in here */
+    uint8_t  unknown_0x0CCC[0x2270];
+    NamedPoolStore third_store;  /* +0x2F3C */
+} NamedPool;
+_Static_assert(offsetof(NamedPool, array_words) == 0x1C, "NamedPool layout");
+_Static_assert(offsetof(NamedPool, free_items) == 0x34, "NamedPool layout");
+_Static_assert(offsetof(NamedPool, second_store) == 0xCC4, "NamedPool layout");
+_Static_assert(offsetof(NamedPool, third_store) == 0x2F3C, "NamedPool layout");
+
+/* 0x0010E6A0: make an object for every pair of the list, until the pool is empty. */
+static void named_pool_fill(uint32_t pool_va, uint32_t key_slot_va, uint32_t entry_slot_va)
+{
+    NamedPool *pool = GUEST(NamedPool, pool_va);
+    const uint32_t manager = guest_thiscall(NAMED_POOL_MANAGER_VA, 0, 0, NULL), vtable = GUEST_U32(manager);
+    const uint32_t wanted[2] = { NAMED_POOL_LIST_TYPE, NAMED_POOL_LIST_NAME };
+    const uint32_t list_va = guest_call(GUEST(const ResourceManagerVtable, vtable)->find, manager, vtable, 2, wanted);
+    const NamedPoolList *list = GUEST(const NamedPoolList, list_va);
+    if (!list_va)
+        return;
+    for (int32_t i = 0; i < list->last + 1; i++) {
+        const NamedPoolPair pair = list->pair[i];
+        if (!pair.key)
+            continue;
+        if (pool->used == pool->capacity)
+            return;
+        const uint32_t item = pool->free_items;
+        GUEST_U32(key_slot_va) = pair.key;
+        pool->used++;
+        pool->free_items = GUEST_U32(item);
+        const uint32_t insert[3] = { entry_slot_va, key_slot_va, guest_thiscall(NAMED_POOL_ITEM_VA, item, 1, &pair.name) };
+        guest_thiscall(NAMED_POOL_INSERT_VA, pool_va, 3, insert);
+    }
+}
+
+int arrays_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* thiscall, no arguments; plain ret; no result; two locals. As many inserts as the list has pairs, each
+ * where the ones before it leave room: arrays_writes_decline. */
+void arrays_glue_named_pool_fill(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x18u;
+    named_pool_fill(g_ecx, entry - 8u, entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0010E620: take the object with a key out of the table, if the object itself agrees: it is destroyed, its
+ * memory goes back among the pool's free items, and its key leaves the map and the sorted array of keys. */
+#define NAMED_POOL_FIND_VA       0x0010E290u /* thiscall (place out, key *): the marker when there is none */
+#define NAMED_POOL_KEY_REMOVE_VA 0x0010E5D0u /* registers: the array of words, the key */
+#define NAMED_POOL_NO_ENTRY      0xA00FA00Fu
+typedef struct { uint32_t destroy, unknown_0x04, may_go; } NamedPoolItemMethods;             /* (keep the memory: 0), () -> al */
+typedef struct { uint32_t key, item; } NamedPoolEntry;
+
+static bool named_pool_remove(uint32_t pool_va, uint32_t key_va, uint32_t found_va)
+{
+    static const uint32_t k_keep_memory = 0;
+    NamedPool *pool = GUEST(NamedPool, pool_va);
+    const uint32_t find[2] = { found_va, key_va };
+    guest_thiscall(NAMED_POOL_FIND_VA, pool_va, 2, find);
+    const uint32_t entry_va = GUEST_U32(found_va);
+    if (entry_va == NAMED_POOL_NO_ENTRY)
+        return false;
+    const NamedPoolEntry *entry = GUEST(const NamedPoolEntry, entry_va);
+    const uint32_t item = entry->item;
+    if (!(guest_thiscall(GUEST(const NamedPoolItemMethods, GUEST_U32(item))->may_go, item, 0, NULL) & 0xFFu))
+        return false;
+    guest_thiscall(GUEST(const NamedPoolItemMethods, GUEST_U32(entry->item))->destroy, entry->item, 1, &k_keep_memory);
+    const uint32_t freed = entry->item;
+    pool->used--;
+    GUEST_U32(freed) = pool->free_items;
+    pool->free_items = freed;
+    const uint32_t place = (uint32_t)((int32_t)(entry_va - pool->map.entries) >> 3);
+    guest_thiscall(NAMED_POOL_RELEASE_VA, pool_va, 1, &place);
+    guest_call(NAMED_POOL_KEY_REMOVE_VA, pool_va + (uint32_t)offsetof(NamedPool, array_borrowed), GUEST_U32(key_va), 0, NULL);
+    return true;
+}
+
+/* thiscall (key); ret 4; a local, where the entry is found, and two saved registers; al = it went. The
+ * object's own destructor: arrays_writes_decline. */
+void arrays_glue_named_pool_remove(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    const bool gone = named_pool_remove(g_ecx, entry + 4u, entry - 4u);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (gone ? 1u : 0u);
+    guest_return(4);
+}
+
+/* 0x0010E8C0: destroy the table: its objects, then its pools, its array and the map. */
+typedef struct { uint32_t destroy; } NamedPoolItemClass;     /* +0x00  (0: only take it apart) */
+typedef struct { uint32_t unknown_0x00[2], release; } NamedPoolAllocatorClass;           /* +0x08  (block) */
+
+static bool named_pool_taken(const NamedPool *pool, int32_t place)
+{
+    return GUEST(const uint32_t, pool->map.free)[place] == 0;
+}
+
+static void named_pool_items_destroy(NamedPool *pool)
+{
+    const uint32_t keep = 0;
+    for (int32_t i = 0; i < (int32_t)pool->map.mask + 1; i++) {
+        if (!named_pool_taken(pool, i))
+            continue;
+        const uint32_t item = GUEST(const KeyValuePair, pool->map.entries)[i].value;
+        guest_thiscall(GUEST(const NamedPoolItemClass, GUEST_U32(item))->destroy, item, 1, &keep);
+        pool->used--;
+        GUEST_U32(item) = pool->free_items;
+        pool->free_items = item;
+    }
+}
+
+static void named_pool_map_empty(uint32_t pool_va)
+{
+    const NamedPool *pool = GUEST(const NamedPool, pool_va);
+    for (int32_t i = 0; i <= (int32_t)pool->map.mask; i++) {
+        const uint32_t place = (uint32_t)i;
+        if (named_pool_taken(pool, i))
+            guest_thiscall(NAMED_POOL_RELEASE_VA, pool_va, 1, &place);
+    }
+}
+
+static void named_pool_store_release(const NamedPoolStore *store)
+{
+    if (!store->owned)
+        return;
+    const uint32_t nodes = store->nodes, context = guest_thiscall(NAMED_POOL_CONTEXT_VA, 0, 0, NULL);
+    guest_thiscall(GUEST(const NamedPoolAllocatorClass, GUEST_U32(context))->release, context, 1, &nodes);
+}
+
+static void named_pool_destroy(uint32_t pool_va)
+{
+    NamedPool *pool = GUEST(NamedPool, pool_va);
+    named_pool_items_destroy(pool);
+    named_pool_map_empty(pool_va);
+    named_pool_store_release(&pool->third_store);
+    named_pool_store_release(&pool->second_store);
+    named_pool_store_release(&pool->store);
+    const uint32_t all[2] = { pool->array_words, pool->array_words + pool->array_count * (uint32_t)sizeof(uint32_t) };
+    guest_thiscall(NAMED_POOL_ERASE_VA, pool_va + (uint32_t)offsetof(NamedPool, array_borrowed), 2, all);
+    if (!pool->array_borrowed)
+        game_free(pool->array_words);
+    named_pool_map_empty(pool_va);           /* the map's own destructor: nothing is left (kept) */
+    game_free(pool->map.entries);
+    game_free(pool->map.free);
+}
+
+/* thiscall, no arguments; plain ret; no result; three saved registers. Up to six blocks go back to the
+ * heap, and the objects are of a class with others derived from it: arrays_writes_decline. */
+void arrays_glue_named_pool_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    named_pool_destroy(g_ecx);
     g_esp = entry;
     guest_return(0);
 }

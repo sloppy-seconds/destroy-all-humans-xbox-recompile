@@ -2630,3 +2630,387 @@ void camera_follow_glue_player_focus(void)
     g_esp = entry;
     guest_return(8);
 }
+
+/* 0x0008FE60: put the camera of another class (vtable 0x0022EF48, slot +0x48) at rest on its subject.
+ * It keeps a spring for each part of the eye and of the look-at point:
+ *     look-at = position + (0, 0, look_at_height)
+ *     eye     = look-at + (-distance cos yaw, -distance sin yaw, eye_height)
+ * Each spring starts there, moving as the subject's body does, and both points go to the place the
+ * camera starts from. */
+#define FAST_COS_VA      0x000D4420u   /* (angle) -> float */
+#define VEC3_ADD_TO_VA   0x000D47B0u   /* registers: a, b; a += b */
+#define SUBJECT_BODY_OWNER 0xC0u       /* the subject's body-owner interface */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t velocity; } SubjectBodyClass;      /* +0x18: (out) */
+_Static_assert(offsetof(SubjectBodyClass, velocity) == 0x18, "SubjectBodyClass layout");
+typedef struct {
+    uint8_t      unknown_0x000[0x18];
+    ViewVec3     start_eye;      /* +0x018 */
+    ViewVec3     start_look_at;  /* +0x024 */
+    uint8_t      unknown_0x030[0x0C];
+    uint32_t     subject;        /* +0x03C  CameraPlayer * */
+    uint8_t      unknown_0x040[0x4C];
+    CameraSpring eye[AXES];      /* +0x08C */
+    CameraSpring look_at[AXES];  /* +0x0D4 */
+    uint8_t      unknown_0x11C[4];
+    float        distance;       /* +0x120 */
+    uint8_t      unknown_0x124[0x14];
+    float        eye_height;     /* +0x138  over the look-at point */
+    uint8_t      unknown_0x13C[0x14];
+    float        look_at_height; /* +0x150  over the subject's position */
+} TrailingCamera;
+_Static_assert(offsetof(TrailingCamera, subject) == 0x3C, "TrailingCamera layout");
+_Static_assert(offsetof(TrailingCamera, eye) == 0x8C, "TrailingCamera layout");
+_Static_assert(offsetof(TrailingCamera, look_at) == 0xD4, "TrailingCamera layout");
+_Static_assert(offsetof(TrailingCamera, distance) == 0x120, "TrailingCamera layout");
+_Static_assert(offsetof(TrailingCamera, eye_height) == 0x138, "TrailingCamera layout");
+_Static_assert(offsetof(TrailingCamera, look_at_height) == 0x150, "TrailingCamera layout");
+typedef struct { ViewVec3 eye, look_at, velocity; } TrailingFrame;   /* its vectors, in the original's places */
+_Static_assert(sizeof(TrailingFrame) == 0x24, "TrailingFrame size");
+
+static void trailing_points(const TrailingCamera *camera, uint32_t frame_va)
+{
+    TrailingFrame *f = GUEST(TrailingFrame, frame_va);
+    const uint32_t placed = camera->subject + (uint32_t)offsetof(CameraPlayer, placed_part);
+    const ViewVec3 *at = GUEST(const ViewVec3,
+        guest_thiscall(GUEST(const PlacedPartClass, GUEST_U32(placed))->position, placed, 0, NULL));
+    f->look_at.x = at->x;
+    f->look_at.y = at->y;
+    f->look_at.z = (float)x87_add(camera->look_at_height, at->z);
+
+    guest_thiscall(PLAYER_YAW_VA, camera->subject, 0, NULL);
+    const float yaw = (float)guest_pop_st0();
+    const float distance = camera->distance;
+    f->eye.x = (float)-x87_mul(call_float_1(FAST_COS_VA, yaw), distance);
+    f->eye.y = (float)-x87_mul(call_float_1(FAST_SIN_VA, yaw), distance);
+    f->eye.z = camera->eye_height;
+    guest_call(VEC3_ADD_TO_VA, frame_va + (uint32_t)offsetof(TrailingFrame, eye),
+               frame_va + (uint32_t)offsetof(TrailingFrame, look_at), 0, NULL);
+}
+
+static void springs_rest(CameraSpring springs[AXES], const ViewVec3 *at)
+{
+    spring_rest(&springs[AXIS_X], at->x);
+    spring_rest(&springs[AXIS_Y], at->y);
+    spring_rest(&springs[AXIS_Z], at->z);
+}
+
+static void springs_velocity(CameraSpring springs[AXES], const ViewVec3 *velocity)
+{
+    springs[AXIS_X].velocity = velocity->x;
+    springs[AXIS_Y].velocity = velocity->y;
+    springs[AXIS_Z].velocity = velocity->z;
+}
+
+static ViewVec3 springs_values(const CameraSpring springs[AXES])
+{
+    return (ViewVec3){ springs[AXIS_X].value, springs[AXIS_Y].value, springs[AXIS_Z].value };
+}
+
+static void trailing_camera_snap(uint32_t camera_va, uint32_t frame_va)
+{
+    TrailingCamera *camera = GUEST(TrailingCamera, camera_va);
+    const TrailingFrame *f = GUEST(const TrailingFrame, frame_va);
+    const uint32_t velocity_va = frame_va + (uint32_t)offsetof(TrailingFrame, velocity);
+
+    trailing_points(camera, frame_va);
+    springs_rest(camera->eye, &f->eye);
+    springs_rest(camera->look_at, &f->look_at);
+    const uint32_t body = camera->subject + SUBJECT_BODY_OWNER;
+    guest_thiscall(GUEST(const SubjectBodyClass, GUEST_U32(body))->velocity, body, 1, &velocity_va);
+    springs_velocity(camera->look_at, &f->velocity);
+    springs_velocity(camera->eye, &f->velocity);
+    camera->start_eye = springs_values(camera->eye);
+    camera->start_look_at = springs_values(camera->look_at);
+}
+
+/* thiscall, plain ret; 0x2C bytes of locals, the vectors at the top, and two registers saved; no
+ * result. The body's velocity method may keep a copy: camera_follow_writes_decline. */
+void camera_follow_glue_trailing_camera_snap(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x34u;
+    trailing_camera_snap(g_ecx, entry - (uint32_t)sizeof(TrailingFrame));
+    g_esp = entry;
+    guest_return(0);
+}
+
+
+/* 0x0009F4C0: construct the part of an object that steps states of its own (noted_states_step, above): its owner,
+ * who asked for it, the state machine, put straight into its state 2, and a record of the owner's. */
+#define NOTED_STATES_VTABLE     0x0022DF90u
+#define NOTED_STATES_TABLE_VA   0x0024A730u
+#define NOTED_STATES_COUNT_VA   0x0022F834u
+#define NOTED_STATES_FIRST      2u
+#define NOTED_STATES_RECORD     0xC64D8CB0u
+#define OWNER_RECORD_VA         0x001078C0u  /* thiscall (key) -> record */
+typedef struct {
+    uint32_t           vtable, owner, asker;                     /* +0x04, +0x08 */
+    uint32_t           record;                                   /* +0x0C */
+    uint32_t           zero_0x10[2], awaited_property, zero_0x1C;      /* +0x18 */
+    uint8_t            flag_0x20, unknown_0x21[3];
+    CameraStateMachine states;                                   /* +0x24 */
+    uint8_t            noted, flag_0x3D, given;                  /* +0x3C.. */
+} NewNotedStates;                                                /* NotedStates, all of it */
+_Static_assert(offsetof(NewNotedStates, awaited_property) == offsetof(NotedStatesWaiting, awaited_property), "NewNotedStates layout");
+_Static_assert(offsetof(NewNotedStates, states) == offsetof(NotedStates, states), "NewNotedStates layout");
+_Static_assert(offsetof(NewNotedStates, given) == 0x3E, "NewNotedStates layout");
+
+static void noted_states_construct(uint32_t self, uint32_t owner, uint8_t given, uint32_t asker)
+{
+    NewNotedStates *o = GUEST(NewNotedStates, self);
+    CameraStateMachine *m = &o->states;
+    const uint32_t first = NOTED_STATES_FIRST, key = NOTED_STATES_RECORD;
+    o->asker = asker;
+    o->vtable = NOTED_STATES_VTABLE;
+    o->owner = owner;
+    o->record = 0;
+    o->zero_0x10[0] = o->zero_0x10[1] = o->awaited_property = o->zero_0x1C = 0;
+    o->flag_0x20 = 0;
+    m->states = m->requested = NOTED_STATES_TABLE_VA;
+    m->count = GUEST_U32(NOTED_STATES_COUNT_VA);
+    m->previous = m->current = 0;
+    m->hold_exit = 0;
+    guest_thiscall(PAIR_ARRAY_FIND_VA, self + (uint32_t)offsetof(NewNotedStates, states), 1, &first);
+    m->current = m->requested;
+    m->hold_exit = 1;
+    o->noted = o->flag_0x3D = 0;
+    o->given = given;
+    o->record = guest_thiscall(OWNER_RECORD_VA, o->owner, 1, &key);
+}
+
+/* thiscall (owner, a byte, who asked), ret 0xC; three saved registers; eax = this */
+void camera_follow_glue_noted_states_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, owner = guest_arg(0), asker = guest_arg(2);
+    const uint8_t given = *GUEST(const uint8_t, entry + 8u);
+    g_esp = entry - 0x0Cu;
+    noted_states_construct(self, owner, given, asker);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(12);
+}
+
+/* the object, in which the search leaves the state it found */
+int camera_follow_writes_noted_states_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(NewNotedStates));
+}
+
+/* 0x000900F0 (slot +0x4C of the vtable 0x0022EF48; also the end of the constructor): put a camera of another class, which shares the
+ * first 0x80 bytes with the one that follows Crypto, at its settings: three springs at rest on values from the tuning, the lens and
+ * the scene's placed object as camera_lens_start sets them, then the class's own placing; that pose is kept as the starting one,
+ * and the camera put at it. */
+typedef struct {
+    uint8_t  unknown_0x000[0x1E0];
+    float    resting[3];             /* +0x1E0 */
+    uint8_t  unknown_0x1EC[0x214 - 0x1EC];
+    float    near_z, far_z;          /* +0x214, +0x218 */
+    float    field_of_view, field_of_view_wide;      /* +0x21C, +0x220 */
+    float    unknown_0x224, size_scale, size_bias;   /* +0x224, +0x228, +0x22C */
+} OtherCameraTuning;
+_Static_assert(offsetof(OtherCameraTuning, near_z) == 0x214 && offsetof(OtherCameraTuning, size_bias) == 0x22C, "OtherCameraTuning layout");
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t tuning; } OtherCameraSubject;  /* +0x1C  OtherCameraTuning * */
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t place; } OtherCameraVtable;    /* +0x48  () */
+typedef struct {
+    uint8_t      shared[0x80];       /* as FollowCamera */
+    uint32_t     unknown_0x80;
+    float        resting;            /* +0x84  the first spring's value, kept */
+    uint8_t      unknown_0x88[0x11C - 0x88];
+    CameraSpring springs[3];         /* +0x11C, +0x134, +0x14C */
+} OtherCamera;
+_Static_assert(offsetof(OtherCamera, resting) == 0x84 && offsetof(OtherCamera, springs) == 0x11C, "OtherCamera layout");
+
+static void other_camera_lens_start(const FollowCamera *camera, const OtherCameraTuning *tuning)
+{
+    CameraLens *lens = GUEST(CameraLens, GUEST(const CameraNode, camera->node)->lens);
+    const SharedCamera *shared = GUEST(const SharedCamera, shared_camera_va());
+    lens->near_z = tuning->near_z;
+    lens->far_z = tuning->far_z;
+    lens->unknown_0x38 = tuning->unknown_0x224;
+    lens->size_scale = tuning->size_scale;
+    lens->size_bias = tuning->size_bias;
+    lens->field_of_view = shared->screen_ratio == SCREEN_STANDARD ? tuning->field_of_view : tuning->field_of_view_wide;
+
+    ScenePlaced *placed = GUEST(ScenePlaced, GUEST(const FollowScene, shared->scene)->placed);
+    placed->position.x = 0.0f;
+    placed->position.y = -camera->unknown_0x05C;
+    placed->position.z = 0.0f;
+    placed->extent = (float)x87_sub(camera->unknown_0x05C, camera->unknown_0x058);
+}
+
+static void other_camera_start(uint32_t camera_va)
+{
+    FollowCamera *camera = GUEST(FollowCamera, camera_va);
+    OtherCamera *other = GUEST(OtherCamera, camera_va);
+    const OtherCameraTuning *tuning = GUEST(const OtherCameraTuning, GUEST(const OtherCameraSubject, camera->subject)->tuning);
+
+    other->resting = x87_float_copy(tuning->resting[0]);
+    for (int i = 0; i < 3; i++)
+        spring_rest(&other->springs[i], x87_float_copy(tuning->resting[i]));
+    other_camera_lens_start(camera, tuning);
+    guest_thiscall(GUEST(const OtherCameraVtable, camera->vtable)->place, camera_va, 0, NULL);
+    camera->start_eye = GUEST(const CameraNode, camera->node)->position;
+    camera->start_look_at = GUEST(const CameraLens, GUEST(const CameraNode, camera->node)->lens)->target;
+    guest_thiscall(CAMERA_START_POSE_VA, camera_va, 0, NULL);
+}
+
+/* thiscall, no arguments; two saved registers; the last call is a tail jump; the constructor reads no result. What the
+ * class's placing writes is not known: camera_follow_writes_decline. */
+void camera_follow_glue_other_camera_start(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    other_camera_start(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0004BFC0: make the common part of a camera (vtable 0x00229838) on what its base makes with no node given: a
+ * scale of 1, three zeros and a 1 of its own, and in the lens two values the base left at 0.5 and 1000: 1 and 250. */
+#define CAMERA_BASE_CONSTRUCT_VA 0x00111720u   /* thiscall (node, or 0: make one) */
+#define COMMON_CAMERA_VTABLE     0x00229838u
+#define CAMERA_START_VECTOR_VA   0x00278BECu
+#define COMMON_CAMERA_FAR        250.0f
+typedef struct {
+    uint32_t vtable;                 /* +0x00 */
+    uint8_t  unknown_0x04[0x0C];
+    uint32_t node;                   /* +0x10  CommonCameraNode * */
+    uint32_t unknown_0x14;
+    float    ones_0x18[3];           /* +0x18 */
+    ViewVec3 vector_0x24;            /* +0x24 */
+    float    zeros_0x30[2];          /* +0x30 */
+    float    one_0x38;               /* +0x38 */
+} CommonCamera;
+_Static_assert(offsetof(CommonCamera, node) == 0x10, "CommonCamera layout");
+_Static_assert(offsetof(CommonCamera, one_0x38) == 0x38, "CommonCamera layout");
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t lens; } CommonCameraNode;                  /* +0x18 */
+typedef struct { uint8_t unknown_0x00[0x2C]; float value_0x2C, value_0x30; } CommonCameraLens;   /* 0.5 and 1000 when made */
+
+static CommonCameraLens *common_camera_lens(const CommonCamera *camera)
+{
+    return GUEST(CommonCameraLens, GUEST(const CommonCameraNode, camera->node)->lens);
+}
+
+static void common_camera_construct(uint32_t camera_va)
+{
+    CommonCamera *camera = GUEST(CommonCamera, camera_va);
+    const uint32_t no_node = 0;
+    guest_thiscall(CAMERA_BASE_CONSTRUCT_VA, camera_va, 1, &no_node);
+    camera->vtable = COMMON_CAMERA_VTABLE;
+    camera->ones_0x18[0] = camera->ones_0x18[1] = camera->ones_0x18[2] = 1.0f;
+    camera->vector_0x24 = *GUEST(const ViewVec3, CAMERA_START_VECTOR_VA);
+    camera->one_0x38 = 1.0f;
+    camera->zeros_0x30[0] = camera->zeros_0x30[1] = 0.0f;
+    common_camera_lens(camera)->value_0x2C = 1.0f;
+    common_camera_lens(camera)->value_0x30 = COMMON_CAMERA_FAR;
+}
+
+/* thiscall, no arguments, one saved register, plain ret; the camera is the result. The base allocates a node and a
+ * lens and joins a list: camera_follow_writes_decline. */
+void camera_follow_glue_common_camera_construct(void)
+{
+    const uint32_t entry = g_esp, camera = g_ecx;
+    g_esp = entry - 4u;
+    common_camera_construct(camera);
+    g_esp = entry;
+    g_eax = camera;
+    guest_return(0);
+}
+
+/* 0x0004CA10 (vtable 0x002298F0 holds it): camera.SetParam: a script sets one of the camera's values, by the
+ * name's CRC, from its third argument on. Angles come in degrees. The default pitch and the heading take hold at
+ * once: the spring is put at the value and stopped. Any other name is passed over. */
+#define PARAM_ROTATE_X         0x5C788B33u
+#define PARAM_ROTATE_Z         0x55FAB05Du
+#define PARAM_SET_HEADING      0x737619E2u
+#define PARAM_DEFAULT_PITCH    0x2E569396u
+#define PARAM_DEFAULT_DISTANCE 0xC9BA5A20u
+#define PARAM_TARGET_OFFSET    0x8CF40CDAu
+#define PARAM_ANGLE_0x3DC      0x4D11B33Fu     /* these three: the names are not known */
+#define PARAM_ANGLE_0x3E4      0xDF0B7C25u
+#define PARAM_SWITCH           0x375CC234u
+#define PARAM_SWITCH_VA        0x0025AB78u     /* nothing else is known to read it */
+#define PARAM_NUMBER_VA        0x00139510u     /* all: thiscall on the Lua state; (index): the number, in ST0 */
+#define PARAM_IS_NIL_VA        0x00139490u     /* (index): lua_is_nil, in al */
+#define PARAM_COUNT_VA         0x001390A0u     /* (): how many values are on the stack */
+#define PARAM_ROTATE_X_VA      0x0004C3F0u     /* both: thiscall on the camera (float): the stick */
+#define PARAM_ROTATE_Z_VA      0x0004C450u
+#define PARAM_RADIANS_VA       0x00225C1Cu     /* pi / 180 */
+enum { PARAM_ARGUMENT = 3 };
+typedef struct { uint8_t unknown_0x000[0x3DC]; float angle_0x3DC, unknown_0x3E0, angle_0x3E4; } CameraTuningAngles;
+_Static_assert(offsetof(CameraTuningAngles, angle_0x3E4) == 0x3E4, "CameraTuningAngles layout");
+
+static double param_number(uint32_t lua, uint32_t index)
+{
+    guest_thiscall(PARAM_NUMBER_VA, lua, 1, &index);
+    return guest_pop_st0();
+}
+
+static float param_angle(uint32_t lua)
+{
+    return (float)x87_mul(param_number(lua, PARAM_ARGUMENT), game_float(PARAM_RADIANS_VA));
+}
+
+static void param_spring_set(CameraSpring *spring, float value)
+{
+    spring->value = spring->target = value;
+    spring->velocity = 0.0f;
+}
+
+/* on or off by the argument; turned over when there is none */
+static void param_switch(uint32_t lua)
+{
+    const uint32_t index = PARAM_ARGUMENT;
+    uint8_t on = *GUEST(const uint8_t, PARAM_SWITCH_VA) == 0;
+    if ((int32_t)guest_thiscall(PARAM_COUNT_VA, lua, 0, NULL) >= PARAM_ARGUMENT)
+        on = !(uint8_t)guest_thiscall(PARAM_IS_NIL_VA, lua, 1, &index);
+    *GUEST(uint8_t, PARAM_SWITCH_VA) = on;
+}
+
+/* the number goes to the stick's routine by way of the argument's slot (kept) */
+static void param_stick(uint32_t camera_va, uint32_t lua, uint32_t stick_va, uint32_t *slot)
+{
+    *slot = float_bits((float)param_number(lua, PARAM_ARGUMENT));
+    const uint32_t amount = *slot;
+    guest_thiscall(stick_va, camera_va, 1, &amount);
+}
+
+static void camera_set_param(uint32_t camera_va, uint32_t lua, uint32_t name, uint32_t *slot)
+{
+    FollowCamera *camera = GUEST(FollowCamera, camera_va);
+    const uint32_t tuning_va = GUEST(const CameraPlayer, camera->player)->tuning;
+    CameraTuning *tuning = GUEST(CameraTuning, tuning_va);
+    if (name == PARAM_ROTATE_X) {
+        param_stick(camera_va, lua, PARAM_ROTATE_X_VA, slot);
+    } else if (name == PARAM_ROTATE_Z) {
+        param_stick(camera_va, lua, PARAM_ROTATE_Z_VA, slot);
+    } else if (name == PARAM_DEFAULT_PITCH) {
+        tuning->default_pitch = param_angle(lua);
+        param_spring_set(&camera->pitch, tuning->default_pitch);
+    } else if (name == PARAM_SET_HEADING) {
+        param_spring_set(&camera->yaw, param_angle(lua));
+    } else if (name == PARAM_DEFAULT_DISTANCE) {
+        tuning->distance = (float)param_number(lua, PARAM_ARGUMENT);
+    } else if (name == PARAM_TARGET_OFFSET) {
+        tuning->offset.x = (float)param_number(lua, PARAM_ARGUMENT);
+        tuning->offset.y = (float)param_number(lua, PARAM_ARGUMENT + 1);
+        tuning->offset.z = (float)param_number(lua, PARAM_ARGUMENT + 2);
+    } else if (name == PARAM_ANGLE_0x3DC) {
+        GUEST(CameraTuningAngles, tuning_va)->angle_0x3DC = param_angle(lua);
+    } else if (name == PARAM_ANGLE_0x3E4) {
+        GUEST(CameraTuningAngles, tuning_va)->angle_0x3E4 = param_angle(lua);
+    } else if (name == PARAM_SWITCH) {
+        param_switch(lua);
+    }
+}
+
+/* thiscall (the Lua state, name), ret 8; up to three saved registers; no result. An argument that is no number is a
+ * script error, which has no bound: camera_follow_writes_decline. */
+void camera_follow_glue_set_param(void)
+{
+    const uint32_t entry = g_esp, lua = guest_arg(0), name = guest_arg(1);
+    g_esp = entry - 12u;
+    camera_set_param(g_ecx, lua, name, GUEST(uint32_t, entry + 4u));
+    g_esp = entry;
+    guest_return(8);
+}

@@ -3298,14 +3298,26 @@ static void scene_draw(uint32_t scene_va, uint32_t frame_va)
     scene_ground_draw(scene, frame_va);
 }
 
-/* thiscall, no arguments; the original aligns its frame to 16, and has 0x00139D50 touch the
- * pages of so large a frame first, which nothing here needs. It calls every drawable's own
- * method: draw_writes_decline. */
+#define DRAW_STACK_TAKE_VA 0x00139D50u       /* eax = bytes: the C runtime moves the stack down by them */
+
+/* room below `top`, taken as the original takes it; the stack then ends there */
+static void draw_stack_take(uint32_t top, uint32_t bytes)
+{
+    g_esp = top;
+    g_eax = bytes;
+    guest_thiscall(DRAW_STACK_TAKE_VA, 0, 0, NULL);
+    g_esp = top - bytes;
+}
+
+/* thiscall, no arguments; the original aligns its frame to 16, takes all but the three saved registers of it from the C
+ * runtime at once, and keeps no result. It calls every drawable's own method: draw_writes_decline. */
 void draw_glue_scene_draw(void)
 {
-    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(SceneFrame);
+    enum { SAVED = 12 };
+    const uint32_t entry = g_esp, scene = g_ecx, top = (entry - 4u) & ~15u, frame = top - (uint32_t)sizeof(SceneFrame);
+    draw_stack_take(top, (uint32_t)sizeof(SceneFrame) - SAVED);
     g_esp = frame;
-    scene_draw(g_ecx, frame);
+    scene_draw(scene, frame);
     g_esp = entry;
     guest_return(0);
 }
@@ -3406,6 +3418,137 @@ void draw_glue_skin_draw_depth(void)
 int draw_writes_skin_draw_depth(GuestRange *out, int max)
 {
     return add_write_range(out, max, draw_writes_skin_draw(out, max), g_esp + 4u, sizeof(uint32_t));
+}
+
+/* the base part of a SkinMesh, as of a Mesh; the bits are the skinned meshes' own */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint16_t flags;              /* +0x18  SKIN_MESH_... */
+    uint8_t  unknown_0x1A[6];
+    uint32_t resource;           /* +0x20  what holds its data */
+} SkinMeshBase;
+_Static_assert(offsetof(SkinMeshBase, flags) == 0x18, "SkinMeshBase layout");
+_Static_assert(offsetof(SkinMeshBase, resource) == 0x20, "SkinMeshBase layout");
+#define SKIN_DRAW_VA            0x000EE2F0u  /* thiscall (item, lit, flags, pass) */
+#define SKIN_DRAW_DEPTH_VA      0x000EE790u  /* thiscall (item, flags, pass) */
+enum { SKIN_MESH_FADES = 0x20, SKIN_MESH_REFLECTS = 0x40 };
+
+/* The matrices its reflections are worked out with; as mesh_reflection, but the matrix to view
+ * space goes in at the size it has. `slot` holds the camera's node meanwhile (kept). */
+static void skin_reflection(uint32_t item_va, uint32_t *slot)
+{
+    const uint32_t reflection = reflection_add();
+    uint32_t inverse_world;
+
+    guest_call(MAT4_TRANSPOSE_VA, reflection, item_va, 0, NULL);
+    *slot = camera_node_va();
+    node_inverse_refresh(*slot);
+    inverse_world = *slot + (uint32_t)offsetof(RenderNode, inverse_world);
+    guest_call(MAT4_MULTIPLY_TURNED_VA, reflection + (uint32_t)offsetof(RenderReflection, to_camera_node),
+               GUEST(const RenderItem, item_va)->node + (uint32_t)offsetof(RenderNode, world), 1, &inverse_world);
+    guest_call(MAT4_TRANSPOSE_VA, reflection + (uint32_t)offsetof(RenderReflection, camera_node_world),
+               camera_node_va() + (uint32_t)offsetof(RenderNode, world), 0, NULL);
+}
+
+static void skin_queue(uint32_t skin_va, uint32_t item_va, uint32_t lit, uint32_t flags, uint32_t pass)
+{
+    const uint32_t arguments[4] = { item_va, lit, flags, pass };
+    guest_thiscall(SKIN_DRAW_VA, skin_va, 4, arguments);
+}
+
+/* A half transparent one's depth, in a pass of its own; returns the number of the pass after it. */
+static uint32_t skin_queue_depth(uint32_t skin_va, uint32_t item_va)
+{
+    const uint32_t depth[3] = { item_va, 0, ++render_queue()->pass_serial };
+    guest_thiscall(SKIN_DRAW_DEPTH_VA, skin_va, 3, depth);
+    return ++render_queue()->pass_serial;
+}
+
+/* The copy of it that a node with a second copy wants, before everything else of the view. */
+static void skin_queue_second(uint32_t skin_va, uint32_t item_va, uint32_t lit)
+{
+    RenderQueue *queue = render_queue();
+    uint8_t *stack = GUEST(uint8_t, render_queue_va() + (uint32_t)offsetof(RenderQueue, group_stack));
+
+    stack[queue->group_depth] = queue->group;
+    queue->group = 0;
+    queue->group_depth++;
+    transform_project(transform_add(queue), item_va + (uint32_t)offsetof(RenderItem, second_to_view));
+    skin_queue(skin_va, item_va, lit, RENDER_OTHER_WINDING, RENDER_NO_PASS);
+    queue->group_depth--;
+    queue->group = stack[queue->group_depth];
+}
+
+/* 0x000EEBC0 (slot +0x10 of the skinned meshes' vtable 0x00234220): draw a skinned mesh; what
+ * mesh_item_draw is for a rigid one: a placement, its matrix, the matrices for reflections, fog,
+ * colours and lights, then its strips, after their depth when it is half transparent, and again
+ * for a second copy. */
+static void skin_item_draw(uint32_t skin_va, uint32_t item_va, uint32_t *slot)
+{
+    const SkinMeshBase *skin = GUEST(const SkinMeshBase, skin_va);
+    const RenderItem *item = GUEST(const RenderItem, item_va);
+    const uint32_t placement_va = placement_add();
+    const uint32_t fog_colour_va = placement_va + (uint32_t)offsetof(RenderPlacement, fog_colour);
+    RenderPlacement *placement = GUEST(RenderPlacement, placement_va);
+    uint32_t pass = RENDER_NO_PASS;
+
+    transform_project(transform_add(render_queue()), item_va);
+    if (skin->flags & SKIN_MESH_REFLECTS)
+        skin_reflection(item_va, slot);
+    guest_call(ITEM_FOG_VA, item_va, placement_va, 1, &fog_colour_va);
+    placement->colour_scale = item->colour_scale;
+    placement->colour_offset = item->colour_offset;
+    /* only the low byte of the slot is set: whether it is lit (kept) */
+    *slot = (*slot & ~0xFFu) | (guest_thiscall(ITEM_LIGHT_VA, GUEST_U32(CAMERA_GLOBAL_COPY_VA), 1, &item_va) & 0xFFu);
+    guest_thiscall(RESOURCE_TOUCH_VA, skin->resource, 0, NULL);
+
+    if (*GUEST(const float, GAME_FLOAT_1_VA) > item->opacity || (skin->flags & SKIN_MESH_FADES))
+        pass = skin_queue_depth(skin_va, item_va);
+    skin_queue(skin_va, item_va, *slot, 0, pass);
+    if (GUEST(const RenderNode, item->node)->flags & RENDER_NODE_SECOND_COPY)
+        skin_queue_second(skin_va, item_va, *slot);
+}
+
+/* thiscall (item); ret 4; four saved registers; a drawable's draw has no result. The argument's own
+ * slot is the original's local. */
+void draw_glue_skin_item_draw(void)
+{
+    const uint32_t entry = g_esp, item = guest_arg(0);
+    g_esp = entry - 0x10u;
+    skin_item_draw(g_ecx, item, GUEST(uint32_t, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The slot, what one skin_draw adds three times over (depth, itself, the second copy), the rest as for
+ * a rigid mesh. */
+int draw_writes_skin_item_draw(GuestRange *out, int max)
+{
+    const uint32_t item_va = guest_arg(0);
+    const RenderItem *item = GUEST(const RenderItem, item_va);
+    const SkinMesh *skin = GUEST(const SkinMesh, g_ecx);
+    const uint32_t materials = GUEST(const SkinState, item->model_state)->materials;
+    QueueUse use = { .placements = 1, .transforms = 2, .lightings = 1, .reflections = 1 };
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+
+    for (int32_t p = 0; p < skin->part_count && n >= 0; p++) {
+        const SkinPart *part = &GUEST(const SkinPart, skin->parts)[p];
+        for (int32_t s = 0; s < part->strip_count && n >= 0; s++) {
+            const SkinStrip *strip = &GUEST(const SkinStrip, part->strips)[s];
+            const uint32_t material = GUEST(const uint32_t, materials)[strip->material];
+            if (material_hidden(material))
+                continue;
+            use.entries += 3;
+            if (strip->bone_count != 0)
+                use.commands += 3u * ((strip->bone_count > 0 ? 4u * (uint32_t)strip->bone_count : 0u) + 1u);
+            n = material_ranges(out, max, n, material, &use);
+        }
+    }
+    n = queue_ranges(out, max, n, &use);
+    n = node_inverse_ranges(out, max, n, item->node);
+    if (GUEST(const SkinMeshBase, g_ecx)->flags & SKIN_MESH_REFLECTS)
+        n = node_inverse_ranges(out, max, n, camera_node_va());
+    return resources_touch_ranges(out, max, n, GUEST(const SkinMeshBase, g_ecx)->resource);
 }
 
 /* ------------------------------------------------- the effects' loose quads, a whole effect at a time */
@@ -3665,4 +3808,2814 @@ void draw_glue_pose_matrices_allocate(void)
     pose_matrices_allocate(GUEST(PoseMatrices, g_ecx), copies);
     g_esp = entry;
     guest_return(4);
+}
+
+/* 0x000EBFD0: make the draw queue in the storage at [0x00251D6C], if there is any: its lists and their
+ * blocks (0x000EBF00). */
+#define DRAW_QUEUE_CONSTRUCT_VA 0x000EBF00u  /* thiscall (); not readable yet */
+#define DRAW_QUEUE_FLAG_VA      0x00283828u  /* a byte; what it says is not known */
+
+static void draw_queue_create(void)
+{
+    const uint32_t queue = GUEST_U32(RENDER_QUEUE_GLOBAL_VA);
+    *GUEST(uint8_t, DRAW_QUEUE_FLAG_VA) = 0;
+    if (queue)
+        guest_thiscall(DRAW_QUEUE_CONSTRUCT_VA, queue, 0, NULL);
+}
+
+/* no arguments; plain ret (a tail jump); its one caller (0x000E0D40) uses no result. Eight blocks of some
+ * 860 KB in all: draw_writes_decline. */
+void draw_glue_draw_queue_create(void)
+{
+    draw_queue_create();
+    guest_return(0);
+}
+
+
+/* 0x000F7340 (slot +0x2C of the vtable 0x00234CBC, after the slot of 0x000F72A0): hand a request on to
+ * every part of the model, with the item's own state in it. */
+typedef struct { uint8_t unknown_0x00[0x2C]; uint32_t handle_request; } RequestedClass;   /* +0x2C  (request, what) */
+_Static_assert(offsetof(RequestedClass, handle_request) == 0x2C, "RequestedClass layout");
+
+static void bone_parts_pass_request(uint32_t model_va, uint32_t request_va, uint32_t what)
+{
+    const uint32_t arguments[2] = { request_va, what };
+    const PreparedPartsModel *model = GUEST(const PreparedPartsModel, model_va);
+    PrepareRequest *request = GUEST(PrepareRequest, request_va);
+    const RenderItem *item = GUEST(const RenderItem, request->item);
+
+    request->item = 0;
+    request->state = item->model_state;
+    for (int32_t i = 0; i < model->part_count; i++) {
+        const uint32_t part = GUEST(const BonePart, model->parts)[i].model;
+        guest_thiscall(GUEST(const RequestedClass, GUEST_U32(part))->handle_request, part, 2, arguments);
+    }
+}
+
+/* thiscall (request, what); ret 8; no result of its own. The parts are of any class:
+ * draw_writes_decline. */
+void draw_glue_bone_parts_pass_request(void)
+{
+    const uint32_t entry = g_esp, request = guest_arg(0), what = guest_arg(1);
+    g_esp = entry - 16u;
+    bone_parts_pass_request(g_ecx, request, what);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x000AF8C0: draw the ambient effects that are waiting or shown (the list at +4). It takes down where the player's camera stands and which way it looks,
+ * lends the drawing 400 records of 40 bytes on the stack (0x000B0DA0 keeps their address), and calls the draw method of every effect whose sphere the
+ * view holds. The view's far distance is 50 while they are tested and 150 afterwards, whatever it was (kept). */
+#define EFFECT_ROOM_SET_VA    0x000B0DA0u    /* registers: the room, how many records */
+#define EFFECT_VEC3_SUB_VA    0x000D4820u    /* registers: out, a; (b): out = a - b */
+#define EFFECT_VEC3_UNIT_VA   0x000D5010u    /* registers: v, in place */
+#define EFFECT_WORLD_VA       0x00286768u    /* World * */
+enum { EFFECT_ROOM_BYTES = 0x3E80, EFFECT_ROOM_RECORDS = 400 };
+typedef struct {
+    uint32_t vtable;             /* +0x00  AmbientShownVtable * */
+    float    centre[3];          /* +0x04 */
+    uint8_t  unknown_0x10[0x0C];
+    float    radius;             /* +0x1C */
+    uint32_t next, prev;         /* +0x20, +0x24  AmbientShown *, or 0 */
+    float    left;               /* +0x28  above 0: there is something to show */
+    uint8_t  fades;              /* +0x2C  it is to go out; cleared once nothing of it is seen */
+} AmbientShown;
+_Static_assert(offsetof(AmbientShown, radius) == 0x1C && offsetof(AmbientShown, fades) == 0x2C, "AmbientShown layout");
+typedef struct {
+    uint32_t destroy;            /* +0x00  (1) */
+    uint32_t started, stopped;   /* +0x04, +0x08  () */
+    uint32_t step;               /* +0x0C  (dt) */
+    uint32_t draw;               /* +0x10  () */
+    uint32_t unknown_0x14;
+    uint32_t wind_set;           /* +0x18  (the player's place, direction, speed) */
+    uint32_t seen;               /* +0x1C  () -> how much of it is seen, on the x87 */
+} AmbientShownVtable;
+typedef struct {
+    uint32_t waiting, shown;     /* +0x00, +0x04  the first AmbientShown of each */
+    ViewVec3 velocity;           /* +0x08  of the player and what carries him */
+    ViewVec3 place;              /* +0x14  the player's, the last frame */
+    ViewVec3 bone;               /* +0x20  a place in his model, the last frame */
+    ViewVec3 above;              /* +0x2C */
+    int32_t  shown_count;        /* +0x38 */
+    ViewVec3 eye, look;          /* +0x3C, +0x48 */
+    uint32_t touching;           /* +0x54  AmbientPhantom *, or 0 */
+    uint8_t  unknown_0x58[8];
+    float    low[4], high[4];    /* +0x60, +0x70  its box about the player */
+} AmbientEffects;
+_Static_assert(offsetof(AmbientEffects, shown_count) == 0x38 && offsetof(AmbientEffects, look) == 0x48, "AmbientEffects layout");
+_Static_assert(offsetof(AmbientEffects, low) == 0x60, "AmbientEffects layout");
+typedef struct { uint8_t unknown_0x0000[0x304C]; uint32_t players; } AmbientWorld;             /* +0x304C  AmbientPlayers * */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t camera; } AmbientPlayers;                /* +0x14  AmbientCamera *, or 0 */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t node; } AmbientCamera;                   /* +0x10  CameraNode * */
+typedef struct { uint8_t unknown_0x000[0x10C]; float far_distance; } AmbientView;              /* +0x10C  in the shared camera */
+typedef struct { float in_view[4]; float centre[3], radius; uint32_t flags; } AmbientFrame;    /* the original's locals */
+_Static_assert(sizeof(AmbientFrame) == 0x24, "AmbientFrame size");
+
+static void ambient_eye_take(uint32_t effects_va)
+{
+    AmbientEffects *effects = GUEST(AmbientEffects, effects_va);
+    const uint32_t camera = GUEST(const AmbientPlayers, GUEST(const AmbientWorld, GUEST_U32(EFFECT_WORLD_VA))->players)->camera;
+    const uint32_t look = effects_va + (uint32_t)offsetof(AmbientEffects, look);
+    if (!camera)
+        return;
+    const uint32_t node = GUEST(const AmbientCamera, camera)->node, position = node + (uint32_t)offsetof(CameraNode, position);
+    effects->eye = GUEST(const CameraNode, node)->position;
+    guest_call(EFFECT_VEC3_SUB_VA, look, GUEST(const CameraNode, node)->lens + (uint32_t)offsetof(CameraLens, target), 1, &position);
+    guest_call(EFFECT_VEC3_UNIT_VA, look, 0, 0, NULL);
+}
+
+static bool ambient_in_view(const AmbientShown *effect, uint32_t frame_va)
+{
+    AmbientFrame *f = GUEST(AmbientFrame, frame_va);
+    const uint32_t test[4] = { frame_va + (uint32_t)offsetof(AmbientFrame, centre), shared_camera_va() + (uint32_t)offsetof(SharedCamera, view),
+                               frame_va, frame_va + (uint32_t)offsetof(AmbientFrame, flags) };
+    memcpy(f->centre, effect->centre, sizeof f->centre);
+    f->radius = x87_float_copy(effect->radius);
+    f->flags = 0;
+    return (guest_thiscall(FRUSTUM_SPHERE_TEST_VA, shared_camera_va(), 4, test) & 0xFFu) != 0;
+}
+
+static void ambient_effects_draw(uint32_t effects_va, uint32_t frame_va, uint32_t room_va)
+{
+    ambient_eye_take(effects_va);
+    draw_stack_take(room_va + EFFECT_ROOM_BYTES, EFFECT_ROOM_BYTES);
+    guest_call(EFFECT_ROOM_SET_VA, room_va, EFFECT_ROOM_RECORDS, 0, NULL);
+    AmbientView *view = GUEST(AmbientView, shared_camera_va());
+    for (uint32_t va = GUEST(const AmbientEffects, effects_va)->shown; va; va = GUEST(const AmbientShown, va)->next) {
+        view->far_distance = 50.0f;
+        if (ambient_in_view(GUEST(const AmbientShown, va), frame_va))
+            guest_thiscall(GUEST(const AmbientShownVtable, GUEST_U32(va))->draw, va, 0, NULL);
+    }
+    view->far_distance = 150.0f;
+}
+
+/* thiscall, no arguments; a frame pointer, 0x24 bytes of locals and two saved registers, and below them the room, whose address stays in a global, so it is
+ * put where the original has it; no result. Every effect draws by its own method: draw_writes_decline. */
+void draw_glue_ambient_effects_draw(void)
+{
+    const uint32_t entry = g_esp, frame = entry - 4u - (uint32_t)sizeof(AmbientFrame), room = frame - 8u - EFFECT_ROOM_BYTES;
+    g_esp = frame - 8u;
+    ambient_effects_draw(g_ecx, frame, room);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0005CA40 (in a vtable): draw one of two layers of the game's picture: 1, the ambient effects and the things of the
+ * list at 0x00265CA8; 2, the movie, if one plays, and the screens. */
+#define LAYER_EFFECTS_DRAW_VA 0x000AF8C0u    /* thiscall (): ambient_effects_draw */
+#define LAYER_EFFECTS_VA      0x00270900u    /* holds the ambient effects */
+#define LAYER_THINGS_DRAW_VA  0x00093B30u    /* thiscall (): those of the list that are shown */
+#define LAYER_THINGS_VA       0x00265CA8u    /* holds the list */
+#define LAYER_MOVIE_DRAW_VA   0x00122760u    /* (): movie_draw */
+#define LAYER_SCREENS_DRAW_VA 0x000F86D0u    /* () */
+enum { LAYER_EFFECTS = 1, LAYER_SCREENS = 2 };
+
+static void picture_layer_draw(uint32_t layer)
+{
+    if (layer == LAYER_EFFECTS) {
+        guest_thiscall(LAYER_EFFECTS_DRAW_VA, GUEST_U32(LAYER_EFFECTS_VA), 0, NULL);
+        guest_thiscall(LAYER_THINGS_DRAW_VA, GUEST_U32(LAYER_THINGS_VA), 0, NULL);
+    } else if (layer == LAYER_SCREENS) {
+        guest_thiscall(LAYER_MOVIE_DRAW_VA, 0, 0, NULL);
+        guest_thiscall(LAYER_SCREENS_DRAW_VA, 0, 0, NULL);
+    }
+}
+
+/* one argument, ret 4, no saved registers; eax is its last call's: no result. draw_writes_decline */
+void draw_glue_picture_layer_draw(void)
+{
+    picture_layer_draw(guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x00093480: draw a ribbon along a curve, twice, the second standing at right angles to the first, so that it is seen from every side. The curve is a
+ * spline_path (0x00092330); each of `n` steps along it but the first two and the last two gives two points across it. Both ribbons begin in the curve's
+ * first point and end in its last, doubled, and are one strip: the vertices between them are marked. The colour is the ribbon's, times the two colours
+ * of what it is painted with; the picture is repeated along it. Nothing is drawn when the sphere about it is out of view. */
+#define RIBBON_PATH_POINT_VA  0x00092330u    /* thiscall on the path (time, position out, direction out): spline_path_point */
+#define RIBBON_COPY_VA        0x000932C0u    /* thiscall (from): record37_copy */
+#define RIBBON_PICTURE_AT_VA  0x000E5B00u    /* thiscall on the paint (out, uv): mat_map_point2 */
+#define RIBBON_PICTURE_MAP_VA 0x00093290u    /* registers: paint or 0, uv in place */
+#define RIBBON_COLOUR_TIMES_VA 0x000D49A0u   /* registers: a, b: a *= b */
+#define RIBBON_STEPS_VA       0x00249EA8u    /* int, 20; in writable data */
+#define RIBBON_WHITE_VA       0x00278BF8u    /* four floats */
+#define RIBBON_HALF_VA        0x00225C3Cu    /* 0.5f */
+enum { RIBBON_FIRST_STEP = 2 };
+typedef struct { ViewVec3 position; ViewVec2 picture; float colour[4]; uint8_t joins, unknown_0x25[3]; } RibbonVertex;   /* +0x24: between two ribbons */
+_Static_assert(offsetof(RibbonVertex, joins) == 0x24 && sizeof(RibbonVertex) == 0x28, "RibbonVertex layout");
+typedef struct { uint8_t unknown_0x00[0x74]; ViewVec3 start, end; uint8_t unknown_0x8C[0x10]; float length; } RibbonPath;   /* +0x74, +0x80, +0x9C */
+_Static_assert(offsetof(RibbonPath, length) == 0x9C, "RibbonPath layout");
+typedef struct { float repeats, unknown_0x04, half_width; } RibbonShape;                       /* repeats: for each unit of length */
+typedef struct { uint8_t unknown_0x00[0x50]; float colour[3], more[3]; } RibbonPaint;          /* +0x50, +0x5C */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t path, shape;        /* +0x0C, +0x10  0: nothing is drawn */
+    float    colour[4];          /* +0x14 */
+    uint32_t paint;              /* +0x24  RibbonPaint *, or 0 */
+    uint8_t  unknown_0x28[0x18];
+    uint8_t  is_shown;           /* +0x40 */
+} Ribbon;
+_Static_assert(offsetof(Ribbon, paint) == 0x24 && offsetof(Ribbon, is_shown) == 0x40, "Ribbon layout");
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t strip_draw; } RibbonCameraVtable;        /* +0x30  (vertices, count, paint, depth) */
+typedef struct {                             /* the original's locals, in another order */
+    ParticleSphere in_view, sphere;
+    float    colour[4];
+    ViewVec3 at, along, across, over, up;
+    ViewVec2 picture, mapped;
+    uint32_t flags;
+} RibbonFrame;
+_Static_assert(sizeof(RibbonFrame) <= 0x104, "RibbonFrame size");
+typedef struct { uint32_t self, frame, vertices; int32_t steps, first, second; } RibbonDrawing;    /* first, second: the next vertex of each ribbon */
+#define RIBBON_LOCAL(d, member) ((d)->frame + (uint32_t)offsetof(RibbonFrame, member))
+
+static bool ribbon_in_view(const RibbonDrawing *d)
+{
+    RibbonFrame *f = GUEST(RibbonFrame, d->frame);
+    const uint32_t path_va = GUEST(const Ribbon, d->self)->path, end = path_va + (uint32_t)offsetof(RibbonPath, end);
+    const uint32_t sphere = RIBBON_LOCAL(d, sphere), half = draw_float_bits(0.5f);
+    const uint32_t view = shared_camera_va() + (uint32_t)offsetof(SharedCamera, view);
+    const uint32_t test[4] = { sphere, view, RIBBON_LOCAL(d, in_view), RIBBON_LOCAL(d, flags) };
+    guest_call(VEC3_ADD_VA, sphere, path_va + (uint32_t)offsetof(RibbonPath, start), 1, &end);
+    guest_call(VEC3_SCALE_VA, sphere, sphere, 1, &half);
+    f->sphere.radius = (float)x87_mul(GUEST(const RibbonPath, path_va)->length, *GUEST(const float, RIBBON_HALF_VA));
+    guest_call(SPHERE_TRANSFORM_VA, RIBBON_LOCAL(d, in_view), sphere, 1, &view);
+    return (guest_thiscall(FRUSTUM_SPHERE_TEST_VA, shared_camera_va(), 4, test) & 0xFFu) != 0;
+}
+
+static void ribbon_colour_set(const RibbonDrawing *d)
+{
+    RibbonFrame *f = GUEST(RibbonFrame, d->frame);
+    const uint32_t paint_va = GUEST(const Ribbon, d->self)->paint;
+    for (int i = 0; i < 4; i++)
+        f->colour[i] = 1.0f;
+    if (paint_va) {
+        const RibbonPaint *paint = GUEST(const RibbonPaint, paint_va);
+        for (int i = 0; i < 3; i++)
+            f->colour[i] = (float)x87_add(paint->colour[i], paint->more[i]);
+    }
+    guest_call(RIBBON_COLOUR_TIMES_VA, RIBBON_LOCAL(d, colour), d->self + (uint32_t)offsetof(Ribbon, colour), 0, NULL);
+}
+
+static RibbonVertex *ribbon_vertex(const RibbonDrawing *d, int32_t i) { return &GUEST(RibbonVertex, d->vertices)[i]; }
+
+static void ribbon_vertex_set(RibbonVertex *v, const ViewVec3 *position, const ViewVec2 *picture, const float *colour)
+{
+    v->position = *position;
+    v->picture = *picture;
+    memcpy(v->colour, colour, sizeof v->colour);
+    v->joins = 0;
+}
+
+static void ribbon_vertex_copy(RibbonVertex *to, const RibbonVertex *from) { memcpy(to, from, offsetof(RibbonVertex, unknown_0x25)); }
+
+/* where in the picture (u, v) lies for this paint */
+static ViewVec2 ribbon_picture_at(const RibbonDrawing *d, float u, float v)
+{
+    RibbonFrame *f = GUEST(RibbonFrame, d->frame);
+    const uint32_t args[2] = { RIBBON_LOCAL(d, mapped), RIBBON_LOCAL(d, picture) }, paint = GUEST(const Ribbon, d->self)->paint;
+    f->picture = (ViewVec2){ u, v };
+    if (!paint)
+        return f->picture;
+    guest_thiscall(RIBBON_PICTURE_AT_VA, paint, 2, args);
+    return f->mapped;
+}
+
+static void ribbon_begin(const RibbonDrawing *d)
+{
+    RibbonFrame *f = GUEST(RibbonFrame, d->frame);
+    const Ribbon *ribbon = GUEST(const Ribbon, d->self);
+    const uint32_t size = (uint32_t)sizeof(RibbonVertex), second = d->vertices + (uint32_t)(2 * d->steps - 2) * size;
+    f->picture = (ViewVec2){ 0.0f, 0.5f };
+    guest_call(RIBBON_PICTURE_MAP_VA, ribbon->paint, RIBBON_LOCAL(d, picture), 0, NULL);
+    ribbon_vertex_set(ribbon_vertex(d, 0), &GUEST(const RibbonPath, ribbon->path)->start, &f->picture, GUEST(const float, RIBBON_WHITE_VA));
+    guest_thiscall(RIBBON_COPY_VA, d->vertices + size, 1, &d->vertices);
+    guest_thiscall(RIBBON_COPY_VA, second, 1, &d->vertices);
+    guest_thiscall(RIBBON_COPY_VA, second + size, 1, &d->vertices);
+}
+
+/* a vertex beside the curve */
+static void ribbon_side_put(const RibbonDrawing *d, int32_t i, uint32_t way_va, float distance, const ViewVec2 *picture)
+{
+    RibbonFrame *f = GUEST(RibbonFrame, d->frame);
+    const uint32_t bits = draw_float_bits(distance);
+    const ViewVec3 middle = f->at;
+    guest_call(VEC3_ADD_SCALED_VA, RIBBON_LOCAL(d, at), way_va, 1, &bits);
+    ribbon_vertex_set(ribbon_vertex(d, i), &f->at, picture, f->colour);
+    f->at = middle;
+}
+
+static void ribbon_step(RibbonDrawing *d, float time, float u)
+{
+    RibbonFrame *f = GUEST(RibbonFrame, d->frame);
+    const Ribbon *ribbon = GUEST(const Ribbon, d->self);
+    const uint32_t across = RIBBON_LOCAL(d, across), over = RIBBON_LOCAL(d, over), along = RIBBON_LOCAL(d, along), up = RIBBON_LOCAL(d, up);
+    const uint32_t at[3] = { draw_float_bits(time), RIBBON_LOCAL(d, at), along };
+    guest_thiscall(RIBBON_PATH_POINT_VA, ribbon->path, 3, at);
+    const ViewVec2 low = ribbon_picture_at(d, u, 0.0f), high = ribbon_picture_at(d, u, 1.0f);
+    f->up = (ViewVec3){ 0.0f, 0.0f, 1.0f };
+    guest_call(VEC3_CROSS_VA, across, along, 1, &up);
+    guest_call(VEC3_CROSS_VA, over, across, 1, &along);
+    const float half_width = GUEST(const RibbonShape, ribbon->shape)->half_width;
+    ribbon_side_put(d, d->first++, over, half_width, &low);
+    ribbon_side_put(d, d->first++, over, -half_width, &high);
+    ribbon_side_put(d, d->second++, across, -half_width, &low);
+    ribbon_side_put(d, d->second++, across, half_width, &high);
+}
+
+/* the last point, twice for each ribbon, and the two vertices that join them */
+static void ribbon_end(const RibbonDrawing *d, float u)
+{
+    const ViewVec2 picture = ribbon_picture_at(d, u, 0.5f);
+    RibbonVertex *last = ribbon_vertex(d, d->first);
+    ribbon_vertex_set(last, &GUEST(const RibbonPath, GUEST(const Ribbon, d->self)->path)->end, &picture, GUEST(const float, RIBBON_WHITE_VA));
+    ribbon_vertex_copy(ribbon_vertex(d, d->first + 1), last);
+    ribbon_vertex_copy(ribbon_vertex(d, d->second), last);
+    ribbon_vertex_copy(ribbon_vertex(d, d->second + 1), last);
+    ribbon_vertex_copy(ribbon_vertex(d, d->first + 2), ribbon_vertex(d, d->first + 1));
+    ribbon_vertex_copy(ribbon_vertex(d, d->first + 3), ribbon_vertex(d, d->first + 4));
+    ribbon_vertex(d, d->first + 2)->joins = 1;
+    ribbon_vertex(d, d->first + 3)->joins = 1;
+}
+
+static int32_t ribbon_vertex_count(int32_t steps) { return steps * 4 - 6; }
+
+static void ribbon_draw(uint32_t self, uint32_t frame_va, uint32_t vertices_va)
+{
+    const Ribbon *ribbon = GUEST(const Ribbon, self);
+    const RibbonFrame *f = GUEST(const RibbonFrame, frame_va);
+    RibbonDrawing d = { self, frame_va, vertices_va, (int32_t)GUEST_U32(RIBBON_STEPS_VA), RIBBON_FIRST_STEP, 0 };
+    if (!ribbon->path || !ribbon->shape || !ribbon->is_shown || !ribbon_in_view(&d))
+        return;
+    const float depth = (float)x87_add(f->in_view.radius, f->in_view.z);
+    const uint32_t room = (uint32_t)ribbon_vertex_count(d.steps) * (uint32_t)sizeof(RibbonVertex);
+    draw_stack_take(vertices_va + room, room);
+    ribbon_colour_set(&d);
+    ribbon_begin(&d);
+
+    const double parts = d.steps - 1, exact = x87_div(*GUEST(const float, GAME_FLOAT_1_VA), parts);
+    const float step = (float)exact;
+    const float repeat = (float)x87_div(x87_mul(GUEST(const RibbonPath, ribbon->path)->length, GUEST(const RibbonShape, ribbon->shape)->repeats), parts);
+    float time = step, u = repeat;
+    d.second = 2 * d.steps;
+    for (int32_t i = RIBBON_FIRST_STEP; i < (int32_t)GUEST_U32(RIBBON_STEPS_VA) - 2; i++) {
+        ribbon_step(&d, time, u);
+        time = (float)x87_add(time, step);
+        u = (float)x87_add(u, repeat);
+    }
+    ribbon_end(&d, u);
+    const uint32_t strip[4] = { vertices_va, (uint32_t)ribbon_vertex_count(d.steps), ribbon->paint, draw_float_bits(depth) };
+    guest_thiscall(GUEST(const RibbonCameraVtable, GUEST_U32(shared_camera_va()))->strip_draw, shared_camera_va(), 4, strip);
+}
+
+/* thiscall, no arguments; a frame pointer, 0x104 bytes of locals and three saved registers, and below them the vertices (0x00139D50 makes the room); no
+ * result. The strip goes into the draw queue and its buffers: draw_writes_decline. */
+void draw_glue_ribbon_draw(void)
+{
+    const uint32_t entry = g_esp, frame = entry - 4u - 0x104u;
+    const uint32_t vertices = frame - 12u - (uint32_t)ribbon_vertex_count((int32_t)GUEST_U32(RIBBON_STEPS_VA)) * (uint32_t)sizeof(RibbonVertex);
+    g_esp = frame - 12u;
+    ribbon_draw(g_ecx, frame, vertices);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000AFEC0: the frame of the ambient effects (insects, leaves, dust and the like round the player). In order:
+ *   - how fast the player moves, from his place in the last frame, and what a place in his model adds to that;
+ *   - the loose things his box touches are pushed along: aside, and a little against his way;
+ *   - every effect shown is told his place, direction and speed, and stepped. One that is over is taken out and deleted. Of the others the one that
+ *     matters least is looked for; one with nothing left to show matters least of all;
+ *   - of those waiting the one that matters most is looked for;
+ *   - when that one matters more, the least one makes room for it, at once if nothing of it is left, and it is shown when fewer are than may be. When
+ *     it does not, and as many are shown as may be, all that are seen are told to fade.
+ * How much one matters is how near it is to where the camera looks (0x000B0C40). Without a camera the original scores with whatever its frame holds;
+ * so does this with its own. */
+#define AMBIENT_PLAYER_HOLDER_VA 0x0025FCECu /* -> an object with the player at +0x38 */
+#define AMBIENT_ABOVE_VA      0x00230640u    /* 0.26f */
+#define AMBIENT_ASIDE_VA      0x00228DC4u    /* 0.05f */
+#define AMBIENT_AGAINST_VA    0x0023063Cu    /* 0.01f */
+#define AMBIENT_NOTHING_SCORE_VA 0x00230638u /* -2.0f */
+#define AMBIENT_GONE_SCORE_VA 0x002262E8u    /* -1.0f */
+#define AMBIENT_MOST_VA       0x0024B03Cu    /* int, 5; in writable data */
+#define AMBIENT_LENGTH_VA     0x000D4E40u    /* registers: v; on the x87 */
+#define AMBIENT_BOX_SET_VA    0x000C0270u    /* thiscall on the phantom (box): box_phantom_set_bounds */
+#define AMBIENT_WAKE_VA       0x000BAF70u    /* thiscall on a rigid body () */
+#define AMBIENT_ASLEEP_VA     0x000BAF50u    /* thiscall on a rigid body (byte out) -> it: attached_byte_29 */
+#define AMBIENT_FADED_VA      0x000B0BC0u    /* thiscall on an effect (): it need not fade any more */
+#define AMBIENT_SCORE_VA      0x000B0C40u    /* thiscall on an effect (eye, look, side), on the x87: probe_closeness_score */
+#define AMBIENT_LIVES_VA      0x000AF600u    /* thiscall on an effect (); al: it fades, or has something left */
+#define AMBIENT_PUT_BACK_VA   0x000AFA10u    /* thiscall (effect): from the shown to the waiting */
+#define AMBIENT_SHOW_VA       0x000AF9C0u    /* thiscall (effect): from the waiting to the shown */
+typedef struct { uint8_t unknown_0x00[0x38]; uint32_t player; } AmbientPlayerHolder;            /* +0x38 */
+typedef struct { uint8_t unknown_0x00[0x38]; uint32_t character; } AmbientPlayer;               /* +0x38 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t place_vtable; uint8_t unknown_0x1C[0x0C]; uint32_t model; } AmbientCharacter;   /* +0x18, +0x28 */
+typedef struct { uint8_t unknown_0x00[0x68]; uint32_t above_get; } AmbientCharacterVtable;      /* +0x68  (out) -> it */
+typedef struct { float m[3][4]; ViewVec3 bone; } AmbientPose;
+typedef struct { uint8_t unknown_0x00[0x30]; AmbientPose pose; } AmbientPosed;                  /* +0x60: the place */
+_Static_assert(offsetof(AmbientPosed, pose) + offsetof(AmbientPose, bone) == 0x60, "AmbientPosed layout");
+typedef struct { uint8_t unknown_0x00[0x80]; uint32_t touched; int32_t count; } AmbientPhantom; /* +0x80, +0x84  AmbientTouched *[] */
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t body; } AmbientTouched;                   /* +0x20 */
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t motion; uint32_t unknown_0x40, attached; } AmbientBody;   /* +0x3C, +0x44 */
+_Static_assert(offsetof(AmbientBody, attached) == 0x44, "AmbientBody layout");
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0xAC]; float centre[4]; } AmbientMotion; /* +0xB0 */
+_Static_assert(offsetof(AmbientMotion, centre) == 0xB0, "AmbientMotion layout");
+typedef struct { uint8_t unknown_0x00[0x60]; uint32_t push_at; } AmbientMotionVtable;           /* +0x60  (impulse, point) */
+typedef struct {                             /* the original's locals that go to others, where it has them; aligned to 16 */
+    uint8_t  unknown_0x00[0x54];
+    union { ViewVec3 added, up; };           /* +0x54  one after the other */
+    uint8_t  unknown_0x60[7];
+    uint8_t  is_asleep;                      /* +0x67 */
+    ViewVec3 wind;                           /* +0x68 */
+    uint8_t  unknown_0x74[4];
+    ViewVec3 look;                           /* +0x78 */
+    uint8_t  unknown_0x84[0x0C];
+    ViewVec3 above;                          /* +0x90 */
+    uint8_t  unknown_0x9C[8];
+    ViewVec3 eye;                            /* +0xA4 */
+    uint8_t  unknown_0xB0[0x14];
+    ViewVec3 side;                           /* +0xC4 */
+    float    impulse[4], point[4], box[2][4];                    /* +0xD0, +0xE0, +0xF0 */
+} AmbientStepFrame;
+_Static_assert(offsetof(AmbientStepFrame, is_asleep) == 0x67 && offsetof(AmbientStepFrame, look) == 0x78, "AmbientStepFrame layout");
+_Static_assert(offsetof(AmbientStepFrame, side) == 0xC4 && offsetof(AmbientStepFrame, impulse) == 0xD0, "AmbientStepFrame layout");
+_Static_assert(sizeof(AmbientStepFrame) == 0x110, "AmbientStepFrame size");
+#define AMBIENT_LOCAL(frame_va, member) ((frame_va) + (uint32_t)offsetof(AmbientStepFrame, member))
+
+static void ambient_velocity_take(uint32_t effects_va, float per_second)
+{
+    const uint32_t velocity = effects_va + (uint32_t)offsetof(AmbientEffects, velocity), last = effects_va + (uint32_t)offsetof(AmbientEffects, place);
+    const uint32_t bits = draw_float_bits(per_second);
+    AmbientEffects *effects = GUEST(AmbientEffects, effects_va);
+    const ViewVec3 now = effects->velocity;
+    guest_call(EFFECT_VEC3_SUB_VA, velocity, velocity, 1, &last);
+    guest_call(VEC3_SCALE_VA, velocity, velocity, 1, &bits);
+    effects->place = now;
+}
+
+/* the player's place, for now where the velocity goes, and a place a little above what he answers */
+static void ambient_place_take(uint32_t effects_va, uint32_t character_va, uint32_t frame_va)
+{
+    AmbientEffects *effects = GUEST(AmbientEffects, effects_va);
+    const uint32_t place = character_va + (uint32_t)offsetof(AmbientCharacter, place_vtable), above = AMBIENT_LOCAL(frame_va, above);
+    const ViewVec3 now = *GUEST(const ViewVec3, guest_thiscall(GUEST_U32(GUEST_U32(place)), place, 0, NULL));
+    effects->above = *GUEST(const ViewVec3, guest_thiscall(GUEST(const AmbientCharacterVtable, GUEST_U32(character_va))->above_get, character_va, 1, &above));
+    effects->above.z = (float)x87_add(effects->above.z, *GUEST(const float, AMBIENT_ABOVE_VA));
+    effects->velocity = now;
+}
+
+static float ambient_sum3(const float *v) { return v[2] + (v[1] + v[0]); }
+
+static void ambient_times(float *out, const float *a, const float *b)
+{
+    for (int i = 0; i < 4; i++)
+        out[i] = a[i] * b[i];
+}
+
+static float ambient_length_sq(const float *v)
+{
+    float squares[4];
+    ambient_times(squares, v, v);
+    return ambient_sum3(squares);
+}
+
+/* 1 / |v| of its square: the estimate and one Newton step, as everywhere in the physics */
+static float ambient_unit_factor(float squared)
+{
+    const float r = sse_rsqrtss(squared);
+    return (0.5f * r) * (3.0f - (squared * r) * r);
+}
+
+/* away = unit(rel) * 0.05 |v|;  against = unit(unit(away) - unit(v)) * 0.01 |v|;  the impulse is half their sum, without z */
+static void ambient_impulse(float *out, const float *rel, const float *velocity)
+{
+    const float velocity_sq = ambient_length_sq(velocity), speed = sqrtf(velocity_sq);
+    const float aside = (float)x87_mul(speed, *GUEST(const float, AMBIENT_ASIDE_VA));
+    const float back = (float)x87_mul(speed, *GUEST(const float, AMBIENT_AGAINST_VA));
+    const float unit_rel = ambient_unit_factor(ambient_length_sq(rel)), unit_velocity = ambient_unit_factor(velocity_sq);
+    float away[4], between[4];
+    for (int i = 0; i < 4; i++)
+        away[i] = aside * (unit_rel * rel[i]);
+    const float unit_away = ambient_unit_factor(ambient_length_sq(away));
+    for (int i = 0; i < 4; i++)
+        between[i] = unit_away * away[i] - unit_velocity * velocity[i];
+    const float unit_between = ambient_unit_factor(ambient_length_sq(between));
+    for (int i = 0; i < 4; i++)
+        out[i] = 0.5f * (away[i] + back * (unit_between * between[i]));
+    out[2] = 0.0f;
+}
+
+static void ambient_body_push(const AmbientEffects *effects, uint32_t body_va, const float *player, uint32_t frame_va)
+{
+    static const float k_beside[4] = { 0.05f, 0.02f, 0.04f, 0.0f };
+    AmbientStepFrame *f = GUEST(AmbientStepFrame, frame_va);
+    const float velocity[4] = { effects->velocity.x, effects->velocity.y, 0.0f, 0.0f };
+    const uint32_t push[2] = { AMBIENT_LOCAL(frame_va, impulse), AMBIENT_LOCAL(frame_va, point) }, asleep = AMBIENT_LOCAL(frame_va, is_asleep);
+    const AmbientBody *body = GUEST(const AmbientBody, body_va);
+    float rel[4], along[4];
+    guest_thiscall(AMBIENT_WAKE_VA, body_va, 0, NULL);
+    const AmbientMotion *motion = GUEST(const AmbientMotion, body->motion);
+    for (int i = 0; i < 4; i++) {
+        f->point[i] = motion->centre[i] + k_beside[i];
+        rel[i] = motion->centre[i] - player[i];
+    }
+    ambient_times(along, rel, velocity);
+    if (!(ambient_sum3(along) > *GUEST(const float, GAME_FLOAT_0_VA)))
+        return;
+    ambient_impulse(f->impulse, rel, velocity);
+    if (*GUEST(const uint8_t, guest_thiscall(AMBIENT_ASLEEP_VA, body_va, 1, &asleep)) == 0 && body->attached)
+        guest_thiscall(AMBIENT_WAKE_VA, body_va, 0, NULL);
+    guest_thiscall(GUEST(const AmbientMotionVtable, GUEST_U32(body->motion))->push_at, body->motion, 2, push);
+}
+
+static void ambient_touched_push(uint32_t effects_va, uint32_t frame_va)
+{
+    const AmbientEffects *effects = GUEST(const AmbientEffects, effects_va);
+    AmbientStepFrame *f = GUEST(AmbientStepFrame, frame_va);
+    const float player[4] = { effects->place.x, effects->place.y, effects->place.z, 0.0f };
+    const uint32_t box = AMBIENT_LOCAL(frame_va, box);
+    if (!effects->touching)
+        return;
+    for (int i = 0; i < 4; i++) {
+        f->box[0][i] = effects->low[i] + player[i];
+        f->box[1][i] = effects->high[i] + player[i];
+    }
+    guest_thiscall(AMBIENT_BOX_SET_VA, effects->touching, 1, &box);
+    for (int32_t i = 0; i < GUEST(const AmbientPhantom, effects->touching)->count; i++) {
+        const uint32_t touched = GUEST(const uint32_t, GUEST(const AmbientPhantom, effects->touching)->touched)[i];
+        ambient_body_push(effects, GUEST(const AmbientTouched, touched)->body, player, frame_va);
+    }
+}
+
+/* what the place in his model moved is added; the direction of it all goes into the frame. Returns the speed. */
+static float ambient_wind_take(uint32_t effects_va, uint32_t character_va, float per_second, uint32_t frame_va)
+{
+    AmbientEffects *effects = GUEST(AmbientEffects, effects_va);
+    AmbientStepFrame *f = GUEST(AmbientStepFrame, frame_va);
+    const ViewVec3 bone = GUEST(const AmbientPosed, GUEST_U32(GUEST(const AmbientCharacter, character_va)->model))->pose.bone;
+    const uint32_t velocity = effects_va + (uint32_t)offsetof(AmbientEffects, velocity), last = effects_va + (uint32_t)offsetof(AmbientEffects, bone);
+    const uint32_t added = AMBIENT_LOCAL(frame_va, added), wind = AMBIENT_LOCAL(frame_va, wind), rate = draw_float_bits(per_second);
+    f->added = bone;
+    guest_call(EFFECT_VEC3_SUB_VA, added, added, 1, &last);
+    guest_call(VEC3_SCALE_VA, added, added, 1, &rate);
+    guest_call(VEC3_ADD_VA, velocity, velocity, 1, &added);
+    effects->bone = bone;
+    f->wind = effects->velocity;
+    guest_call(AMBIENT_LENGTH_VA, velocity, 0, 0, NULL);
+    const double length = guest_pop_st0();
+    const float speed = (float)length;
+    if (length > *GUEST(const float, GAME_FLOAT_0_VA)) {
+        const uint32_t inverse = draw_float_bits((float)x87_div(*GUEST(const float, GAME_FLOAT_1_VA), speed));
+        guest_call(VEC3_SCALE_VA, wind, wind, 1, &inverse);
+    } else {
+        f->wind = (ViewVec3){ 0.0f, 0.0f, 0.0f };
+    }
+    return speed;
+}
+
+static void ambient_look_take(uint32_t frame_va)
+{
+    AmbientStepFrame *f = GUEST(AmbientStepFrame, frame_va);
+    const uint32_t camera = GUEST(const AmbientPlayers, GUEST(const AmbientWorld, GUEST_U32(EFFECT_WORLD_VA))->players)->camera;
+    const uint32_t look = AMBIENT_LOCAL(frame_va, look), up = AMBIENT_LOCAL(frame_va, up);
+    if (!camera)
+        return;
+    const uint32_t node = GUEST(const AmbientCamera, camera)->node, position = node + (uint32_t)offsetof(CameraNode, position);
+    f->eye = GUEST(const CameraNode, node)->position;
+    guest_call(EFFECT_VEC3_SUB_VA, look, GUEST(const CameraNode, node)->lens + (uint32_t)offsetof(CameraLens, target), 1, &position);
+    f->look.z = 0.01f;
+    guest_call(EFFECT_VEC3_UNIT_VA, look, 0, 0, NULL);
+    f->up = (ViewVec3){ 0.0f, 0.0f, 1.0f };
+    guest_call(VEC3_CROSS_VA, AMBIENT_LOCAL(frame_va, side), look, 1, &up);
+}
+
+static const AmbientShownVtable *ambient_methods(uint32_t effect) { return GUEST(const AmbientShownVtable, GUEST_U32(effect)); }
+
+static bool ambient_unseen(uint32_t effect)
+{
+    guest_thiscall(ambient_methods(effect)->seen, effect, 0, NULL);
+    return guest_pop_st0() == *GUEST(const float, GAME_FLOAT_0_VA);
+}
+
+static bool ambient_has_nothing(const AmbientShown *effect) { return !effect->fades && !(effect->left > *GUEST(const float, GAME_FLOAT_0_VA)); }
+
+static double ambient_score(uint32_t effect, uint32_t frame_va)
+{
+    const uint32_t from[3] = { AMBIENT_LOCAL(frame_va, eye), AMBIENT_LOCAL(frame_va, look), AMBIENT_LOCAL(frame_va, side) };
+    guest_thiscall(AMBIENT_SCORE_VA, effect, 3, from);
+    return guest_pop_st0();
+}
+
+/* nothing of it is seen, and nothing is left to show */
+static bool ambient_is_over(uint32_t effect)
+{
+    if (ambient_unseen(effect))
+        guest_thiscall(AMBIENT_FADED_VA, effect, 0, NULL);
+    return ambient_unseen(effect) && ambient_has_nothing(GUEST(const AmbientShown, effect));
+}
+
+/* out of its list, stopped; returns the one after it */
+static uint32_t ambient_take_out(uint32_t *first, uint32_t effect)
+{
+    const AmbientShown *e = GUEST(const AmbientShown, effect);
+    const uint32_t next = e->next;
+    if (e->prev)
+        GUEST(AmbientShown, e->prev)->next = next;
+    else
+        *first = next;
+    if (next)
+        GUEST(AmbientShown, next)->prev = e->prev;
+    guest_thiscall(ambient_methods(effect)->stopped, effect, 0, NULL);
+    return next;
+}
+
+static void ambient_delete(uint32_t effect)
+{
+    static const uint32_t k_free = 1;
+    guest_thiscall(ambient_methods(effect)->destroy, effect, 1, &k_free);
+}
+
+/* steps those shown; returns the one that matters least */
+static uint32_t ambient_shown_step(uint32_t effects_va, float dt, float speed, uint32_t frame_va, float *score)
+{
+    AmbientEffects *effects = GUEST(AmbientEffects, effects_va);
+    const uint32_t wind[3] = { effects_va + (uint32_t)offsetof(AmbientEffects, place), AMBIENT_LOCAL(frame_va, wind), draw_float_bits(speed) };
+    const uint32_t step = draw_float_bits(dt);
+    uint32_t least = 0;
+    *score = 1000000.0f;
+    for (uint32_t effect = effects->shown; effect;) {
+        guest_thiscall(ambient_methods(effect)->wind_set, effect, 3, wind);
+        guest_thiscall(ambient_methods(effect)->step, effect, 1, &step);
+        if (ambient_is_over(effect)) {
+            const uint32_t next = ambient_take_out(&effects->shown, effect);
+            effects->shown_count--;
+            ambient_delete(effect);
+            effect = next;
+            continue;
+        }
+        const double matters = ambient_has_nothing(GUEST(const AmbientShown, effect)) ? *GUEST(const float, AMBIENT_NOTHING_SCORE_VA)
+                                                                                      : ambient_score(effect, frame_va);
+        if (matters < *score) {
+            *score = (float)matters;
+            least = effect;
+        }
+        effect = GUEST(const AmbientShown, effect)->next;
+    }
+    return least;
+}
+
+/* the one waiting that matters most */
+static uint32_t ambient_waiting_choose(uint32_t effects_va, uint32_t frame_va, float *score)
+{
+    AmbientEffects *effects = GUEST(AmbientEffects, effects_va);
+    uint32_t most = 0;
+    *score = -1.0f;
+    for (uint32_t effect = effects->waiting; effect;) {
+        if (ambient_is_over(effect)) {
+            const uint32_t next = ambient_take_out(&effects->waiting, effect);
+            ambient_delete(effect);
+            effect = next;
+            continue;
+        }
+        const double matters = ambient_score(effect, frame_va);
+        if (matters > *score) {
+            *score = (float)matters;
+            most = effect;
+        }
+        effect = GUEST(const AmbientShown, effect)->next;
+    }
+    return most;
+}
+
+static void ambient_all_fade(const AmbientEffects *effects)
+{
+    for (uint32_t effect = effects->shown; effect; effect = GUEST(const AmbientShown, effect)->next)
+        if (!ambient_unseen(effect))
+            GUEST(AmbientShown, effect)->fades = 1;
+}
+
+static void ambient_exchange(uint32_t effects_va, uint32_t least, float least_score, uint32_t most, float most_score)
+{
+    const AmbientEffects *effects = GUEST(const AmbientEffects, effects_va);
+    if (effects->shown_count < (int32_t)GUEST_U32(AMBIENT_MOST_VA))
+        least = 0;
+    if (!most)
+        return;
+    if (least && !(most_score > least_score)) {
+        ambient_all_fade(effects);
+        return;
+    }
+    if (least) {
+        const bool gone = least_score < *GUEST(const float, AMBIENT_GONE_SCORE_VA);
+        if (!gone && (guest_thiscall(AMBIENT_LIVES_VA, least, 0, NULL) & 0xFFu))
+            guest_thiscall(AMBIENT_FADED_VA, least, 0, NULL);
+        else
+            guest_thiscall(AMBIENT_PUT_BACK_VA, effects_va, 1, &least);
+    }
+    if (effects->shown_count < (int32_t)GUEST_U32(AMBIENT_MOST_VA))
+        guest_thiscall(AMBIENT_SHOW_VA, effects_va, 1, &most);
+}
+
+static void ambient_effects_step(uint32_t effects_va, float dt, bool is_held, uint32_t frame_va)
+{
+    if (is_held)
+        return;
+    const uint32_t player = GUEST(const AmbientPlayerHolder, GUEST_U32(AMBIENT_PLAYER_HOLDER_VA))->player;
+    if (!player)
+        return;
+    const float per_second = (float)x87_div(*GUEST(const float, GAME_FLOAT_1_VA), dt);
+    float least_score, most_score;
+    ambient_place_take(effects_va, GUEST(const AmbientPlayer, player)->character, frame_va);
+    ambient_velocity_take(effects_va, per_second);
+    ambient_touched_push(effects_va, frame_va);
+    const float speed = ambient_wind_take(effects_va, GUEST(const AmbientPlayer, player)->character, per_second, frame_va);
+    ambient_look_take(frame_va);
+    const uint32_t least = ambient_shown_step(effects_va, dt, speed, frame_va, &least_score);
+    const uint32_t most = ambient_waiting_choose(effects_va, frame_va, &most_score);
+    ambient_exchange(effects_va, least, least_score, most, most_score);
+}
+
+/* thiscall (dt, not read, held as a byte), ret 0xC; the original aligns its frame of 0x104 bytes and three saved registers to 16; no result. It pushes bodies
+ * and steps, starts and deletes effects: draw_writes_decline. */
+void draw_glue_ambient_effects_step(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x110u;
+    const float dt = *GUEST(const float, entry + 4u);
+    const bool is_held = (guest_arg(2) & 0xFFu) != 0;
+    g_esp = frame;
+    ambient_effects_step(g_ecx, dt, is_held, frame);
+    g_esp = entry;
+    guest_return(12);
+}
+
+
+/* ---- the graphics object's own work with Direct3D ----
+ *
+ * The routines from 0x001D7E40 to 0x001EB40F are the Xbox's Direct3D library, called by address; what each is given
+ * is its public interface. */
+#define D3D_OPEN_VA               0x001D7E40u  /* Direct3DCreate8 (version) */
+#define D3D_MODE_COUNT_VA         0x001D7E50u  /* (adapter) */
+#define D3D_MODE_VA               0x001D7EF0u  /* (adapter, number, out) */
+#define D3D_PUSH_BUFFER_SIZE_VA   0x001D8050u  /* (bytes, bytes between kick-offs) */
+#define D3D_CREATE_DEVICE_VA      0x001D8070u  /* (adapter, type, window, behaviour, parameters, out) */
+#define D3D_SET_SIMPLE_STATE_VA   0x001D8150u  /* registers: the graphics chip's method, value */
+#define D3D_SET_CULL_MODE_VA      0x001D8520u  /* these: (value) */
+#define D3D_SET_FILL_MODE_VA      0x001D8840u
+#define D3D_SET_TWO_SIDED_VA      0x001D88F0u
+#define D3D_SET_DEPTH_TEST_VA     0x001D93A0u
+#define D3D_SET_STENCIL_TEST_VA   0x001D9430u
+#define D3D_SET_STENCIL_FAIL_VA   0x001D94D0u
+#define D3D_SET_MULTISAMPLE_MODE_VA 0x001D96B0u
+#define D3D_CREATE_VERTEX_SHADER_VA 0x001D9D30u  /* (declaration, program, out, usage) */
+#define D3D_SET_CONSTANT_1_VA     0x001D9E70u  /* registers: register, four floats */
+#define D3D_SET_STREAM_VA         0x001DA0A0u  /* (stream, buffer, stride) */
+#define D3D_SET_VERTEX_SHADER_VA  0x001DA4A0u  /* (shader) */
+#define D3D_WAIT_FOR_IDLE_VA      0x001DA870u  /* () */
+#define D3D_SAVED_PICTURE_VA      0x001DA920u  /* () -> the picture the program before left on the screen, or 0 */
+#define D3D_RESET_VA              0x001DAB20u  /* (parameters) */
+#define D3D_SET_TARGET_VA         0x001DABD0u  /* (colour surface, depth surface) */
+#define D3D_SET_VIEWPORT_VA       0x001DAEE0u  /* (viewport) */
+#define D3D_SET_TEXTURE_VA        0x001DB110u  /* (stage, texture) */
+#define D3D_SET_INDICES_VA        0x001DB2C0u  /* (buffer, first vertex) */
+#define D3D_CREATE_TEXTURE_VA     0x001DC7D0u  /* (width, height, depth, levels, usage, format, kind) */
+#define D3D_TEXTURE_LOCK_VA       0x001DC8D0u  /* (texture, level, out, rectangle, flags) */
+#define D3D_CLEAR_VA              0x001DC900u  /* (count, rectangles, what, colour, depth, stencil) */
+#define D3D_CREATE_PIXEL_SHADER_VA 0x001DCCF0u /* (definition, out) */
+#define D3D_SET_PIXEL_SHADER_VA   0x001DCD60u  /* (shader) */
+#define D3D_RELEASE_VA            0x001DD3E0u  /* (resource) */
+#define D3D_SURFACE_DESCRIBE_VA   0x001DD5F0u  /* (surface, out) */
+#define D3D_SURFACE_LOCK_VA       0x001DD610u  /* (surface, out, rectangle, flags) */
+#define D3D_CREATE_INDICES_VA     0x001DD630u  /* (bytes) */
+#define D3D_CREATE_VERTICES_VA    0x001DD670u  /* (bytes) */
+#define D3D_DRAW_VERTICES_VA      0x001DD7D0u  /* (kind, count, vertices, stride) */
+#define D3D_TEXTURE_HEADER_VA     0x001EB3E5u  /* XGSetTextureHeader, nine arguments */
+#define XBOX_VIDEO_STANDARD_VA    0x00142EB9u  /* () */
+#define XBOX_VIDEO_FLAGS_VA       0x00142EE2u  /* () */
+#define BYTES_FILL_VA             0x000D51D0u  /* registers: memory, byte; (bytes) */
+#define DEPTH_CLEAR_1_BITS        0x3F800000u  /* 1.0f, given as its bits */
+enum { STENCIL_CLEAR = 0x80, CLEAR_DEPTH_STENCIL = 3, CLEAR_STENCIL_ONLY = 2, CLEAR_COLOUR = 0xF0, D3D_STAGES = 4 };
+
+static uint32_t d3d_0(uint32_t va) { return guest_thiscall(va, 0, 0, NULL); }
+static uint32_t d3d_1(uint32_t va, uint32_t a) { return guest_thiscall(va, 0, 1, &a); }
+static uint32_t d3d_2(uint32_t va, uint32_t a, uint32_t b)
+{
+    const uint32_t args[2] = { a, b };
+    return guest_thiscall(va, 0, 2, args);
+}
+
+/* The library's own copies of the states it was given, which its inlined setters write themselves. A state of a
+ * texture stage, and a "late" render state, only counts once a bit of `changed` says so. */
+#define D3D_STATES_VA             0x001E84C8u
+typedef struct {
+    uint32_t wrap_u, wrap_v, wrap_w;             /* 1: repeat, 3: clamp */
+    uint32_t enlarge, shrink, between_levels;    /* 0: none, 2: linear */
+    uint32_t level_bias;                         /* +0x18  a float's bits */
+    uint32_t unknown_0x1C[25];
+} D3DStageStates;
+_Static_assert(sizeof(D3DStageStates) == 0x80, "D3DStageStates size");
+typedef struct {
+    uint32_t       changed;                      /* bit n: texture stage n; the others are the late states' */
+    uint32_t       unknown_0x04;
+    D3DStageStates stages[D3D_STAGES];           /* +0x08 */
+    uint32_t       render[120];                  /* +0x208  by the state's number */
+} D3DStates;
+_Static_assert(offsetof(D3DStates, render) == 0x208, "D3DStates layout");
+enum { STAGE_WRAPS = 1, STAGE_CLAMPS = 3, D3D_FILTER_NONE = 0, D3D_FILTER_LINEAR = 2, D3D_ALL_STAGES = 0xF };
+enum {      /* numbers of render states, with the methods that go with them */
+    D3D_STATE_DEPTH_FUNCTION = 57,   D3D_METHOD_DEPTH_FUNCTION = 0x40354,
+    D3D_STATE_ALPHA_FUNCTION = 58,   D3D_METHOD_ALPHA_FUNCTION = 0x4033C,
+    D3D_STATE_BLEND = 59,            D3D_METHOD_BLEND = 0x40304,
+    D3D_STATE_ALPHA_TEST = 60,       D3D_METHOD_ALPHA_TEST = 0x40300,
+    D3D_STATE_ALPHA_REFERENCE = 61,  D3D_METHOD_ALPHA_REFERENCE = 0x40340,
+    D3D_STATE_BLEND_SOURCE = 62,     D3D_METHOD_BLEND_SOURCE = 0x40344,
+    D3D_STATE_BLEND_TARGET = 63,     D3D_METHOD_BLEND_TARGET = 0x40348,
+    D3D_STATE_DEPTH_WRITE = 64,      D3D_METHOD_DEPTH_WRITE = 0x4035C,
+    D3D_STATE_DITHER = 65,           D3D_METHOD_DITHER = 0x40310,
+    D3D_STATE_SHADE_MODE = 66,       D3D_METHOD_SHADE_MODE = 0x4037C,
+    D3D_STATE_COLOUR_WRITE = 67,     D3D_METHOD_COLOUR_WRITE = 0x40358,
+    D3D_STATE_STENCIL_PASS = 69,     D3D_METHOD_STENCIL_PASS = 0x40378,
+    D3D_STATE_STENCIL_FUNCTION = 70, D3D_METHOD_STENCIL_FUNCTION = 0x40364,
+    D3D_STATE_STENCIL_REFERENCE = 71, D3D_METHOD_STENCIL_REFERENCE = 0x40368,
+    D3D_STATE_BLEND_OPERATION = 74,  D3D_METHOD_BLEND_OPERATION = 0x40350,
+    D3D_STATE_DEPTH_CLIP = 82,       D3D_METHOD_DEPTH_CLIP = 0x41D78,
+    LATE_STATE_93 = 93, LATE_STATE_102 = 102, LATE_STATE_103 = 103, LATE_STATE_119 = 119,
+    LATE_STATES_CHANGED = 0x3300,
+};
+/* values, as the graphics chip takes them */
+enum { D3D_TEST_LESS_EQUAL = 0x203, D3D_TEST_GREATER = 0x204, D3D_TEST_NOT_EQUAL = 0x205, D3D_SHADE_SMOOTH = 0x1D01, D3D_FILL_SOLID = 0x1B02,
+       D3D_CULL_CLOCKWISE = 0x901, BLEND_ADD_SIGNED = 0xF006, STENCIL_KEEP = 0x1E00, DEPTH_CLIP_NORMAL = 1,
+       DEPTH_CLIP_CLAMP = 0x10, D3D_WRITE_ALL_COLOURS = 0x1010101, D3D_WRITE_BLUE_ONLY = 1 };
+
+static D3DStates *d3d_states(void) { return GUEST(D3DStates, D3D_STATES_VA); }
+
+static void d3d_state_set(int state, uint32_t method, uint32_t value)
+{
+    guest_call(D3D_SET_SIMPLE_STATE_VA, method, value, 0, NULL);
+    d3d_states()->render[state] = value;
+}
+
+/* The rest of the graphics object (SharedCamera, SpriteBuffers and StripBuffers are other parts of it). */
+typedef struct {
+    int32_t  width, height;      /* +0x00 */
+    uint32_t format, count;
+    uint32_t multisample, swap_effect, window, windowed;    /* +0x10 */
+    uint32_t has_depth, depth_format, flags, refresh;       /* +0x20 */
+    uint32_t interval;           /* +0x30 */
+    uint32_t surfaces[4];
+} D3DPresentParameters;
+_Static_assert(sizeof(D3DPresentParameters) == 0x44, "D3DPresentParameters size");
+typedef struct { uint32_t common, data, lock, format, size; } D3DTextureHeader;
+typedef struct {
+    uint8_t  unknown_0x000[0x228];
+    int32_t  width, height, height_again;        /* +0x228 */
+    uint8_t  unknown_0x234[0x290 - 0x234];
+    uint32_t library, device;                    /* +0x290 */
+    D3DPresentParameters present;                /* +0x298 */
+    D3DTextureHeader colour_as_texture;          /* +0x2DC */
+    D3DTextureHeader depth_as_texture;           /* +0x2F0 */
+    uint32_t colour_surface, depth_surface;      /* +0x304 */
+    uint32_t shadow_surface[5];                  /* +0x30C  a surface header, what the shadow volumes are drawn into */
+    uint8_t  unknown_0x320[0x444 - 0x320];
+    uint32_t cull_mode;                          /* +0x444 */
+    uint32_t unknown_0x448;
+    float    depth_scale;                        /* +0x44C */
+    uint8_t  unknown_0x450[0x484 - 0x450];
+    uint32_t kept_picture;                       /* +0x484  a texture, or 0 */
+} GraphicsScreen;
+_Static_assert(offsetof(GraphicsScreen, library) == 0x290, "GraphicsScreen layout");
+_Static_assert(offsetof(GraphicsScreen, present) == 0x298, "GraphicsScreen layout");
+_Static_assert(offsetof(GraphicsScreen, depth_as_texture) == 0x2F0, "GraphicsScreen layout");
+_Static_assert(offsetof(GraphicsScreen, shadow_surface) == 0x30C, "GraphicsScreen layout");
+_Static_assert(offsetof(GraphicsScreen, cull_mode) == 0x444, "GraphicsScreen layout");
+_Static_assert(offsetof(GraphicsScreen, depth_scale) == 0x44C, "GraphicsScreen layout");
+_Static_assert(offsetof(GraphicsScreen, kept_picture) == 0x484, "GraphicsScreen layout");
+#define SCREEN_FIELD(self, field) ((self) + (uint32_t)offsetof(GraphicsScreen, field))
+
+static void d3d_clear(uint32_t count, uint32_t rectangles, uint32_t what, uint32_t colour)
+{
+    const uint32_t args[6] = { count, rectangles, what, colour, DEPTH_CLEAR_1_BITS, STENCIL_CLEAR };
+    guest_thiscall(D3D_CLEAR_VA, 0, 6, args);
+}
+
+/* 0x000E0300: clear the picture (with the object's colour), the depth and stencil, or both; all, or one rectangle. */
+enum { SCREEN_CLEAR_COLOUR = 1, SCREEN_CLEAR_DEPTH = 2 };
+static void screen_clear(const SharedCamera *graphics, uint8_t what, uint32_t rectangle)
+{
+    const uint8_t *colour = graphics->clear_colour;
+    uint32_t parts = 0;
+    if (what & SCREEN_CLEAR_COLOUR)
+        parts |= CLEAR_COLOUR;
+    if (what & SCREEN_CLEAR_DEPTH)
+        parts |= CLEAR_DEPTH_STENCIL;
+    d3d_clear(rectangle ? 1 : 0, rectangle, parts,
+              0xFF000000u | (uint32_t)colour[0] << 16 | (uint32_t)colour[1] << 8 | colour[2]);
+}
+
+/* thiscall (what: a byte, rectangle); ret 8; one saved register; the callers read no result. Everything below here
+ * down to 0x000EC4E0 gives commands to the graphics chip: draw_writes_decline. */
+void draw_glue_screen_clear(void)
+{
+    const uint32_t entry = g_esp, what = guest_arg(0), rectangle = guest_arg(1);
+    g_esp = entry - 4u;
+    screen_clear(GUEST(const SharedCamera, g_ecx), (uint8_t)what, rectangle);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x000E0370: let go of every buffer, texture and shader the device was told to use. Stream 1 is told twice. */
+static void device_unbind(void)
+{
+    static const uint32_t streams[] = { 0, 1, 1, 2, 3, 4 };
+    for (unsigned i = 0; i < sizeof streams / sizeof streams[0]; i++) {
+        const uint32_t args[3] = { streams[i], 0, 0 };
+        guest_thiscall(D3D_SET_STREAM_VA, 0, 3, args);
+    }
+    d3d_2(D3D_SET_INDICES_VA, 0, 0);
+    d3d_1(D3D_SET_VERTEX_SHADER_VA, 0);
+    d3d_1(D3D_SET_PIXEL_SHADER_VA, 0);
+    for (uint32_t stage = 0; stage < D3D_STAGES; stage++)
+        d3d_2(D3D_SET_TEXTURE_VA, stage, 0);
+}
+
+/* no arguments; plain ret; one saved register; no result */
+void draw_glue_device_unbind(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    device_unbind();
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E03F0: use a viewport, and tell the vertex programs how to get from clip space to its pixels: constant 2 is
+ * the scale, constant 1 the centre, half a pixel on. */
+#define UNSIGNED_WRAP_VA          0x0022A3D8u  /* 4294967296.0f */
+typedef struct { uint32_t x, y, width, height; } D3DViewport;     /* a depth range follows */
+typedef struct { float scale[4], centre[4]; } ViewportConstants;               /* the original's locals */
+enum { VIEWPORT_SCALE_CONSTANT = 2, VIEWPORT_CENTRE_CONSTANT = 1 };
+
+/* an unsigned word on the x87, which only loads signed ones */
+static double x87_unsigned(uint32_t value)
+{
+    const double loaded = (double)(int32_t)value;
+    return (int32_t)value < 0 ? x87_add(loaded, *GUEST(const float, UNSIGNED_WRAP_VA)) : loaded;
+}
+
+static void screen_viewport_set(GraphicsScreen *graphics, uint32_t viewport_va, float depth_scale, uint32_t locals_va)
+{
+    const D3DViewport *viewport = GUEST(const D3DViewport, viewport_va);
+    ViewportConstants *constants = GUEST(ViewportConstants, locals_va);
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA);
+
+    graphics->depth_scale = depth_scale;
+    const double half_width = x87_mul(x87_unsigned(viewport->width), half);
+    const double half_height = x87_mul(x87_unsigned(viewport->height), half);
+    constants->scale[0] = (float)half_width;
+    constants->scale[1] = (float)-half_height;
+    constants->scale[2] = depth_scale;
+    constants->scale[3] = 0.0f;
+    constants->centre[0] = (float)x87_add(x87_add(x87_unsigned(viewport->x), half_width), half);
+    constants->centre[1] = (float)x87_add(x87_add(x87_unsigned(viewport->y), half_height), half);
+    constants->centre[2] = 0.0f;
+    constants->centre[3] = 0.0f;
+    d3d_1(D3D_SET_VIEWPORT_VA, viewport_va);
+    guest_call(D3D_SET_CONSTANT_1_VA, VIEWPORT_SCALE_CONSTANT, locals_va, 0, NULL);
+    guest_call(D3D_SET_CONSTANT_1_VA, VIEWPORT_CENTRE_CONSTANT, locals_va + (uint32_t)offsetof(ViewportConstants, centre), 0, NULL);
+}
+
+/* thiscall (viewport, depth scale); ret 8; 0x20 bytes of locals; no result */
+void draw_glue_screen_viewport_set(void)
+{
+    const uint32_t entry = g_esp, viewport = guest_arg(0);
+    const float depth_scale = *GUEST(const float, entry + 8u);
+    g_esp = entry - (uint32_t)sizeof(ViewportConstants);
+    screen_viewport_set(GUEST(GraphicsScreen, g_ecx), viewport, depth_scale, g_esp);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x000E0510 (slot +0x20 of the graphics object's vtable 0x00234118; the script's SetFrame): how many refreshes of
+ * the screen a picture is shown for: 0 is at once; for more than 2 the device keeps what it had. */
+#define PRESENT_AT_ONCE           0x80000001u
+static void screen_frame_set(uint32_t self, int32_t refreshes)
+{
+    GUEST(SharedCamera, self)->frame_multiplier = refreshes;
+    d3d_0(D3D_WAIT_FOR_IDLE_VA);
+    switch (GUEST(const SharedCamera, self)->frame_multiplier) {
+    case 0: GUEST(GraphicsScreen, self)->present.interval = PRESENT_AT_ONCE; break;
+    case 1: GUEST(GraphicsScreen, self)->present.interval = 1; break;
+    case 2: GUEST(GraphicsScreen, self)->present.interval = 2; break;
+    default: break;
+    }
+    d3d_1(D3D_RESET_VA, SCREEN_FIELD(self, present));
+}
+
+/* thiscall (refreshes); ret 4; one saved register; the slot's caller (0x000E3BE0) reads no result */
+void draw_glue_screen_frame_set(void)
+{
+    const uint32_t entry = g_esp;
+    const int32_t refreshes = (int32_t)guest_arg(0);
+    g_esp = entry - 4u;
+    screen_frame_set(g_ecx, refreshes);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000E06F0: start Direct3D: a device for the television the console says it has. A picture the program before left
+ * on the screen is kept, and shown until there is another. 0 if the library does not start. */
+#define FRAME_ASPECT_4_3_VA       0x00229940u
+#define SCREEN_ASPECT_16_9_VA     0x002340BCu
+enum { TELEVISION_NTSC = 1, TELEVISION_NTSC_JAPAN = 2, TELEVISION_PAL = 3 };                 /* XGetVideoStandard */
+enum { VIDEO_WIDESCREEN = 0x01, VIDEO_480P = 0x08, VIDEO_60HZ = 0x40 };                      /* XGetVideoFlags */
+enum { STANDARD_PAL_50 = 0, STANDARD_PAL_60 = 1, STANDARD_NTSC = 2 };                        /* video_standard */
+enum { PRESENT_WIDESCREEN = 0x10, PRESENT_PROGRESSIVE = 0x40, PUSH_BUFFER_BYTES = 0x200000, KICK_OFF_BYTES = 0x10000,
+       PICTURE_WIDTH = 640, PICTURE_HEIGHT = 480, PICTURE_FORMAT = 0x1E, DEPTH_FORMAT = 0x2A, DEVICE_HARDWARE = 1,
+       DEVICE_HARDWARE_VERTICES = 0x40, REFRESH_50 = 50, REFRESH_60_MORE = 10 };
+typedef struct {
+    uint8_t  unknown_0x00[0x4C];
+    uint32_t keep_front_buffer;  /* +0x4C  () -> al */
+    uint32_t release_front_buffer;               /* +0x50  () */
+    uint32_t enable_back_buffer; /* +0x54  () */
+} ScreenClass;
+_Static_assert(offsetof(ScreenClass, enable_back_buffer) == 0x54, "ScreenClass layout");
+
+static void screen_be_480_lines(SharedCamera *camera, GraphicsScreen *screen, uint32_t standard)
+{
+    camera->video_standard = standard;
+    screen->width = PICTURE_WIDTH;
+    screen->height = PICTURE_HEIGHT;
+    screen->height_again = PICTURE_HEIGHT;
+}
+
+static void screen_be_anamorphic(SharedCamera *camera)
+{
+    camera->frame_aspect = *GUEST(const float, FRAME_ASPECT_4_3_VA);
+    camera->screen_aspect = *GUEST(const float, SCREEN_ASPECT_16_9_VA);
+    camera->screen_ratio = SCREEN_ANAMORPHIC;
+}
+
+/* What the console's settings say; for a standard it does not know, everything stays as it was. */
+static void screen_television_ask(SharedCamera *camera, GraphicsScreen *screen)
+{
+    const uint32_t flags = d3d_0(XBOX_VIDEO_FLAGS_VA), television = d3d_0(XBOX_VIDEO_STANDARD_VA);
+    if (television == TELEVISION_NTSC || television == TELEVISION_NTSC_JAPAN) {
+        screen_be_480_lines(camera, screen, STANDARD_NTSC);
+        if (flags & VIDEO_480P) {
+            screen->present.flags |= PRESENT_PROGRESSIVE;
+            if (flags & VIDEO_WIDESCREEN)
+                screen->present.flags |= PRESENT_WIDESCREEN;
+        }
+        if (flags & VIDEO_WIDESCREEN)
+            screen_be_anamorphic(camera);
+    } else if (television == TELEVISION_PAL) {
+        screen_be_480_lines(camera, screen, STANDARD_PAL_50);
+        if (flags & VIDEO_WIDESCREEN)
+            screen_be_anamorphic(camera);
+        if (flags & VIDEO_60HZ)
+            camera->video_standard = STANDARD_PAL_60;
+    }
+}
+
+static uint32_t screen_device_create(uint32_t self, uint32_t mode_va)
+{
+    SharedCamera *camera = GUEST(SharedCamera, self);
+    GraphicsScreen *screen = GUEST(GraphicsScreen, self);
+    D3DPresentParameters *present = &screen->present;
+    const uint32_t present_va = SCREEN_FIELD(self, present), present_bytes = (uint32_t)sizeof *present;
+
+    screen->library = d3d_1(D3D_OPEN_VA, 0);
+    if (!screen->library)
+        return 0;
+    d3d_2(D3D_PUSH_BUFFER_SIZE_VA, PUSH_BUFFER_BYTES, KICK_OFF_BYTES);
+    const int32_t modes = (int32_t)d3d_1(D3D_MODE_COUNT_VA, 0);
+    for (int32_t i = 0; i < modes; i++) {        /* what they are is not looked at */
+        const uint32_t args[3] = { 0, (uint32_t)i, mode_va };
+        guest_thiscall(D3D_MODE_VA, 0, 3, args);
+    }
+    guest_call(BYTES_FILL_VA, present_va, 0, 1, &present_bytes);
+    screen_television_ask(camera, screen);
+    present->width = screen->width;
+    present->height = screen->height;
+    present->format = PICTURE_FORMAT;
+    present->refresh = REFRESH_50 + (camera->video_standard ? REFRESH_60_MORE : 0);
+    present->count = 1;
+    present->has_depth = 1;
+    present->depth_format = DEPTH_FORMAT;
+    present->interval = PRESENT_AT_ONCE;
+    camera->frame_multiplier = 1;
+    present->swap_effect = 1;
+    const uint32_t args[6] = { 0, DEVICE_HARDWARE, 0, DEVICE_HARDWARE_VERTICES, present_va, SCREEN_FIELD(self, device) };
+    guest_thiscall(D3D_CREATE_DEVICE_VA, 0, 6, args);
+    if (guest_thiscall(GUEST(const ScreenClass, GUEST_U32(self))->keep_front_buffer, self, 0, NULL) & 0xFFu)
+        guest_thiscall(GUEST(const ScreenClass, GUEST_U32(self))->enable_back_buffer, self, 0, NULL);
+    return 1;
+}
+
+/* thiscall (not used); ret 4; five words of locals, four saved registers; eax: its one caller (0x000E0D40) tests it.
+ * Runs once, before anything is drawn. */
+void draw_glue_screen_device_create(void)
+{
+    const uint32_t entry = g_esp;
+    uint32_t made;
+    g_esp = entry - 0x24u;
+    made = screen_device_create(g_ecx, entry - 0x14u);
+    g_esp = entry;
+    g_eax = made;
+    guest_return(4);
+}
+
+/* 0x000E08E0 (slot +0x4C; the script's KeepFrontBuffer): copy the picture that is on the screen into a texture, with
+ * a black edge one pixel wide. False if there is none, or no memory. */
+#define PIXEL_BLACK               0xFF000000u
+enum { TEXTURE_KIND_FLAT = 3 };
+typedef struct { int32_t pitch; uint32_t pixels; } D3DLocked;
+typedef struct { D3DLocked texture, picture; } KeepLocals;    /* the last of the original's locals */
+
+static bool screen_picture_keep(GraphicsScreen *screen, uint32_t locals_va)
+{
+    const uint32_t to_va = locals_va + (uint32_t)offsetof(KeepLocals, texture);
+    const uint32_t from_va = locals_va + (uint32_t)offsetof(KeepLocals, picture);
+
+    d3d_0(D3D_WAIT_FOR_IDLE_VA);
+    screen->kept_picture = 0;
+    const uint32_t picture = d3d_0(D3D_SAVED_PICTURE_VA);
+    if (!picture)
+        return false;
+    if (!screen->kept_picture) {
+        const uint32_t args[7] = { (uint32_t)screen->width, (uint32_t)screen->height, 1, 1, 0, PICTURE_FORMAT, TEXTURE_KIND_FLAT };
+        screen->kept_picture = guest_thiscall(D3D_CREATE_TEXTURE_VA, 0, 7, args);
+        if (!screen->kept_picture)
+            return false;
+    }
+    const uint32_t lock_picture[4] = { picture, from_va, 0, 0 };
+    guest_thiscall(D3D_SURFACE_LOCK_VA, 0, 4, lock_picture);
+    const uint32_t lock_texture[5] = { screen->kept_picture, 0, to_va, 0, 0 };
+    guest_thiscall(D3D_TEXTURE_LOCK_VA, 0, 5, lock_texture);
+
+    const D3DLocked from = *GUEST(const D3DLocked, from_va), to = *GUEST(const D3DLocked, to_va);
+    const int32_t width = screen->width, height = screen->height;
+    for (int32_t y = 0; y < height; y++) {
+        const uint32_t *source = GUEST(const uint32_t, from.pixels) + (from.pitch * y >> 2);
+        uint32_t *target = GUEST(uint32_t, to.pixels) + (to.pitch * y >> 2);
+        for (int32_t x = 0; x < width; x++) {
+            const bool edge = x == 0 || y == 0 || x == width - 1 || y == height - 1;
+            target[x] = edge ? PIXEL_BLACK : source[x];
+        }
+    }
+    return true;
+}
+
+/* thiscall, plain ret; seven words of locals and three or four saved registers; al, which 0x000E06F0 tests */
+void draw_glue_screen_picture_keep(void)
+{
+    const uint32_t entry = g_esp;
+    bool kept;
+    g_esp = entry - 0x28u;
+    kept = screen_picture_keep(GUEST(GraphicsScreen, g_ecx), entry - (uint32_t)sizeof(KeepLocals));
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (kept ? 1u : 0u);
+    guest_return(0);
+}
+
+/* 0x000E09F0 (slot +0x50; the script's ReleaseFrontBuffer): that texture is done with. */
+static void screen_picture_release(GraphicsScreen *screen)
+{
+    d3d_0(D3D_WAIT_FOR_IDLE_VA);
+    if (screen->kept_picture) {
+        d3d_1(D3D_RELEASE_VA, screen->kept_picture);
+        screen->kept_picture = 0;
+    }
+}
+
+/* thiscall, plain ret; one saved register; no result: what is left in eax differs between its two ways out */
+void draw_glue_screen_picture_release(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    screen_picture_release(GUEST(GraphicsScreen, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E0A40 (slot +0x00): begin a picture: the view of this frame's camera, the buffers this frame writes, headers
+ * to read the picture and its depth as textures, and the projection matrix. */
+#define SCREEN_CAMERA_BEGIN_VA    0x000E9920u  /* thiscall (): the view matrix and what follows from it */
+#define SCREEN_BUFFERS_BEGIN_VA   0x000E8FF0u  /* thiscall (): locks the strips' and the sprites' buffers */
+#define PICTURE_BEGIN_ALSO_VA     0x00283738u  /* -> an object whose method +0x04 is told; which is not known */
+#define MAT4_SET_IDENTITY_VA      0x000D60A0u  /* thiscall */
+enum { DEPTH_AS_TEXTURE_FORMAT = 0x12 };
+typedef struct { uint32_t format, type, usage, size, multisample, width, height; } D3DSurfaceDescription;
+_Static_assert(sizeof(D3DSurfaceDescription) == 0x1C, "D3DSurfaceDescription size");
+typedef struct { uint32_t unknown_0x00, begin; } PictureBeginClass;            /* +0x04  () */
+
+/* `format`: 0 for the surface's own. */
+static void surface_as_texture(uint32_t surface, uint32_t header, uint32_t format, uint32_t description_va)
+{
+    const D3DSurfaceDescription *is = GUEST(const D3DSurfaceDescription, description_va);
+    d3d_2(D3D_SURFACE_DESCRIBE_VA, surface, description_va);
+    const uint32_t args[9] = { is->width, is->height, 1, 0, format ? format : is->format, 0, header,
+                               GUEST(const D3DTextureHeader, surface)->data, is->width * 4u };
+    guest_thiscall(D3D_TEXTURE_HEADER_VA, 0, 9, args);
+}
+
+static void screen_picture_begin(uint32_t self, uint32_t description_va)
+{
+    SharedCamera *camera = GUEST(SharedCamera, self);
+    GraphicsScreen *screen = GUEST(GraphicsScreen, self);
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+
+    render_queue()->group = 1;
+    guest_thiscall(SCREEN_CAMERA_BEGIN_VA, self, 0, NULL);
+    guest_thiscall(SCREEN_BUFFERS_BEGIN_VA, self, 0, NULL);
+    const uint32_t also = GUEST_U32(PICTURE_BEGIN_ALSO_VA);
+    guest_thiscall(GUEST(const PictureBeginClass, GUEST_U32(also))->begin, also, 0, NULL);
+    surface_as_texture(screen->colour_surface, SCREEN_FIELD(self, colour_as_texture), 0, description_va);
+    surface_as_texture(screen->depth_surface, SCREEN_FIELD(self, depth_as_texture), DEPTH_AS_TEXTURE_FORMAT, description_va);
+
+    const float depth = camera->far_z / (camera->far_z - camera->near_z);
+    const float scale_x = one / camera->half_width, scale_y = one / camera->half_height;
+    guest_thiscall(MAT4_SET_IDENTITY_VA, self + (uint32_t)offsetof(SharedCamera, projection), 0, NULL);
+    camera->projection.m[0][0] = 0.0f - scale_x;
+    camera->projection.m[1][1] = scale_y;
+    camera->projection.m[2][2] = depth;
+    camera->projection.m[3][2] = 0.0f - camera->near_z * depth;
+    camera->projection.m[2][3] = one;
+    camera->projection.m[3][3] = 0.0f;
+    screen->cull_mode = D3D_CULL_CLOCKWISE;
+}
+
+/* thiscall, plain ret; ten words of locals (the last seven are the description) and two saved registers; its last
+ * call leaves no result */
+void draw_glue_screen_picture_begin(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x30u;
+    screen_picture_begin(g_ecx, entry - (uint32_t)sizeof(D3DSurfaceDescription));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E5870: make the eleven pixel shaders. */
+typedef struct { uint32_t definition, shader; } PixelShaderPlace;
+#define SHADOW_PIXEL_SHADER_VA    0x0027DF24u
+static void pixel_shaders_create(void)
+{
+    static const PixelShaderPlace place[] = {
+        { 0x00250FA8u, 0x0027DF00u }, { 0x00251098u, 0x0027DEFCu }, { 0x00251188u, 0x0027DF04u },
+        { 0x00251278u, 0x0027DF08u }, { 0x00251368u, 0x0027DF0Cu }, { 0x00251458u, 0x0027DF10u },
+        { 0x00251548u, 0x0027DF14u }, { 0x00251638u, 0x0027DF1Cu }, { 0x00251728u, SHADOW_PIXEL_SHADER_VA },
+        { 0x00251818u, 0x0027DF18u }, { 0x00251908u, 0x0027DF20u },
+    };
+    for (unsigned i = 0; i < sizeof place / sizeof place[0]; i++)
+        d3d_2(D3D_CREATE_PIXEL_SHADER_VA, place[i].definition, place[i].shader);
+}
+
+/* no arguments; plain ret; no result. It allocates in the library's own heap. */
+void draw_glue_pixel_shaders_create(void)
+{
+    pixel_shaders_create();
+    guest_return(0);
+}
+
+/* 0x000E86A0 and 0x000EC360: make one vertex shader each, of the declaration given as the words the library reads:
+ * for each stream its number, then where each part of a vertex goes and what it is. */
+#define PLANTS_PROGRAM_VA         0x00251B98u
+#define FLAT_PROGRAM_VA           0x00251D70u  /* what it draws is not known: its own shader is at 0x0028382C */
+#define SHADER_FLAT_VA            0x0028382Cu
+#define VERTEX_STREAM_0           0x20000000u
+#define VERTEX_PART(place, type)  (0x40000000u | (uint32_t)(type) << 16 | (place))
+#define VERTEX_END                0xFFFFFFFFu
+enum { VERTEX_2_FLOATS = 0x22, VERTEX_3_FLOATS = 0x32, VERTEX_4_FLOATS = 0x42, VERTEX_COLOUR = 0x40 };
+
+static void vertex_shader_create(uint32_t declaration, uint32_t program, uint32_t shader)
+{
+    const uint32_t args[4] = { declaration, program, shader, 0 };
+    guest_thiscall(D3D_CREATE_VERTEX_SHADER_VA, 0, 4, args);
+}
+
+/* both: no arguments; plain ret; the declaration is all of the frame; the caller (0x000E0590) reads no result */
+void draw_glue_plants_shader_create(void)
+{
+    static const uint32_t declaration[4] = { VERTEX_STREAM_0, VERTEX_PART(0, VERTEX_3_FLOATS), VERTEX_PART(1, VERTEX_3_FLOATS), VERTEX_END };
+    const uint32_t entry = g_esp;
+    g_esp = entry - (uint32_t)sizeof declaration;
+    memcpy(GUEST(uint32_t, g_esp), declaration, sizeof declaration);
+    vertex_shader_create(g_esp, PLANTS_PROGRAM_VA, SHADER_PLANTS_VA);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void draw_glue_flat_shader_create(void)
+{
+    static const uint32_t declaration[5] = { VERTEX_STREAM_0, VERTEX_PART(0, VERTEX_4_FLOATS), VERTEX_PART(1, VERTEX_2_FLOATS),
+                                             VERTEX_PART(2, VERTEX_COLOUR), VERTEX_END };
+    const uint32_t entry = g_esp;
+    g_esp = entry - (uint32_t)sizeof declaration;
+    memcpy(GUEST(uint32_t, g_esp), declaration, sizeof declaration);
+    vertex_shader_create(g_esp, FLAT_PROGRAM_VA, SHADER_FLAT_VA);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E6150: start the texture table (every number is free) and the states that everything is drawn with. */
+#define TEXTURE_FREE_COUNT_VA     0x00251A28u  /* HANDLE_FREE_COUNT_VA, types/globals.h */
+#define TEXTURE_FREE_STACK_VA     0x0027DF30u  /* int16_t[] */
+#define TEXTURE_FLAG_VA           0x0027E730u  /* a byte after the stack; what it says is not known */
+enum { ALPHA_REFERENCE_START = 0x40 };
+
+static void d3d_stage_start(int stage, uint32_t wrap)
+{
+    D3DStageStates *states = &d3d_states()->stages[stage];
+    states->wrap_u = wrap;
+    states->wrap_v = wrap;
+    states->enlarge = D3D_FILTER_LINEAR;
+    states->shrink = D3D_FILTER_LINEAR;
+    states->between_levels = D3D_FILTER_LINEAR;
+}
+
+static void textures_and_states_start(void)
+{
+    const int32_t count = *GUEST(const int32_t, TEXTURE_FREE_COUNT_VA);
+    for (int16_t i = 0; i < count; i++)
+        GUEST(int16_t, TEXTURE_FREE_STACK_VA)[i] = i;
+
+    d3d_1(D3D_SET_CULL_MODE_VA, D3D_CULL_CLOCKWISE);
+    d3d_1(D3D_SET_FILL_MODE_VA, D3D_FILL_SOLID);
+    d3d_state_set(D3D_STATE_SHADE_MODE, D3D_METHOD_SHADE_MODE, D3D_SHADE_SMOOTH);
+    d3d_state_set(D3D_STATE_DITHER, D3D_METHOD_DITHER, 1);
+    d3d_1(D3D_SET_DEPTH_TEST_VA, 1);
+    d3d_state_set(D3D_STATE_DEPTH_WRITE, D3D_METHOD_DEPTH_WRITE, 1);
+    d3d_state_set(D3D_STATE_DEPTH_FUNCTION, D3D_METHOD_DEPTH_FUNCTION, D3D_TEST_LESS_EQUAL);
+    D3DStates *states = d3d_states();
+    states->render[LATE_STATE_102] = 0;
+    states->render[LATE_STATE_103] = 1;
+    states->render[LATE_STATE_93] = 0;
+    states->render[LATE_STATE_119] = 1;
+    states->changed |= LATE_STATES_CHANGED;
+    d3d_state_set(D3D_STATE_ALPHA_REFERENCE, D3D_METHOD_ALPHA_REFERENCE, ALPHA_REFERENCE_START);
+    d3d_state_set(D3D_STATE_ALPHA_FUNCTION, D3D_METHOD_ALPHA_FUNCTION, D3D_TEST_GREATER);
+    d3d_stage_start(0, STAGE_WRAPS);
+    d3d_stage_start(1, STAGE_CLAMPS);
+    d3d_stage_start(2, STAGE_WRAPS);
+    d3d_stage_start(3, STAGE_WRAPS);
+    states->changed |= D3D_ALL_STAGES;
+    *GUEST(uint8_t, TEXTURE_FLAG_VA) = 0;
+}
+
+/* no arguments; plain ret; one saved register; no result */
+void draw_glue_textures_and_states_start(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    textures_and_states_start();
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E6610: make a material the one that is drawn with: its four textures, each with its own mipmap bias, and then
+ * the rest of it (0x000E5C00). A number marked 0x4000 is a texture made while the game runs: no mipmaps, and nothing
+ * is known of it but the texture. */
+#define MATERIAL_APPLY_REST_VA    0x000E5C00u  /* thiscall () */
+#define TEXTURE_TABLE_VA          0x0027E73Cu  /* HANDLE_TABLE_VA, types/globals.h */
+enum { TEXTURE_MADE_HERE = 0x4000, TEXTURE_NO_MIPMAPS = 1 };
+typedef struct { uint32_t uses, source, texture, resource, unknown_0x10; } TextureEntry;
+_Static_assert(sizeof(TextureEntry) == 20, "TextureEntry size");
+typedef struct { uint32_t format, levels; uint8_t unknown_0x08[0x1C]; uint32_t level_bias; } TextureLevels;   /* +0x24 */
+_Static_assert(offsetof(TextureLevels, level_bias) == 0x24, "TextureLevels layout");
+typedef struct { uint8_t unknown_0x00[0x6C]; int32_t textures[D3D_STAGES]; } MaterialTextures;                 /* +0x6C */
+_Static_assert(offsetof(MaterialTextures, textures) == offsetof(RenderMaterial, texture), "MaterialTextures layout");
+
+static void material_apply(uint32_t material_va)
+{
+    for (uint32_t stage = 0; stage < D3D_STAGES; stage++) {
+        const int32_t number = GUEST(const MaterialTextures, material_va)->textures[stage];
+        const int32_t place = number & ~TEXTURE_MADE_HERE;
+        D3DStageStates *states = &d3d_states()->stages[stage];
+        uint32_t between_levels = D3D_FILTER_NONE;
+        if (place < 0) {
+            d3d_2(D3D_SET_TEXTURE_VA, stage, 0);
+        } else {
+            const TextureEntry *entry = &GUEST(const TextureEntry, TEXTURE_TABLE_VA)[place];
+            if (entry->resource)
+                guest_thiscall(RESOURCE_TOUCH_VA, entry->resource, 0, NULL);
+            d3d_2(D3D_SET_TEXTURE_VA, stage, entry->texture);
+            if (!(number & TEXTURE_MADE_HERE)) {
+                const TextureLevels *source = GUEST(const TextureLevels, entry->source);
+                states->level_bias = source->level_bias;
+                if (source->levels != TEXTURE_NO_MIPMAPS)
+                    between_levels = D3D_FILTER_LINEAR;
+            }
+        }
+        d3d_states()->changed |= 1u << stage;
+        states->between_levels = between_levels;
+    }
+    guest_thiscall(MATERIAL_APPLY_REST_VA, material_va, 0, NULL);
+}
+
+/* thiscall, plain ret (the last call's, by a tail jump); two locals and four saved registers; no result */
+void draw_glue_material_apply(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x18u;
+    material_apply(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E8DB0: draw a rectangle of the screen at once, in one colour times whatever texture is set: two opposite
+ * corners, and the same two in the texture. */
+#define QUAD_DEPTH_VA             0x0022F250u  /* 0.9f */
+#define QUAD_W_VA                 0x002262F8u  /* 0.1f */
+enum { D3D_TRIANGLE_STRIP = 6, QUAD_CORNERS = 4 };
+typedef struct { float x, y, z, w, u, v; uint8_t blue, green, red, alpha; } QuadVertex;
+_Static_assert(sizeof(QuadVertex) == 0x1C, "QuadVertex size");
+
+static void screen_quad_draw(const ViewVec2 *first, const ViewVec2 *last, const ViewVec2 *first_uv,
+                             const ViewVec2 *last_uv, const float *colour, uint32_t vertices_va)
+{
+    QuadVertex *vertex = GUEST(QuadVertex, vertices_va);
+    for (unsigned i = 0; i < QUAD_CORNERS; i++) {
+        vertex[i].x = i & 1 ? last->x : first->x;
+        vertex[i].y = i & 2 ? last->y : first->y;
+        vertex[i].u = i & 1 ? last_uv->x : first_uv->x;
+        vertex[i].v = i & 2 ? last_uv->y : first_uv->y;
+    }
+    const uint8_t red = (uint8_t)colour_channel(colour[0], COLOUR_CHANNEL_MAX_VA);
+    const uint8_t green = (uint8_t)colour_channel(colour[1], COLOUR_CHANNEL_MAX_VA);
+    const uint8_t blue = (uint8_t)colour_channel(colour[2], COLOUR_CHANNEL_MAX_VA);
+    const uint8_t alpha = (uint8_t)colour_channel(colour[3], COLOUR_CHANNEL_MAX_VA);
+    for (unsigned i = 0; i < QUAD_CORNERS; i++) {
+        vertex[i].z = *GUEST(const float, QUAD_DEPTH_VA);
+        vertex[i].w = *GUEST(const float, QUAD_W_VA);
+        vertex[i].blue = blue;
+        vertex[i].green = green;
+        vertex[i].red = red;
+        vertex[i].alpha = alpha;
+    }
+    d3d_1(D3D_SET_VERTEX_SHADER_VA, GUEST_U32(SHADER_SPRITE_VA));
+    const uint32_t args[4] = { D3D_TRIANGLE_STRIP, QUAD_CORNERS, vertices_va, (uint32_t)sizeof(QuadVertex) };
+    guest_thiscall(D3D_DRAW_VERTICES_VA, 0, 4, args);
+}
+
+/* five stack arguments; ret 0x14; one word and the four vertices in the frame, two saved registers; no result */
+void draw_glue_screen_quad_draw(void)
+{
+    const uint32_t entry = g_esp;
+    const ViewVec2 *first = GUEST(const ViewVec2, guest_arg(0)), *last = GUEST(const ViewVec2, guest_arg(1));
+    const ViewVec2 *first_uv = GUEST(const ViewVec2, guest_arg(2)), *last_uv = GUEST(const ViewVec2, guest_arg(3));
+    const float *colour = GUEST(const float, guest_arg(4));
+    g_esp = entry - 0x7Cu;
+    screen_quad_draw(first, last, first_uv, last_uv, colour, entry - QUAD_CORNERS * (uint32_t)sizeof(QuadVertex));
+    g_esp = entry;
+    guest_return(20);
+}
+
+/* 0x000E8F30: make the buffers of the strips and the sprites, two of each to write in turn, and the one list of
+ * indices all sprites share: 0, 1, 2 and so on. */
+enum { SPRITE_INDICES = 0xC00, STRIP_VERTICES_BYTES = 0x12000, SPRITE_VERTICES_BYTES = 0x15000, STRIP_INDICES_BYTES = 0x3000 };
+static void screen_buffers_create(uint32_t self)
+{
+    SpriteBuffers *sprites = GUEST(SpriteBuffers, self);
+    StripBuffers *strips = GUEST(StripBuffers, self);
+    sprites->sprite_indices = d3d_1(D3D_CREATE_INDICES_VA, SPRITE_INDICES * (uint32_t)sizeof(uint16_t));
+    for (int i = 0; i < 2; i++) {
+        strips->vertices[i] = d3d_1(D3D_CREATE_VERTICES_VA, STRIP_VERTICES_BYTES);
+        sprites->sprite_buffers[i] = d3d_1(D3D_CREATE_VERTICES_VA, SPRITE_VERTICES_BYTES);
+        strips->indices[i] = d3d_1(D3D_CREATE_INDICES_VA, STRIP_INDICES_BYTES);
+    }
+    uint16_t *index = GUEST(uint16_t, GUEST(const D3DTextureHeader, sprites->sprite_indices)->data);
+    for (uint16_t i = 0; i < SPRITE_INDICES; i++)
+        index[i] = i;
+}
+
+/* thiscall, plain ret; three saved registers; no result: eax is the count */
+void draw_glue_screen_buffers_create(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    screen_buffers_create(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000EA6C0: from here on the shadow volumes are drawn: into the surface whose header is at +0x30C, adding, both
+ * sides of each triangle, with no texture and no depth cut off. */
+enum { MULTISAMPLE_SHADOWS = 2 };
+static void shadow_volumes_begin(void)
+{
+    d3d_clear(0, 0, CLEAR_STENCIL_ONLY, 0);
+    const uint32_t graphics = GUEST_U32(CAMERA_GLOBAL_COPY_VA);
+    d3d_2(D3D_SET_TARGET_VA, SCREEN_FIELD(graphics, shadow_surface), GUEST(const GraphicsScreen, graphics)->depth_surface);
+    d3d_state_set(D3D_STATE_COLOUR_WRITE, D3D_METHOD_COLOUR_WRITE, D3D_WRITE_BLUE_ONLY);
+    d3d_1(D3D_SET_MULTISAMPLE_MODE_VA, MULTISAMPLE_SHADOWS);
+    d3d_state_set(D3D_STATE_DEPTH_FUNCTION, D3D_METHOD_DEPTH_FUNCTION, D3D_TEST_GREATER);
+    d3d_1(D3D_SET_DEPTH_TEST_VA, 1);
+    d3d_1(D3D_SET_STENCIL_TEST_VA, 0);
+    d3d_state_set(D3D_STATE_ALPHA_TEST, D3D_METHOD_ALPHA_TEST, 0);
+    d3d_state_set(D3D_STATE_BLEND, D3D_METHOD_BLEND, 1);
+    d3d_state_set(D3D_STATE_BLEND_OPERATION, D3D_METHOD_BLEND_OPERATION, BLEND_ADD_SIGNED);
+    d3d_state_set(D3D_STATE_BLEND_SOURCE, D3D_METHOD_BLEND_SOURCE, 1);
+    d3d_state_set(D3D_STATE_BLEND_TARGET, D3D_METHOD_BLEND_TARGET, 1);
+    d3d_2(D3D_SET_TEXTURE_VA, 0, 0);
+    d3d_1(D3D_SET_PIXEL_SHADER_VA, GUEST_U32(SHADOW_PIXEL_SHADER_VA));
+    d3d_1(D3D_SET_TWO_SIDED_VA, 1);
+    d3d_1(D3D_SET_CULL_MODE_VA, 0);
+    d3d_state_set(D3D_STATE_DEPTH_CLIP, D3D_METHOD_DEPTH_CLIP, DEPTH_CLIP_CLAMP);
+}
+
+/* 0x000EA7E0: they are drawn: back to the picture, and a stencil test that lets through what they marked. */
+static void shadow_volumes_end(void)
+{
+    const GraphicsScreen *graphics = GUEST(const GraphicsScreen, GUEST_U32(CAMERA_GLOBAL_COPY_VA));
+    d3d_2(D3D_SET_TARGET_VA, graphics->colour_surface, graphics->depth_surface);
+    d3d_state_set(D3D_STATE_COLOUR_WRITE, D3D_METHOD_COLOUR_WRITE, D3D_WRITE_ALL_COLOURS);
+    d3d_1(D3D_SET_MULTISAMPLE_MODE_VA, 0);
+    d3d_state_set(D3D_STATE_DEPTH_CLIP, D3D_METHOD_DEPTH_CLIP, DEPTH_CLIP_NORMAL);
+    d3d_state_set(D3D_STATE_DEPTH_FUNCTION, D3D_METHOD_DEPTH_FUNCTION, D3D_TEST_LESS_EQUAL);
+    d3d_1(D3D_SET_TWO_SIDED_VA, 0);
+    d3d_1(D3D_SET_STENCIL_TEST_VA, 1);
+    d3d_state_set(D3D_STATE_STENCIL_REFERENCE, D3D_METHOD_STENCIL_REFERENCE, STENCIL_CLEAR);
+    d3d_state_set(D3D_STATE_STENCIL_FUNCTION, D3D_METHOD_STENCIL_FUNCTION, D3D_TEST_NOT_EQUAL);
+    d3d_1(D3D_SET_STENCIL_FAIL_VA, STENCIL_KEEP);
+    d3d_state_set(D3D_STATE_STENCIL_PASS, D3D_METHOD_STENCIL_PASS, STENCIL_KEEP);
+}
+
+/* both: no arguments; plain ret; the callers read no result. The first saves one register. */
+void draw_glue_shadow_volumes_begin(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    shadow_volumes_begin();
+    g_esp = entry;
+    guest_return(0);
+}
+
+void draw_glue_shadow_volumes_end(void) { shadow_volumes_end(); guest_return(0); }
+
+/* 0x000EC4E0: fill the texture that turns a depth into how strongly an effect shows there: 0 at the two depths given,
+ * 1 half way between them, along a parabola. The depth is what is in the depth buffer, 16 bits of it: its high byte
+ * picks the column, its low byte (coarsely, in 64 steps) the row. */
+#define DEPTH_TO_BUFFER_VA        0x000E0BB0u  /* thiscall (depth, out: two floats) */
+#define DEPTH_BAND_SPLIT_VA       0x000EC3E0u  /* registers: out, out; (near, far, out, out) */
+#define BITS_INTERLEAVE_VA        0x000E6720u  /* registers: x, y; (bits of x, bits of y) */
+#define DEPTH_BAND_NEAREST_VA     0x00226E38u  /* 0.01f */
+#define DEPTH_BAND_WIDTH_VA       0x00234D38u  /* 256.0f */
+#define DEPTH_BAND_HEIGHT_VA      0x00234D34u  /* 64.0f */
+#define DEPTH_BAND_ROW_VA         0x00234D30u  /* 1/63 */
+#define DEPTH_BAND_COLUMN_VA      0x002342B4u  /* 1/255 */
+#define DEPTH_BAND_STEEPEST_VA    0x00251E04u  /* 16.0f, in writable data */
+enum { DEPTH_BAND_COLUMNS = 256, DEPTH_BAND_ROWS = 64 };
+typedef struct { uint32_t vtable, unknown_0x04, texture; } DepthBand;                      /* +0x08 */
+
+/* The last of the original's locals. */
+typedef struct {
+    float     low, low_slope;    /* +0x00  the nearer depth's low byte as 0 to 1, and how fast a row counts */
+    uint32_t  unknown_0x08;
+    float     high, high_slope;  /* +0x0C  the same of its high byte and a column, the slope a part of the steepest */
+    uint32_t  unknown_0x14;
+    uint32_t  farther[2], nearer[2];             /* +0x18  what 0x000E0BB0 makes of the depths */
+    D3DLocked locked;            /* +0x28 */
+} DepthBandLocals;
+_Static_assert(offsetof(DepthBandLocals, high) == 0x0C, "DepthBandLocals layout");
+_Static_assert(offsetof(DepthBandLocals, locked) == 0x28, "DepthBandLocals layout");
+_Static_assert(sizeof(DepthBandLocals) == 0x30, "DepthBandLocals size");
+
+/* the whole part of a size's base-2 logarithm, from its exponent */
+static uint32_t depth_band_bits(float size) { return ((draw_float_bits(size) >> 23) & 0xFFu) - 0x7Fu; }
+
+/* One pixel: 1 - (2 at - 1)^2, held between 0 and 1. */
+static float depth_band_strength(const DepthBandLocals *locals, int32_t x, float row)
+{
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    float at = (float)x * *GUEST(const float, DEPTH_BAND_COLUMN_VA) - locals->high;
+    at = at * *GUEST(const float, DEPTH_BAND_STEEPEST_VA);
+    at = at * locals->high_slope + row;
+    at = (at - *GUEST(const float, GAME_FLOAT_HALF_VA)) * *GUEST(const float, TWO_VA);
+    float strength = one - at * at;
+    if (strength < 0.0f)
+        strength = 0.0f;
+    else if (strength > one)
+        strength = one;
+    return strength;
+}
+
+/* The original's two arguments are its variables too: `slot` 0 ends as the row, 1 as the last strength. */
+static void depth_band_fill(const DepthBand *band, uint32_t slots_va, uint32_t locals_va)
+{
+#define BAND_LOCAL(field) (locals_va + (uint32_t)offsetof(DepthBandLocals, field))
+    const DepthBandLocals *locals = GUEST(const DepthBandLocals, locals_va);
+    float *slot = GUEST(float, slots_va);
+    const float nearest = *GUEST(const float, DEPTH_BAND_NEAREST_VA), one = *GUEST(const float, GAME_FLOAT_1_VA);
+    const uint32_t *slot_bits = GUEST(const uint32_t, slots_va);
+
+    if (nearest >= slot[0])
+        slot[0] = nearest;
+    if (one >= slot[1])
+        slot[1] = one;
+    const uint32_t nearer[2] = { slot_bits[0], BAND_LOCAL(nearer) };
+    guest_thiscall(DEPTH_TO_BUFFER_VA, GUEST_U32(CAMERA_GLOBAL_COPY_VA), 2, nearer);
+    const uint32_t farther[2] = { slot_bits[1], BAND_LOCAL(farther) };
+    guest_thiscall(DEPTH_TO_BUFFER_VA, GUEST_U32(CAMERA_GLOBAL_COPY_VA), 2, farther);
+    const uint32_t split[4] = { locals->nearer[0], locals->farther[0], BAND_LOCAL(low), BAND_LOCAL(low_slope) };
+    guest_call(DEPTH_BAND_SPLIT_VA, BAND_LOCAL(high), BAND_LOCAL(high_slope), 4, split);
+
+    const uint32_t bits[2] = { depth_band_bits(*GUEST(const float, DEPTH_BAND_WIDTH_VA)),
+                               depth_band_bits(*GUEST(const float, DEPTH_BAND_HEIGHT_VA)) };
+    const uint32_t lock[5] = { band->texture, 0, BAND_LOCAL(locked), 0, 0 };
+    guest_thiscall(D3D_TEXTURE_LOCK_VA, 0, 5, lock);
+    const uint32_t pixels = locals->locked.pixels;
+#undef BAND_LOCAL
+    for (int32_t y = 0; y < DEPTH_BAND_ROWS; y++) {
+        const float row = ((float)y * *GUEST(const float, DEPTH_BAND_ROW_VA) - locals->low) * locals->low_slope;
+        for (int32_t x = 0; x < DEPTH_BAND_COLUMNS; x++) {
+            const float strength = depth_band_strength(locals, x, row);
+            slot[1] = strength;
+            const uint8_t level = (uint8_t)colour_channel(strength, COLOUR_CHANNEL_MAX_VA);
+            *GUEST(uint8_t, pixels + guest_call(BITS_INTERLEAVE_VA, (uint32_t)x, (uint32_t)y, 2, bits)) = level;
+        }
+    }
+    GUEST_U32(slots_va) = DEPTH_BAND_ROWS;
+}
+
+/* thiscall (nearer depth, farther depth); ret 8; twelve words of locals and four saved registers; its one caller
+ * (0x000EC6B0) reads no result */
+void draw_glue_depth_band_fill(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x40u;
+    depth_band_fill(GUEST(const DepthBand, g_ecx), entry + 4u, entry - (uint32_t)sizeof(DepthBandLocals));
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* The two arguments and the texture, one level of a byte a pixel. Locking a texture the graphics chip may still be
+ * using waits for it: declined, by the library's own test (0x001DD320, 0x001DF890). */
+#define D3D_RESOURCE_IN_USE       0x00780000u
+#define D3D_RESOURCE_KIND         0x00070000u
+#define D3D_RESOURCE_IS_SURFACE   0x00050000u
+#define GPU_MEMORY_BASE           0x80000000u
+int draw_writes_depth_band_fill(GuestRange *out, int max)
+{
+    const D3DTextureHeader *texture = GUEST(const D3DTextureHeader, GUEST(const DepthBand, g_ecx)->texture);
+    if ((texture->common & D3D_RESOURCE_IN_USE) || texture->lock || (texture->common & D3D_RESOURCE_KIND) == D3D_RESOURCE_IS_SURFACE)
+        return -1;
+    const int n = add_write_range(out, max, 0, g_esp + 4u, 2 * (uint32_t)sizeof(float));
+    return add_write_range(out, max, n, texture->data | GPU_MEMORY_BASE, DEPTH_BAND_COLUMNS * DEPTH_BAND_ROWS);
+}
+
+
+/* ------------------------------------------------- the vertex programs */
+
+/* What a vertex is made of, as Direct3D takes it: the stream, then each input register and how its
+ * numbers are kept, then the end. */
+#define DECLARE_STREAM(stream)       (0x20000000u | (stream))
+#define DECLARE_FLOAT2(reg)          (0x40220000u | (reg))
+#define DECLARE_FLOAT3(reg)          (0x40320000u | (reg))
+#define DECLARE_NORMAL_SHORT3(reg)   (0x40310000u | (reg))
+#define DECLARE_BYTE3(reg)           (0x40340000u | (reg))
+#define DECLARE_COLOUR(reg)          (0x40400000u | (reg))
+#define DECLARE_END                  0xFFFFFFFFu
+
+#define VERTEX_SHADER_CREATE_VA   0x001D9D30u  /* D3DDevice_CreateVertexShader (declaration, program, handle *, usage) */
+#define SHADER_WATER_VA           0x00283834u  /* what 0x000F4980 draws with */
+#define SHADERS_EDA00_VA          0x00283838u  /* two: 0x000EDA00 draws with the second when the thing is lit */
+
+/* One program: where its handle goes and where its code is in the image. */
+typedef struct { uint32_t handle_va, program_va; } ShaderSource;
+
+static void declaration_put(uint32_t declaration_va, const uint32_t *words, uint32_t count)
+{
+    memcpy(GUEST(uint32_t, declaration_va), words, count * sizeof(uint32_t));
+}
+
+static void vertex_shaders_create(uint32_t declaration_va, const ShaderSource *sources, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t arguments[4] = { declaration_va, sources[i].program_va, sources[i].handle_va, 0 };
+        guest_call(VERTEX_SHADER_CREATE_VA, 0, 0, 4, arguments);
+    }
+}
+
+/* the number'th handle of a table */
+static uint32_t shader_slot(uint32_t table_va, uint32_t number) { return table_va + number * (uint32_t)sizeof(uint32_t); }
+
+#define WORDS_OF(array) ((uint32_t)(sizeof(array) / sizeof((array)[0])))
+
+/* 0x000ECA10: the vertex program of the ground. */
+static void ground_shader_create(uint32_t declaration_va)
+{
+    static const uint32_t declaration[] = {
+        DECLARE_STREAM(0), DECLARE_FLOAT3(0), DECLARE_FLOAT2(1), DECLARE_COLOUR(2), DECLARE_END,
+    };
+    static const ShaderSource source = { SHADER_GROUND_VA, 0x00251E20u };
+    declaration_put(declaration_va, declaration, WORDS_OF(declaration));
+    vertex_shaders_create(declaration_va, &source, 1);
+}
+
+/* 0x000ECCC0: the vertex program 0x000F4980 draws with. */
+static void water_shader_create(uint32_t declaration_va)
+{
+    static const uint32_t declaration[] = {
+        DECLARE_STREAM(0), DECLARE_FLOAT3(0), DECLARE_FLOAT2(1), DECLARE_COLOUR(2), DECLARE_FLOAT3(3), DECLARE_END,
+    };
+    static const ShaderSource source = { SHADER_WATER_VA, 0x00251EE0u };
+    declaration_put(declaration_va, declaration, WORDS_OF(declaration));
+    vertex_shaders_create(declaration_va, &source, 1);
+}
+
+/* 0x000ED880: the two vertex programs 0x000EDA00 draws with. */
+static void shader_pair_create(uint32_t declaration_va)
+{
+    static const uint32_t declaration[] = {
+        DECLARE_STREAM(0), DECLARE_FLOAT3(0), DECLARE_FLOAT3(1), DECLARE_FLOAT2(2), DECLARE_END,
+    };
+    const ShaderSource sources[] = {
+        { shader_slot(SHADERS_EDA00_VA, 0), 0x00252140u },
+        { shader_slot(SHADERS_EDA00_VA, 1), 0x00252338u },
+    };
+    declaration_put(declaration_va, declaration, WORDS_OF(declaration));
+    vertex_shaders_create(declaration_va, sources, WORDS_OF(sources));
+}
+
+/* the original's locals: the declarations it builds. The first place is used twice. */
+typedef struct {
+    uint32_t plain[7];           /* +0x00 */
+    uint32_t morphed[15];        /* +0x1C */
+} SkinDeclarations;
+_Static_assert(sizeof(SkinDeclarations) == 0x58, "SkinDeclarations layout");
+
+static void skin_shaders_plain_create(uint32_t declaration_va)
+{
+    static const uint32_t declaration[] = {
+        DECLARE_STREAM(0), DECLARE_FLOAT3(0), DECLARE_FLOAT3(1), DECLARE_COLOUR(2), DECLARE_COLOUR(3),
+        DECLARE_FLOAT2(4), DECLARE_END,
+    };
+    const ShaderSource sources[] = {
+        { shader_slot(SHADERS_SKIN_VA, 0), 0x002525B8u },
+        { shader_slot(SHADERS_SKIN_VA, SKIN_LIT), 0x00252930u },
+        { shader_slot(SHADERS_SKIN_VA, SKIN_KIND_PLAIN), 0x00253518u },
+        { shader_slot(SHADERS_SKIN_VA, SKIN_LIT | SKIN_KIND_PLAIN), 0x002538B0u },
+        { shader_slot(SHADERS_SKIN_VA, SKIN_KIND_4), 0x002544F8u },
+        { shader_slot(SHADERS_SKIN_VA, SKIN_LIT | SKIN_KIND_4), 0x00254950u },
+        { shader_slot(SHADERS_SKIN_VA, SKIN_KIND_4 | SKIN_KIND_PLAIN), 0x002557D8u },
+    };
+    declaration_put(declaration_va, declaration, WORDS_OF(declaration));
+    vertex_shaders_create(declaration_va, sources, WORDS_OF(sources));
+}
+
+static void skin_shadow_shader_create(uint32_t declaration_va)
+{
+    static const uint32_t declaration[] = {
+        DECLARE_STREAM(0), DECLARE_FLOAT3(0), DECLARE_FLOAT3(1), DECLARE_FLOAT3(2), DECLARE_BYTE3(3), DECLARE_END,
+    };
+    static const ShaderSource source = { SHADER_SKINNED_SHADOW_VA, 0x00255ED8u };
+    declaration_put(declaration_va, declaration, WORDS_OF(declaration));
+    vertex_shaders_create(declaration_va, &source, 1);
+}
+
+/* the four shapes a morphed skin may be pulled to are streams of their own */
+static void skin_shaders_morphed_create(uint32_t declaration_va)
+{
+    static const uint32_t declaration[] = {
+        DECLARE_STREAM(0), DECLARE_FLOAT3(0), DECLARE_FLOAT3(1), DECLARE_COLOUR(2), DECLARE_COLOUR(3), DECLARE_FLOAT2(4),
+        DECLARE_STREAM(1), DECLARE_FLOAT3(10), DECLARE_STREAM(2), DECLARE_FLOAT3(11),
+        DECLARE_STREAM(3), DECLARE_FLOAT3(12), DECLARE_STREAM(4), DECLARE_FLOAT3(13), DECLARE_END,
+    };
+    const ShaderSource sources[] = {
+        { shader_slot(SHADERS_SKIN_VA, SKIN_MORPHED), 0x00252D18u },
+        { shader_slot(SHADERS_SKIN_VA, SKIN_MORPHED | SKIN_LIT), 0x002530E0u },
+        { shader_slot(SHADERS_SKIN_VA, SKIN_MORPHED | SKIN_KIND_PLAIN), 0x00253CB8u },
+        { shader_slot(SHADERS_SKIN_VA, SKIN_MORPHED | SKIN_LIT | SKIN_KIND_PLAIN), 0x002540A0u },
+        { shader_slot(SHADERS_SKIN_VA, SKIN_MORPHED | SKIN_KIND_4), 0x00254E18u },
+        { shader_slot(SHADERS_SKIN_VA, SKIN_MORPHED | SKIN_LIT | SKIN_KIND_4), 0x002552C0u },
+        { shader_slot(SHADERS_SKIN_VA, SKIN_MORPHED | SKIN_KIND_4 | SKIN_KIND_PLAIN), 0x00255B30u },
+    };
+    declaration_put(declaration_va, declaration, WORDS_OF(declaration));
+    vertex_shaders_create(declaration_va, sources, WORDS_OF(sources));
+}
+
+/* 0x000EDBD0: the vertex programs of skinned meshes and of their shadows. The last kind of the plain and
+ * of the morphed ones has no lit program of its own: it is the unlit one again. */
+static void skin_shaders_create(uint32_t frame_va)
+{
+    enum { LAST_KIND = SKIN_KIND_4 | SKIN_KIND_PLAIN };
+    uint32_t *shaders = GUEST(uint32_t, SHADERS_SKIN_VA);
+
+    skin_shaders_plain_create(frame_va + (uint32_t)offsetof(SkinDeclarations, plain));
+    shaders[SKIN_LIT | LAST_KIND] = shaders[LAST_KIND];
+    skin_shadow_shader_create(frame_va + (uint32_t)offsetof(SkinDeclarations, plain));
+    skin_shaders_morphed_create(frame_va + (uint32_t)offsetof(SkinDeclarations, morphed));
+    shaders[SKIN_MORPHED | SKIN_LIT | LAST_KIND] = shaders[SKIN_MORPHED | LAST_KIND];
+}
+
+/* which material flag each number stands for: mesh_shader above */
+enum { MESH_KIND_0, MESH_KIND_1, MESH_KIND_2, MESH_KIND_4 = 4, MESH_KIND_5 };
+
+static void mesh_shaders_plain_create(uint32_t declaration_va)
+{
+    static const uint32_t declaration[] = {
+        DECLARE_STREAM(0), DECLARE_FLOAT3(0), DECLARE_FLOAT2(2), DECLARE_NORMAL_SHORT3(1), DECLARE_END,
+    };
+    const ShaderSource sources[] = {
+        { shader_slot(SHADERS_UNLIT_VA, MESH_KIND_0), 0x00256138u }, { shader_slot(SHADERS_LIT_VA, MESH_KIND_0), 0x00256250u },
+        { shader_slot(SHADERS_UNLIT_VA, MESH_KIND_1), 0x00256678u }, { shader_slot(SHADERS_LIT_VA, MESH_KIND_1), 0x002567A0u },
+        { shader_slot(SHADERS_UNLIT_VA, MESH_KIND_2), 0x00256C18u }, { shader_slot(SHADERS_LIT_VA, MESH_KIND_2), 0x00256D60u },
+        { shader_slot(SHADERS_UNLIT_VA, MESH_KIND_4), 0x00257218u }, { shader_slot(SHADERS_LIT_VA, MESH_KIND_4), 0x00257410u },
+        { shader_slot(SHADERS_UNLIT_VA, MESH_KIND_5), 0x00257AF8u },
+    };
+    declaration_put(declaration_va, declaration, WORDS_OF(declaration));
+    vertex_shaders_create(declaration_va, sources, WORDS_OF(sources));
+}
+
+static void mesh_shadow_shaders_create(uint32_t declaration_va)
+{
+    static const uint32_t declaration[] = { DECLARE_STREAM(0), DECLARE_FLOAT3(0), DECLARE_NORMAL_SHORT3(1), DECLARE_END };
+    static const ShaderSource sources[] = { { SHADER_SHADOW_VA, 0x00257BF0u }, { SHADER_TINT_VA, 0x00257CC8u } };
+    declaration_put(declaration_va, declaration, WORDS_OF(declaration));
+    vertex_shaders_create(declaration_va, sources, WORDS_OF(sources));
+}
+
+static void mesh_shaders_coloured_create(uint32_t declaration_va)
+{
+    static const uint32_t declaration[] = {
+        DECLARE_STREAM(0), DECLARE_FLOAT3(0), DECLARE_FLOAT2(2), DECLARE_NORMAL_SHORT3(1),
+        DECLARE_STREAM(1), DECLARE_BYTE3(3), DECLARE_END,
+    };
+    const ShaderSource sources[] = {
+        { shader_slot(SHADERS_UNLIT_COLOURS_VA, MESH_KIND_0), 0x002563D8u }, { shader_slot(SHADERS_LIT_COLOURS_VA, MESH_KIND_0), 0x002564F0u },
+        { shader_slot(SHADERS_UNLIT_COLOURS_VA, MESH_KIND_1), 0x00256938u }, { shader_slot(SHADERS_LIT_COLOURS_VA, MESH_KIND_1), 0x00256A70u },
+        { shader_slot(SHADERS_UNLIT_COLOURS_VA, MESH_KIND_2), 0x00256F08u }, { shader_slot(SHADERS_LIT_COLOURS_VA, MESH_KIND_2), 0x00257060u },
+        { shader_slot(SHADERS_UNLIT_COLOURS_VA, MESH_KIND_4), 0x00257678u }, { shader_slot(SHADERS_LIT_COLOURS_VA, MESH_KIND_4), 0x00257880u },
+    };
+    declaration_put(declaration_va, declaration, WORDS_OF(declaration));
+    vertex_shaders_create(declaration_va, sources, WORDS_OF(sources));
+}
+
+/* 0x000EEE60: the vertex programs of rigid meshes, of their shadow volumes and of the tint. Kind 5 has one
+ * program, whether lit or not and with colours or without. */
+static void mesh_shaders_create(uint32_t declaration_va)
+{
+    const uint32_t *kind_5 = &GUEST(const uint32_t, SHADERS_UNLIT_VA)[MESH_KIND_5];
+
+    mesh_shaders_plain_create(declaration_va);
+    GUEST(uint32_t, SHADERS_LIT_VA)[MESH_KIND_5] = *kind_5;
+    mesh_shadow_shaders_create(declaration_va);
+    mesh_shaders_coloured_create(declaration_va);
+    const uint32_t shader = *kind_5;
+    GUEST(uint32_t, SHADERS_LIT_COLOURS_VA)[MESH_KIND_5] = shader;
+    GUEST(uint32_t, SHADERS_UNLIT_COLOURS_VA)[MESH_KIND_5] = shader;
+}
+
+/* All five: no arguments, plain ret, called once by 0x000E0590, which reads no result. Direct3D takes a
+ * block from the heap for each program: draw_writes_decline. */
+void draw_glue_ground_shader_create(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    ground_shader_create(g_esp);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void draw_glue_water_shader_create(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x18u;
+    water_shader_create(g_esp);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void draw_glue_shader_pair_create(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    shader_pair_create(g_esp);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void draw_glue_skin_shaders_create(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - (uint32_t)sizeof(SkinDeclarations);
+    skin_shaders_create(g_esp);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void draw_glue_mesh_shaders_create(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x1Cu;
+    mesh_shaders_create(g_esp);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ------------------------------------------------- a thing built on bones */
+
+/* the original's locals, at its own addresses */
+typedef struct {
+    uint8_t    unknown_0x000[0x30];
+    RenderNode node;             /* +0x030  stands in for the thing's node, at one bone */
+    uint8_t    unknown_0x100[0x20];
+    ViewMat4   object_to_view;   /* +0x120  the item's as it came */
+    ViewMat4   world;            /* +0x160 */
+} BonePartsDrawFrame;
+_Static_assert(offsetof(BonePartsDrawFrame, object_to_view) == 0x120, "BonePartsDrawFrame layout");
+_Static_assert(sizeof(BonePartsDrawFrame) == 0x1A0, "BonePartsDrawFrame layout");
+
+/* Is the part in view? Its sphere in view space, and the sides of the view it crosses, stay in the item. */
+static bool bone_part_in_view(uint32_t part_va, uint32_t item_va)
+{
+    const uint32_t model = GUEST(const BonePart, part_va)->model;
+    const uint32_t arguments[4] = {
+        GUEST(const SceneModel, model)->bounds + (uint32_t)offsetof(SceneBounds, sphere), item_va,
+        item_va + (uint32_t)offsetof(RenderItem, centre), item_va + (uint32_t)offsetof(RenderItem, unknown_0x80),
+    };
+    return (guest_thiscall(FRUSTUM_SPHERE_TEST_VA, shared_camera_va(), 4, arguments) & 0xFFu) != 0;
+}
+
+/* Put the stand-in node where the bone is: the bone's place and size with the thing's, and the bone's word on
+ * what is drawn first. */
+static void bone_stand_in_place(uint32_t frame_va, uint32_t bone_va, uint32_t node_va)
+{
+    const uint32_t node_world_va = node_va + (uint32_t)offsetof(RenderNode, world);
+    const uint32_t world_va = frame_va + (uint32_t)offsetof(BonePartsDrawFrame, world);
+    const RenderNode *bone = GUEST(const RenderNode, bone_va);
+    RenderNode *stand_in = &GUEST(BonePartsDrawFrame, frame_va)->node;
+
+    guest_call(MAT4_MULTIPLY_VA, world_va, bone_va + (uint32_t)offsetof(RenderNode, world), 1, &node_world_va);
+    guest_call(MAT4_COPY_VA, frame_va + (uint32_t)offsetof(BonePartsDrawFrame, node.world), world_va, 0, NULL);
+    stand_in->size = bone->size * GUEST(const RenderNode, node_va)->size;
+    stand_in->inverse_size = *GUEST(const float, GAME_FLOAT_1_VA) / stand_in->size;
+    stand_in->flags = ((stand_in->flags | CAMERA_NODE_INVERSE_STALE)
+                       & ~(uint32_t)(RENDER_NODE_FIRST_GROUP | RENDER_NODE_FIRST_SELF))
+                      | (bone->flags & (RENDER_NODE_FIRST_GROUP | RENDER_NODE_FIRST_SELF));
+}
+
+/* One part: the bone's visibility test is the stand-in's for as long as the part draws itself. */
+static void bone_part_draw(uint32_t part_va, uint32_t pose_va, uint32_t item_va, uint32_t node_va, uint32_t frame_va)
+{
+    const uint32_t bone_va = GUEST(const BonePose, pose_va)->bones
+                             + (uint32_t)GUEST(const BonePart, part_va)->bone * (uint32_t)sizeof(PosedBone);
+    const uint32_t to_view_va = frame_va + (uint32_t)offsetof(BonePartsDrawFrame, object_to_view);
+    RenderNode *bone = GUEST(RenderNode, bone_va);
+    RenderNode *stand_in = &GUEST(BonePartsDrawFrame, frame_va)->node;
+
+    if (bone->flags & BONE_HIDDEN)
+        return;
+    guest_call(MAT4_MULTIPLY_VA, item_va, bone_va + (uint32_t)offsetof(PosedBone, placed), 1, &to_view_va);
+    if (!bone_part_in_view(part_va, item_va))
+        return;
+    bone_stand_in_place(frame_va, bone_va, node_va);
+    if (stand_in->flags & RENDER_NODE_SECOND_COPY) {
+        const uint32_t arguments[2] = { item_va + (uint32_t)offsetof(RenderItem, second_to_view), item_va };
+        guest_thiscall(MIRROR_MATRIX_VA, pose_va, 2, arguments);
+    }
+    stand_in->visibility_test = bone->visibility_test;
+    const uint32_t model = GUEST(const BonePart, part_va)->model;
+    guest_thiscall(GUEST(const SceneModelClass, GUEST_U32(model))->draw, model, 1, &item_va);
+    bone->visibility_test = stand_in->visibility_test;
+}
+
+/* 0x000F7390 (slot +0x10 of the vtable 0x00234CBC, before the shadow's 0x000F75B0): draw a model made of
+ * others fixed to bones: each part that is in view draws itself, with the item and a stand-in node moved to
+ * its bone. The item is put back, but for its sphere and what 0x000DFED0 says of it. */
+static void bone_parts_draw(uint32_t model_va, uint32_t item_va, uint32_t frame_va)
+{
+    const BonePartsModel *model = GUEST(const BonePartsModel, model_va);
+    const uint32_t stand_in_va = frame_va + (uint32_t)offsetof(BonePartsDrawFrame, node);
+    const uint32_t to_view_va = frame_va + (uint32_t)offsetof(BonePartsDrawFrame, object_to_view);
+    RenderItem *item = GUEST(RenderItem, item_va);
+    const uint32_t pose_va = item->model_state;
+
+    item->model_state = 0;
+    guest_call(MAT4_COPY_VA, to_view_va, item_va, 0, NULL);
+    guest_thiscall(DRAWN_NODE_CONSTRUCT_VA, stand_in_va, 0, NULL);
+    const uint32_t node_va = item->node;
+    const float opacity = item->opacity;
+    GUEST(RenderNode, stand_in_va)->flags |= GUEST(const RenderNode, node_va)->flags
+                                             & (RENDER_NODE_CASTS_SHADOW | RENDER_NODE_SECOND_COPY);
+    item->node = stand_in_va;
+    item->materials = GUEST(const SkinState, pose_va)->materials;
+    item->model_state = 0;
+    for (int32_t i = 0; i < model->part_count; i++)
+        bone_part_draw(model->parts + (uint32_t)i * (uint32_t)sizeof(BonePart), pose_va, item_va, node_va, frame_va);
+    item->node = node_va;
+    item->materials = 0;
+    item->model_state = pose_va;
+    item->opacity = opacity;
+    guest_call(MAT4_COPY_VA, item_va, to_view_va, 0, NULL);
+    guest_thiscall(DRAWN_NODE_DESTROY_VA, stand_in_va, 0, NULL);
+}
+
+/* thiscall (item); ret 4; the original aligns its frame to 16. No result: every drawable's draw slot is
+ * called for what it queues. The parts add to the queue: draw_writes_decline. */
+void draw_glue_bone_parts_draw(void)
+{
+    const uint32_t entry = g_esp, item = guest_arg(0);
+    const uint32_t frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(BonePartsDrawFrame);
+    g_esp = frame;
+    bone_parts_draw(g_ecx, item, frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000F17E0 (slot +0x04 of the vtable 0x00234DF0): before the particles are drawn: this frame's buffer
+ * from the beginning. (0x000F1800, the next slot, turns the two buffers over.) */
+static void particles_begin(ParticleSystem *system)
+{
+    const uint32_t buffer = system->buffer;
+    system->vertex_count = 0;
+    system->index_count = 0;
+    system->vertices = vertex_buffer_lock(system->vertex_buffers[buffer]);
+}
+
+/* thiscall, no arguments; one saved register. eax is the address, which is what every such lock leaves; the
+ * slot's callers are not known. Direct3D's lock may write its push buffer: draw_writes_decline. */
+void draw_glue_particles_begin(void)
+{
+    const uint32_t entry = g_esp;
+    ParticleSystem *system = GUEST(ParticleSystem, g_ecx);
+    g_esp = entry - 4u;
+    particles_begin(system);
+    g_esp = entry;
+    g_eax = system->vertices;
+    guest_return(0);
+}
+
+/* ------------------------------------------------- what a loaded file's meshes need to be drawn */
+
+/* A buffer as Direct3D sees it. The file has the address of the data where the buffer's own should be: a
+ * header is made for it and takes its place. */
+typedef struct { uint32_t common, data, lock; } BufferHeader;
+_Static_assert(sizeof(BufferHeader) == 0x0C, "BufferHeader layout");
+enum { BUFFER_OF_VERTICES = 0x00001, BUFFER_OF_INDICES = 0x10001 };      /* the kind, and one user */
+
+#define DRAW_BLOCK_ALLOC_VA      0x0006B6F0u /* cdecl (bytes): the game's allocation */
+#define DRAW_MEM_FILL_VA         0x000D51D0u /* registers: where, the byte; (bytes) */
+#define BUFFER_REGISTER_VA       0x001DD4C0u /* D3DResource_Register (header, where the data is) */
+
+static uint32_t buffer_header_alloc(void)
+{
+    const uint32_t bytes = (uint32_t)sizeof(BufferHeader);
+    return guest_call(DRAW_BLOCK_ALLOC_VA, 0, 0, 1, &bytes);
+}
+
+static void buffer_header_register(uint32_t header_va, uint32_t data_va)
+{
+    const uint32_t arguments[2] = { header_va, data_va };
+    guest_call(BUFFER_REGISTER_VA, 0, 0, 2, arguments);
+}
+
+/* 0x000F06D0: make the headers of a piece of ground's two buffers, whose data was loaded with it. */
+static void ground_buffers_make(const Ground *ground)
+{
+    GroundSheets *sheets = GUEST(GroundSheets, ground->sheets);
+    const uint32_t vertices = sheets->vertices;
+
+    sheets->vertices = buffer_header_alloc();
+    *GUEST(BufferHeader, sheets->vertices) = (BufferHeader){ BUFFER_OF_VERTICES, 0, 0 };
+    buffer_header_register(sheets->vertices, vertices);
+    const uint32_t indices = sheets->indices;
+    sheets->indices = buffer_header_alloc();
+    *GUEST(BufferHeader, sheets->indices) = (BufferHeader){ BUFFER_OF_INDICES, indices, 0 };
+}
+
+/* thiscall, no arguments; two saved registers; neither caller reads a result. It allocates twice:
+ * draw_writes_decline. */
+void draw_glue_ground_buffers_make(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    ground_buffers_make(GUEST(const Ground, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* A header in the place `slot` of guest memory, all zero but for its kind. */
+static void buffer_header_place(uint32_t *slot, uint32_t kind)
+{
+    const uint32_t bytes = (uint32_t)sizeof(BufferHeader);
+    *slot = buffer_header_alloc();
+    guest_call(DRAW_MEM_FILL_VA, *slot, 0, 1, &bytes);
+    GUEST(BufferHeader, *slot)->common = kind;
+}
+
+static void skin_part_buffers_make(SkinPart *part)
+{
+    const uint32_t vertices = part->vertices;
+    buffer_header_place(&part->vertices, BUFFER_OF_VERTICES);
+    buffer_header_register(part->vertices, vertices);
+    const uint32_t indices = part->indices;
+    buffer_header_place(&part->indices, BUFFER_OF_INDICES);
+    GUEST(BufferHeader, part->indices)->data = indices;
+    for (int32_t i = 0; i < part->morph_count; i++) {
+        uint32_t *slot = &GUEST(uint32_t, part->morph_buffers)[i];
+        const uint32_t shape = *slot;
+        if (!shape)
+            continue;
+        buffer_header_place(slot, BUFFER_OF_VERTICES);
+        buffer_header_register(*slot, shape);
+    }
+}
+
+/* 0x000F09A0: the same for a skinned mesh: each part has two buffers and one for each shape it can take. */
+static void skin_buffers_make(const SkinMesh *mesh)
+{
+    for (int32_t i = 0; i < mesh->part_count; i++)
+        skin_part_buffers_make(&GUEST(SkinPart, mesh->parts)[i]);
+}
+
+/* thiscall, no arguments; two locals and four saved registers; neither caller reads a result.
+ * draw_writes_decline as above. */
+void draw_glue_skin_buffers_make(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x18u;
+    skin_buffers_make(GUEST(const SkinMesh, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000F0490: load what a piece of ground shares with the class it comes from (0x000F0510): the list of placed
+ * things, the materials, and three words of its own. */
+#define PLACED_LIST_LOAD_VA      0x000E7860u /* thiscall (resource) */
+#define SHARED_OBJECT_TAKE_VA    0x000E37E0u /* thiscall on the maker (object): one more user; returns the object */
+#define OBJECT_MAKER_GLOBAL_VA   0x00250EF8u
+enum { GROUND_LOADED = 0x08 };               /* set here; what tests it is not known */
+
+typedef struct {
+    uint8_t  unknown_0x00[0xB4];
+    uint32_t materials;          /* +0xB4  uint32_t[] */
+    int32_t  material_count;     /* +0xB8 */
+    uint32_t word_0xBC, word_0xC0;
+} GroundResource;
+_Static_assert(offsetof(GroundResource, material_count) == 0xB8, "GroundResource layout");
+_Static_assert(offsetof(GroundResource, word_0xC0) == 0xC0, "GroundResource layout");
+
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint8_t  flags;              /* +0x18 */
+    uint8_t  unknown_0x19[7];
+    uint32_t word_0x20;          /* +0x20 */
+    uint32_t materials;          /* +0x24  as Ground.materials */
+    int32_t  material_count;     /* +0x28 */
+    uint32_t word_0x2C;          /* +0x2C */
+} GroundBase;
+_Static_assert(offsetof(GroundBase, materials) == offsetof(Ground, materials), "GroundBase layout");
+_Static_assert(offsetof(GroundBase, word_0x2C) == 0x2C, "GroundBase layout");
+
+static void ground_base_load(uint32_t ground_va, uint32_t resource_va)
+{
+    GroundBase *ground = GUEST(GroundBase, ground_va);
+    const GroundResource *resource = GUEST(const GroundResource, resource_va);
+
+    guest_thiscall(PLACED_LIST_LOAD_VA, ground_va, 1, &resource_va);
+    const int32_t count = resource->material_count;
+    const uint32_t bytes = (uint32_t)count * (uint32_t)sizeof(uint32_t);
+    ground->materials = guest_call(DRAW_BLOCK_ALLOC_VA, 0, 0, 1, &bytes);
+    ground->material_count = count;
+    if (count > 0) {
+        int32_t i = 0;
+        do {
+            uint32_t *slot = &GUEST(uint32_t, ground->materials)[i];
+            *slot = guest_thiscall(SHARED_OBJECT_TAKE_VA, GUEST_U32(OBJECT_MAKER_GLOBAL_VA), 1,
+                                   &GUEST(const uint32_t, resource->materials)[i]);
+        } while (++i < ground->material_count);
+    }
+    ground->word_0x20 = resource->word_0xBC;
+    ground->flags |= GROUND_LOADED;
+    ground->word_0x2C = resource->word_0xC0;
+}
+
+/* thiscall (resource); ret 4; four saved registers; its one caller (0x000F0750) reads no result. It
+ * allocates: draw_writes_decline. */
+void draw_glue_ground_base_load(void)
+{
+    const uint32_t entry = g_esp, resource = guest_arg(0);
+    g_esp = entry - 16u;
+    ground_base_load(g_ecx, resource);
+    g_esp = entry;
+    guest_return(4);
+}
+
+
+/* ------------------------------------------------- Direct3D and the graphics object itself */
+
+#define D3D_CREATE_VERTEX_SHADER_VA  0x001D9D30u /* (declaration, program, handle out, 0) */
+#define D3D_CREATE_VERTEX_BUFFER_VA  0x001DD670u /* (bytes) */
+#define D3D_CREATE_INDEX_BUFFER_VA   0x001DD630u /* (bytes) */
+#define D3D_CLEAR_VA                 0x001DC900u /* (0, 0, what, colour, depth, stencil) */
+#define D3D_SHADER_CONSTANT_MODE_VA  0x001DA230u /* (mode) */
+#define D3D_SET_CONSTANT_VA          0x001D9E70u /* registers: number, the four floats */
+#define D3D_SET_SIMPLE_STATE_VA      0x001D8150u /* registers: the chip's method, value */
+#define D3D_SET_DEPTH_TEST_VA        0x001D93A0u /* (on) */
+#define D3D_SET_STENCIL_VA           0x001D9430u /* (on) */
+#define D3D_SET_TEXTURE_VA           0x001DB110u /* (stage, texture) */
+#define D3D_SET_PIXEL_SHADER_VA      0x001DCD60u /* (program) */
+#define D3D_GET_GAMMA_RAMP_VA        0x001DA6A0u /* (out) */
+#define D3D_SET_GAMMA_RAMP_VA        0x001DA610u /* (flags, ramp) */
+#define D3D_WAIT_FOR_IDLE_VA         0x001DA870u /* () */
+#define GRAPHICS_SET_VIEWPORT_VA     0x000E03F0u /* thiscall (viewport, depth range) */
+#define GRAPHICS_DRAW_QUAD_VA        0x000E8DB0u /* thiscall (two corners, two texture places, colour) */
+#define GRAPHICS_LET_GO_VA           0x000E0370u /* thiscall (): no buffers, shaders or textures set */
+
+/* the title's own copies of the states it sets through D3D_SET_SIMPLE_STATE_VA, kept by hand each time */
+#define STATE_COPY_ALPHA_BLEND_VA    0x001E87BCu
+#define STATE_COPY_ALPHA_TEST_VA     0x001E87C0u
+#define STATE_COPY_BLEND_FROM_VA     0x001E87C8u
+#define STATE_COPY_BLEND_TO_VA       0x001E87CCu
+#define STATE_COPY_DEPTH_WRITE_VA    0x001E87D0u
+#define STATE_COPY_BLEND_OPERATION_VA 0x001E87F8u
+#define TEXTURE_STATES_CHANGED_VA    0x001E84C8u /* a bit for each stage */
+#define TEXTURE_0_ADDRESS_U_VA       0x001E84D0u
+#define TEXTURE_0_ADDRESS_V_VA       0x001E84D4u
+enum {
+    METHOD_ALPHA_TEST      = 0x40300, METHOD_ALPHA_BLEND = 0x40304, METHOD_BLEND_FROM = 0x40344,
+    METHOD_BLEND_TO        = 0x40348, METHOD_BLEND_OPERATION = 0x40350, METHOD_DEPTH_WRITE = 0x4035C,
+};
+enum { BLEND_ADD = 0x8006, BLEND_SOURCE_ALPHA = 0x302, BLEND_ONE_LESS_SOURCE_ALPHA = 0x303, ADDRESS_CLAMP = 3 };
+
+static void simple_state_set(uint32_t method, uint32_t value, uint32_t copy_va)
+{
+    guest_call(D3D_SET_SIMPLE_STATE_VA, method, value, 0, NULL);
+    GUEST_U32(copy_va) = value;
+}
+
+static void d3d_set(uint32_t routine_va, uint32_t value) { guest_call(routine_va, 0, 0, 1, &value); }
+
+/* what a vertex is made of, for D3D_CREATE_VERTEX_SHADER_VA: the stream, a word for each part, the end */
+#define VERTEX_STREAM_0          0x20000000u
+#define VERTEX_DECLARATION_END   0xFFFFFFFFu
+enum { PART_FLOAT_1 = 0x12, PART_FLOAT_2 = 0x22, PART_FLOAT_3 = 0x32, PART_FLOAT_4 = 0x42, PART_COLOUR = 0x40 };
+typedef struct { uint32_t word[5]; } VertexDeclaration;
+
+/* 0x000E0590: make every vertex program there is: those of each kind of thing drawn, by eight routines of their
+ * own, then four small ones for corners given one by one (what each is for but the sprites' is not known). */
+#define PROGRAM_SPRITE_VA        0x00250C68u
+#define PROGRAM_FLAT_VA          0x00250D48u
+#define PROGRAM_PLACED_VA        0x00250CB0u
+#define PROGRAM_PLAIN_VA         0x00250DC0u
+#define SHADER_CORNERS_FLAT_VA           0x0027DB44u
+#define SHADER_PLACED_VA         0x0027DB48u
+#define SHADER_PLAIN_VA          0x0027D610u
+static const uint32_t k_shader_makers[] = {
+    0x000EEE60u, 0x000EDBD0u, 0x000ED880u, 0x000ECCC0u, 0x000ECA10u, 0x000E86A0u, 0x000EC360u, 0x000E5870u,
+};
+
+static void every_vertex_shader_create(uint32_t declaration_va)
+{
+    VertexDeclaration *declaration = GUEST(VertexDeclaration, declaration_va);
+
+    for (uint32_t i = 0; i < sizeof k_shader_makers / sizeof k_shader_makers[0]; i++)
+        guest_call(k_shader_makers[i], 0, 0, 0, NULL);
+    *declaration = (VertexDeclaration){ { VERTEX_STREAM_0, VERTEX_PART(0, PART_FLOAT_4), VERTEX_PART(1, PART_FLOAT_2),
+                                          VERTEX_PART(2, PART_COLOUR), VERTEX_DECLARATION_END } };
+    vertex_shader_create(declaration_va, PROGRAM_SPRITE_VA, SHADER_SPRITE_VA);
+    vertex_shader_create(declaration_va, PROGRAM_FLAT_VA, SHADER_CORNERS_FLAT_VA);
+    *declaration = (VertexDeclaration){ { VERTEX_STREAM_0, VERTEX_PART(0, PART_FLOAT_3), VERTEX_PART(1, PART_FLOAT_2),
+                                          VERTEX_PART(2, PART_COLOUR), VERTEX_DECLARATION_END } };
+    vertex_shader_create(declaration_va, PROGRAM_PLACED_VA, SHADER_PLACED_VA);
+    *declaration = (VertexDeclaration){ { VERTEX_STREAM_0, VERTEX_PART(0, PART_FLOAT_3), VERTEX_PART(1, PART_FLOAT_1),
+                                          VERTEX_DECLARATION_END } };
+    vertex_shader_create(declaration_va, PROGRAM_PLAIN_VA, SHADER_PLAIN_VA);
+}
+
+/* no arguments; plain ret; five words of locals, the declaration; its caller (0x000E0D40) reads no result.
+ * Direct3D allocates each program: draw_writes_decline. */
+void draw_glue_vertex_shaders_create(void)
+{
+    const uint32_t entry = g_esp, declaration = entry - (uint32_t)sizeof(VertexDeclaration);
+    g_esp = declaration;
+    every_vertex_shader_create(declaration);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the original's locals of the two routines that fill the screen; the first uses all */
+typedef struct {
+    ViewVec2   texture_to, texture_from;     /* +0x00 */
+    ViewVec2   corner_to, corner_from;       /* +0x10 */
+} ScreenQuad;
+typedef struct {
+    ScreenQuad quad;
+    float      constant[4];      /* +0x20 */
+    float      colour[4];        /* +0x30 */
+    struct { uint32_t x, y; int32_t width, height; float min_z, max_z; } viewport;      /* +0x40 */
+} PictureStartFrame;
+_Static_assert(sizeof(ScreenQuad) == 0x20, "ScreenQuad layout");
+_Static_assert(offsetof(PictureStartFrame, viewport) == 0x40, "PictureStartFrame layout");
+_Static_assert(sizeof(PictureStartFrame) == 0x58, "PictureStartFrame layout");
+
+static void picture_quad_draw(uint32_t graphics_va, uint32_t quad_va, uint32_t colour_va)
+{
+    const uint32_t arguments[5] = {
+        quad_va + (uint32_t)offsetof(ScreenQuad, corner_from), quad_va + (uint32_t)offsetof(ScreenQuad, corner_to),
+        quad_va + (uint32_t)offsetof(ScreenQuad, texture_from), quad_va + (uint32_t)offsetof(ScreenQuad, texture_to), colour_va,
+    };
+    guest_thiscall(GRAPHICS_DRAW_QUAD_VA, graphics_va, 5, arguments);
+}
+
+/* 0x000E0F50 (slot +0x14 of the vtable 0x00234118): start a picture: everything cleared, the constants the vertex
+ * programs share, the whole screen as the viewport, and, when one is wanted, a picture behind it all. */
+#define DEPTH_RANGE              1048576.0f
+#define CLEAR_ALL                0xF3u       /* colours, depth and stencil */
+#define CLEAR_STENCIL            0x80u
+#define PIXEL_SHADER_BACKGROUND_VA 0x0027DEFCu
+typedef struct {
+    uint8_t  unknown_0x000[0x44C];
+    float    depth_range;        /* +0x44C */
+    uint8_t  unknown_0x450[0x34];
+    uint32_t background;         /* +0x484  a texture, or 0 */
+    uint8_t  background_wanted;  /* +0x488 */
+} GraphicsBackground;
+_Static_assert(offsetof(GraphicsBackground, depth_range) == 0x44C, "GraphicsBackground layout");
+_Static_assert(offsetof(GraphicsBackground, background) == 0x484, "GraphicsBackground layout");
+_Static_assert(offsetof(GraphicsBackground, background_wanted) == 0x488, "GraphicsBackground layout");
+
+static const struct { uint32_t number; float value; } k_shared_constants[] = {
+    { 0xBB, 1.0f }, { 0xBD, 0.0f }, { 0xBC, 1.0f / 255.0f }, { 0xBE, 0.5f }, { 0xBF, 128.0f },
+};
+
+static void picture_clear(const SharedCamera *graphics)
+{
+    const uint8_t *c = graphics->clear_colour;
+    const uint32_t colour = 0xFF000000u | (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
+    const uint32_t arguments[6] = { 0, 0, CLEAR_ALL, colour, draw_float_bits(1.0f), CLEAR_STENCIL };
+    guest_call(D3D_CLEAR_VA, 0, 0, 6, arguments);
+}
+
+static void whole_screen_view(const SharedCamera *graphics, uint32_t frame_va)
+{
+    PictureStartFrame *f = GUEST(PictureStartFrame, frame_va);
+    const uint32_t arguments[2] = { frame_va + (uint32_t)offsetof(PictureStartFrame, viewport), draw_float_bits(DEPTH_RANGE) };
+
+    f->viewport.x = f->viewport.y = 0;
+    f->viewport.width = graphics->viewport_width;
+    f->viewport.height = graphics->viewport_height;
+    f->viewport.min_z = 0.0f;
+    f->viewport.max_z = 1.0f;
+    guest_thiscall(GRAPHICS_SET_VIEWPORT_VA, GUEST_U32(CAMERA_GLOBAL_COPY_VA), 2, arguments);
+}
+
+static void background_draw(uint32_t graphics_va, float width, float height, uint32_t frame_va)
+{
+    PictureStartFrame *f = GUEST(PictureStartFrame, frame_va);
+
+    simple_state_set(METHOD_DEPTH_WRITE, 0, STATE_COPY_DEPTH_WRITE_VA);
+    GUEST_U32(TEXTURE_0_ADDRESS_U_VA) = ADDRESS_CLAMP;
+    GUEST_U32(TEXTURE_STATES_CHANGED_VA) |= 1u;
+    GUEST_U32(TEXTURE_0_ADDRESS_V_VA) = ADDRESS_CLAMP;
+    const uint32_t texture[2] = { 0, GUEST(const GraphicsBackground, graphics_va)->background };
+    guest_call(D3D_SET_TEXTURE_VA, 0, 0, 2, texture);
+    d3d_set(D3D_SET_PIXEL_SHADER_VA, GUEST_U32(PIXEL_SHADER_BACKGROUND_VA));
+    f->colour[0] = f->colour[1] = f->colour[2] = 0.5f;
+    f->colour[3] = 1.0f;
+    f->quad = (ScreenQuad){ { width - 0.5f, height - 0.5f }, { 0.5f, 0.5f }, { width, height }, { 0.0f, 0.0f } };
+    picture_quad_draw(graphics_va, frame_va, frame_va + (uint32_t)offsetof(PictureStartFrame, colour));
+    simple_state_set(METHOD_DEPTH_WRITE, 1, STATE_COPY_DEPTH_WRITE_VA);
+}
+
+static void picture_start(uint32_t graphics_va, uint32_t frame_va)
+{
+    PictureStartFrame *f = GUEST(PictureStartFrame, frame_va);
+    GraphicsBackground *behind = GUEST(GraphicsBackground, graphics_va);
+
+    picture_clear(GUEST(const SharedCamera, graphics_va));
+    d3d_set(D3D_SHADER_CONSTANT_MODE_VA, 1);
+    behind->depth_range = DEPTH_RANGE;
+    for (uint32_t i = 0; i < sizeof k_shared_constants / sizeof k_shared_constants[0]; i++) {
+        for (int k = 0; k < 4; k++)
+            f->constant[k] = k_shared_constants[i].value;
+        guest_call(D3D_SET_CONSTANT_VA, k_shared_constants[i].number, frame_va + (uint32_t)offsetof(PictureStartFrame, constant), 0, NULL);
+    }
+    whole_screen_view(GUEST(const SharedCamera, graphics_va), frame_va);
+    const SharedCamera *screen = GUEST(const SharedCamera, GUEST_U32(CAMERA_GLOBAL_COPY_VA));
+    const float width = (float)screen->viewport_width, height = (float)screen->viewport_height;
+    if (behind->background_wanted && behind->background)
+        background_draw(graphics_va, width, height, frame_va);
+}
+
+/* thiscall, no arguments; plain ret; the locals above and one saved register; no result of its own. Direct3D's
+ * push buffer: draw_writes_decline, as for the rest of this section. */
+void draw_glue_picture_start(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(PictureStartFrame);
+    g_esp = frame - 4u;
+    picture_start(g_ecx, frame);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E1220 (slot +0x24 of the same vtable): wait until everything asked for is drawn, let go of what was set, and
+ * wait again: after it the buffers and textures may be freed. */
+static void graphics_finish_all(uint32_t graphics_va)
+{
+    guest_call(D3D_WAIT_FOR_IDLE_VA, 0, 0, 0, NULL);
+    guest_thiscall(GRAPHICS_LET_GO_VA, graphics_va, 0, NULL);
+    guest_call(D3D_WAIT_FOR_IDLE_VA, 0, 0, 0, NULL);
+}
+
+/* thiscall, no arguments; plain ret, by a tail jump; one saved register; no result of its own */
+void draw_glue_graphics_finish_all(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    graphics_finish_all(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E1470 (slot +0x60 of the same vtable; graphics.SetGammaRamp): how bright the screen shows each of the 256
+ * levels: (level ^ (1 / gamma) - 0.5) x contrast + brightness + 0.5, the same for the three colours. The numbers
+ * are kept within bounds in the arguments' own places, where 1 / gamma ends up too (kept). */
+#define SCALAR_POWER_VA          0x000D4200u /* (value, exponent), on the x87 */
+#define GAMMA_RAMP_NOT_CALIBRATED 2u
+enum { GAMMA_LEVELS = 256 };
+typedef struct { float brightness, contrast, gamma; } GammaSettings;
+typedef struct { uint8_t red[GAMMA_LEVELS], green[GAMMA_LEVELS], blue[GAMMA_LEVELS]; } GammaRamp;
+
+static uint32_t gamma_level(int32_t level, const GammaSettings *settings)
+{
+    const uint32_t arguments[2] = { draw_float_bits((float)level * (1.0f / GAMMA_LEVELS)), draw_float_bits(settings->gamma) };
+
+    guest_call(SCALAR_POWER_VA, 0, 0, 2, arguments);
+    double shown = x87_mul(x87_sub(guest_pop_st0(), 0.5), (double)settings->contrast);
+    shown = x87_add(x87_add(shown, (double)settings->brightness), 0.5);
+    float share = (float)shown;
+    if (!(share > 0.0f))
+        share = 0.0f;
+    else if (share > 1.0f)
+        share = 1.0f;
+    return colour_channel(share, COLOUR_CHANNEL_MAX_VA);
+}
+
+static void gamma_ramp_set(GammaSettings *settings, uint32_t ramp_va)
+{
+    GammaRamp *ramp = GUEST(GammaRamp, ramp_va);
+    float gamma = settings->gamma;
+
+    d3d_set(D3D_GET_GAMMA_RAMP_VA, ramp_va);
+    gamma = gamma < 0.5f ? 0.5f : gamma > 6.0f ? 6.0f : gamma;
+    if (settings->contrast < 0.5f)
+        settings->contrast = 0.5f;
+    else if (settings->contrast > 2.0f)
+        settings->contrast = 2.0f;
+    if (settings->brightness < 0.0f)
+        settings->brightness = 0.0f;
+    else if (settings->brightness > 0.5f)
+        settings->brightness = 0.5f;
+    settings->gamma = 1.0f / gamma;
+    for (int32_t level = 0; level < GAMMA_LEVELS; level++)
+        ramp->red[level] = ramp->green[level] = ramp->blue[level] = (uint8_t)gamma_level(level, settings);
+    const uint32_t arguments[2] = { GAMMA_RAMP_NOT_CALIBRATED, ramp_va };
+    guest_call(D3D_SET_GAMMA_RAMP_VA, 0, 0, 2, arguments);
+}
+
+/* stdcall in a virtual slot: (brightness, contrast, gamma), the object not read; ret 0xC; a scratch word and the
+ * ramp as locals, two saved registers; no result of its own */
+void draw_glue_gamma_ramp_set(void)
+{
+    const uint32_t entry = g_esp, ramp = entry - (uint32_t)sizeof(GammaRamp);
+    g_esp = ramp - 12u;
+    gamma_ramp_set(GUEST(GammaSettings, entry + 4u), ramp);
+    g_esp = entry;
+    guest_return(12);
+}
+
+/* 0x000EA9C0 (called by 0x000EAB20 when the shadow volumes are drawn): put the shadows on the picture: where the
+ * stencil counted one, the sun's ambient colour is blended over the whole screen. */
+#define SHADOWS_STATE_SET_VA     0x000EA7E0u /* () */
+#define PIXEL_SHADER_SHADOWS_VA  0x0027DF00u
+
+static void shadows_fill(uint32_t quad_va)
+{
+    guest_call(SHADOWS_STATE_SET_VA, 0, 0, 0, NULL);
+    simple_state_set(METHOD_ALPHA_TEST, 0, STATE_COPY_ALPHA_TEST_VA);
+    simple_state_set(METHOD_ALPHA_BLEND, 1, STATE_COPY_ALPHA_BLEND_VA);
+    simple_state_set(METHOD_BLEND_OPERATION, BLEND_ADD, STATE_COPY_BLEND_OPERATION_VA);
+    simple_state_set(METHOD_BLEND_FROM, BLEND_SOURCE_ALPHA, STATE_COPY_BLEND_FROM_VA);
+    simple_state_set(METHOD_BLEND_TO, BLEND_ONE_LESS_SOURCE_ALPHA, STATE_COPY_BLEND_TO_VA);
+    d3d_set(D3D_SET_DEPTH_TEST_VA, 0);
+    const SharedCamera *screen = GUEST(const SharedCamera, GUEST_U32(CAMERA_GLOBAL_COPY_VA));
+    const float width = (float)screen->viewport_width, height = (float)screen->viewport_height;
+    d3d_set(D3D_SET_PIXEL_SHADER_VA, GUEST_U32(PIXEL_SHADER_SHADOWS_VA));
+    const uint32_t sun = GUEST(const SharedCamera, shared_camera_va())->sun;
+    *GUEST(ScreenQuad, quad_va) = (ScreenQuad){ { width, height }, { 0.0f, 0.0f }, { width, height }, { 0.0f, 0.0f } };
+    picture_quad_draw(GUEST_U32(CAMERA_GLOBAL_COPY_VA), quad_va, sun + (uint32_t)offsetof(SunLight, ambient));
+    d3d_set(D3D_SET_STENCIL_VA, 0);
+}
+
+/* no arguments; plain ret; the quad as locals, two saved registers; no result is read */
+void draw_glue_shadows_fill(void)
+{
+    const uint32_t entry = g_esp, quad = entry - (uint32_t)sizeof(ScreenQuad);
+    g_esp = quad - 8u;
+    shadows_fill(quad);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000F1940: construct the pool of particles drawn as squares (emitters.c): how each one looks, two vertex buffers
+ * to fill in turn, the indices, the same for good, and the two vertex programs. 0x000F63C0: make the pool of those
+ * drawn as solid models, or none with no memory. */
+#define PARTICLE_POOL_CONSTRUCT_VA 0x000F7FC0u   /* thiscall (count): what both are based on */
+#define ALLOCATE_ALIGNED_VA      0x0006B6D0u /* cdecl (bytes, alignment by address) */
+#define SQUARES_POOL_VTABLE      0x00234DF0u
+#define SOLIDS_POOL_VTABLE       0x00234FE4u
+#define SOLIDS_POOL_GLOBAL_VA    0x00285910u
+#define PROGRAM_SQUARES_VA       0x00257DF8u
+#define PROGRAM_SQUARES_2_VA     0x00257F00u
+enum { SQUARE_LOOK_BYTES = 0x40, SQUARE_VERTEX_BYTES = 0x18, SQUARE_CORNERS = 4, SQUARE_INDICES = 6,
+       SOLID_LOOK_BYTES = 0x34, LOOKS_ALIGNMENT = 0x40 };
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x0C];
+    uint32_t looks;              /* +0x10 */
+    uint32_t count;              /* +0x14 */
+} SolidsPool;
+typedef struct {
+    SolidsPool pool;
+    uint32_t shaders[2];         /* +0x18 */
+    uint32_t vertices[2];        /* +0x20 */
+    uint32_t indices;            /* +0x28 */
+    uint16_t zero_0x2C[2];
+    uint32_t zero_0x30[2];
+} SquaresPool;
+_Static_assert(sizeof(SolidsPool) == 0x18, "SolidsPool size");
+_Static_assert(offsetof(SquaresPool, vertices) == 0x20, "SquaresPool layout");
+_Static_assert(sizeof(SquaresPool) == 0x38, "SquaresPool layout");
+
+/* One strip for all: a square's corners 0, 1, 3, 2, after the one before's last corner and its own first once more.
+ * The first square has none before it: its first index is -2 (kept). */
+static void squares_indices_fill(uint16_t *index, int32_t corners)
+{
+    for (int32_t first = 0; first < corners; first += SQUARE_CORNERS, index += SQUARE_INDICES) {
+        index[0] = (uint16_t)(first - 2);
+        index[1] = index[2] = (uint16_t)first;
+        index[3] = (uint16_t)(first + 1);
+        index[4] = (uint16_t)(first + 3);
+        index[5] = (uint16_t)(first + 2);
+    }
+}
+
+/* the count's place is used for the alignment, then to count the vertex buffers down (kept) */
+static void squares_pool_construct(uint32_t pool_va, uint32_t count_slot_va, uint32_t declaration_va)
+{
+    SquaresPool *squares = GUEST(SquaresPool, pool_va);
+    const uint32_t count = GUEST_U32(count_slot_va);
+
+    guest_thiscall(PARTICLE_POOL_CONSTRUCT_VA, pool_va, 1, &count);
+    GUEST_U32(count_slot_va) = LOOKS_ALIGNMENT;
+    const uint32_t looks[2] = { count * SQUARE_LOOK_BYTES, count_slot_va };
+    squares->pool.looks = guest_call(ALLOCATE_ALIGNED_VA, 0, 0, 2, looks);
+    squares->pool.vtable = SQUARES_POOL_VTABLE;
+    squares->pool.count = count;
+    squares->shaders[0] = 0;
+    memset(squares->zero_0x2C, 0, sizeof squares->zero_0x2C);
+    memset(squares->zero_0x30, 0, sizeof squares->zero_0x30);
+    const uint32_t vertex_bytes = count * SQUARE_CORNERS * SQUARE_VERTEX_BYTES, index_bytes = count * SQUARE_INDICES * 2u;
+    GUEST_U32(count_slot_va) = 2;
+    for (int i = 0; i < 2; i++) {
+        squares->vertices[i] = guest_call(D3D_CREATE_VERTEX_BUFFER_VA, 0, 0, 1, &vertex_bytes);
+        GUEST_U32(count_slot_va) -= 1u;
+    }
+    squares->indices = guest_call(D3D_CREATE_INDEX_BUFFER_VA, 0, 0, 1, &index_bytes);
+    squares_indices_fill(GUEST(uint16_t, GUEST(const IndexBuffer, squares->indices)->data), (int32_t)(count * SQUARE_CORNERS));
+    *GUEST(VertexDeclaration, declaration_va) = (VertexDeclaration){ {
+        VERTEX_STREAM_0, VERTEX_PART(0, PART_FLOAT_3), VERTEX_PART(1, PART_COLOUR), VERTEX_PART(2, PART_FLOAT_2), VERTEX_DECLARATION_END } };
+    vertex_shader_create(declaration_va, PROGRAM_SQUARES_VA, pool_va + (uint32_t)offsetof(SquaresPool, shaders[0]));
+    vertex_shader_create(declaration_va, PROGRAM_SQUARES_2_VA, pool_va + (uint32_t)offsetof(SquaresPool, shaders[1]));
+}
+
+/* thiscall (count); ret 4; the declaration as locals, four saved registers; the result is the object */
+void draw_glue_squares_pool_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, declaration = entry - (uint32_t)sizeof(VertexDeclaration);
+    g_esp = declaration - 16u;
+    squares_pool_construct(self, entry + 4u, declaration);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+static void solids_pool_make(uint32_t count)
+{
+    const uint32_t bytes = sizeof(SolidsPool);
+    const uint32_t object = guest_thiscall(GAME_ALLOCATE_VA, 0, 1, &bytes);
+
+    if (!object) {
+        GUEST_U32(SOLIDS_POOL_GLOBAL_VA) = 0;
+        return;
+    }
+    SolidsPool *pool = GUEST(SolidsPool, object);
+    guest_thiscall(PARTICLE_POOL_CONSTRUCT_VA, object, 1, &count);
+    pool->vtable = SOLIDS_POOL_VTABLE;
+    pool->looks = 0;
+    pool->count = 0;
+    const uint32_t looks_bytes = count * SOLID_LOOK_BYTES;
+    pool->looks = guest_thiscall(GAME_ALLOCATE_VA, 0, 1, &looks_bytes);
+    pool->count = count;
+    GUEST_U32(SOLIDS_POOL_GLOBAL_VA) = object;
+}
+
+/* registers (count in ecx); plain ret; two saved registers; its caller (0x000E98E1) reads no result */
+void draw_glue_solids_pool_make(void)
+{
+    const uint32_t entry = g_esp, count = g_ecx;
+    g_esp = entry - 8u;
+    solids_pool_make(count);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000EA0D0: carry out the commands of an entry of the queue, up to the end mark: Direct3D states, textures and
+ * constants, a viewport, a target or a clear, and the two halves of a visibility test (start one by drawing a small
+ * spot that is not seen, wait for the count of another). A word that is no command is read again for ever (kept). */
+#define RENDER_COMMAND_TEXTURE        0x6111B7CDu   /* stage, texture */
+#define RENDER_COMMAND_TEXTURE_STATE  0x7C5D4DB0u   /* stage, state, value */
+#define RENDER_COMMAND_VIEWPORT       0x571FF221u   /* viewport, depth range */
+#define RENDER_COMMAND_TARGET         0x96A27140u   /* colours, depths */
+#define RENDER_COMMAND_CLEAR          0xC9FCFE2Au   /* what, a second word */
+#define GRAPHICS_CLEAR_VA             0x000E0300u   /* thiscall (what, second word) */
+#define D3D_SET_TARGET_VA             0x001DABD0u   /* (colours, depths) */
+#define D3D_SET_VERTEX_SHADER_VA      0x001DA4A0u   /* (program) */
+#define D3D_SET_4_CONSTANTS_VA        0x001D9ED0u   /* registers: number, the 16 floats */
+#define D3D_SET_CONSTANTS_VA          0x001DA060u   /* registers: number, the floats; (how many floats) */
+#define D3D_TEST_BEGIN_VA             0x001DB380u   /* () */
+#define D3D_TEST_END_VA               0x001DB420u   /* (number) */
+#define D3D_TEST_RESULT_VA            0x001DA880u   /* (number, where the count goes, 0) */
+#define D3D_DRAW_VERTICES_VA          0x001DD7D0u   /* (kind, how many, vertices, bytes of each) */
+#define D3D_SET_COORDINATES_VA        0x001D89C0u   /* (stage, value), as the next two */
+#define D3D_SET_BORDER_COLOUR_VA      0x001D8B40u
+#define D3D_SET_KEY_COLOUR_VA         0x001D8B80u
+#define D3D_SET_BUMP_VA               0x001D8AD0u   /* (stage, state, value) */
+#define STATE_METHODS_VA              0x0022A1F8u   /* uint32_t[0x5C]: the chip's method of each simple state */
+#define STATE_CHANGED_BITS_VA         0x0022A148u   /* uint32_t[0x2C]: what a state that waits marks as changed */
+#define TEXTURE_CHANGED_BITS_VA       0x0022A0F0u   /* uint32_t[]: the same by texture state, 12 to 21 */
+#define STATE_COPIES_VA               0x001E86D0u   /* uint32_t[]: the title's copies, by state */
+#define TEXTURE_STATE_COPIES_VA       TEXTURE_0_ADDRESS_U_VA  /* uint32_t[4][32] */
+#define STATE_COPY_COLOUR_WRITE_VA    0x001E87DCu
+#define STATE_COPY_POINT_SPRITE_VA    0x001E88A8u
+#define POINT_STATES_CHANGED          0x900u
+#define COLOUR_WRITE_ALL              0x01010101u
+enum { METHOD_COLOUR_WRITE = 0x40358, CONSTANT_SPOT_TO_CLIP = 0x24, DRAW_POINTS = 1 };
+enum { STATE_FIRST_WAITING = 0x5C, STATE_FIRST_OWN = 0x88 };      /* below: simple ones; from here: a routine each */
+enum { TEXTURE_STATE_FIRST_LISTED = 12, TEXTURE_STATE_FIRST_BUMP = 22, TEXTURE_STATE_COORDINATES = 28,
+       TEXTURE_STATE_BORDER = 29, TEXTURE_STATE_KEY = 30 };
+#define TEST_NOT_READY                0xFFFFFFFFu
+#define TEST_NONE                     0xFFFFFFFFu
+static const uint32_t k_own_state_setters[] = {       /* (value), by D3DRS_ number from STATE_FIRST_OWN on */
+    0x001D8120u, 0x001D8970u, 0x001D84D0u, 0x001D8840u, 0x001D8890u, 0x001D88F0u, 0x001D85D0u, 0x001D93A0u,
+    0x001D9430u, 0x001D94D0u, 0x001D8590u, 0x001D8520u, 0x001D8610u, 0x001D8760u, 0x001D87E0u, 0x001D8450u,
+    0x001D9710u, 0x001D9790u, 0x001D96B0u, 0x001D96E0u, 0x001D8490u, 0x001D8670u, 0x001D97E0u, 0x001D86E0u,
+    0x001D9540u, 0x001D9570u, 0x001D95E0u, 0x001D9650u, 0x001D9670u, 0x001D9690u,
+};
+enum { OWN_STATE_COUNT = sizeof k_own_state_setters / sizeof k_own_state_setters[0] };
+
+/* what of the queue drawing it keeps, besides RenderQueue */
+typedef struct {
+    uint8_t  unknown_0x00[0x94];
+    uint16_t transform_set;      /* +0x94  the matrix the constants hold, 0xFFFF: none of the queue's */
+    uint8_t  unknown_0x96[0x1A];
+    uint32_t shaders_set;        /* +0xB0  the same for the two shaders, by their number: a guess */
+    uint8_t  unknown_0xB4[0x28];
+    uint32_t seen_pixels;        /* +0xDC  what the last test asked for counted */
+    uint32_t spot_pixels;        /* +0xE0  and how many its spot has */
+} RenderQueueDrawing;
+_Static_assert(offsetof(RenderQueueDrawing, shaders_set) == 0xB0, "RenderQueueDrawing layout");
+_Static_assert(offsetof(RenderQueueDrawing, spot_pixels) == 0xE0, "RenderQueueDrawing layout");
+typedef struct { float x, y, z, size; } TestSpot;
+
+static void state_command(int32_t state, uint32_t value)
+{
+    if (state < STATE_FIRST_WAITING) {
+        guest_call(D3D_SET_SIMPLE_STATE_VA, GUEST(const uint32_t, STATE_METHODS_VA)[state], value, 0, NULL);
+        GUEST(uint32_t, STATE_COPIES_VA)[state] = value;
+    } else if (state < STATE_FIRST_OWN) {
+        GUEST_U32(TEXTURE_STATES_CHANGED_VA) |= GUEST(const uint32_t, STATE_CHANGED_BITS_VA)[state - STATE_FIRST_WAITING];
+        GUEST(uint32_t, STATE_COPIES_VA)[state] = value;
+    } else if (state < STATE_FIRST_OWN + OWN_STATE_COUNT) {
+        d3d_set(k_own_state_setters[state - STATE_FIRST_OWN], value);
+    }
+}
+
+static void texture_state_command(uint32_t stage, int32_t state, uint32_t value)
+{
+    const uint32_t words[2] = { stage, value }, bump[3] = { stage, (uint32_t)state, value };
+    if (state < TEXTURE_STATE_FIRST_BUMP) {
+        const uint32_t changed = state < TEXTURE_STATE_FIRST_LISTED ? 1u << (stage & 31u)
+                                                                    : GUEST(const uint32_t, TEXTURE_CHANGED_BITS_VA)[state];
+        GUEST_U32(TEXTURE_STATES_CHANGED_VA) |= changed;
+        GUEST(uint32_t, TEXTURE_STATE_COPIES_VA)[stage * 32u + (uint32_t)state] = value;
+    } else if (state == TEXTURE_STATE_COORDINATES) {
+        guest_call(D3D_SET_COORDINATES_VA, 0, 0, 2, words);
+    } else if (state == TEXTURE_STATE_BORDER) {
+        guest_call(D3D_SET_BORDER_COLOUR_VA, 0, 0, 2, words);
+    } else if (state == TEXTURE_STATE_KEY) {
+        guest_call(D3D_SET_KEY_COLOUR_VA, 0, 0, 2, words);
+    } else if (state < TEXTURE_STATE_COORDINATES) {
+        guest_call(D3D_SET_BUMP_VA, 0, 0, 3, bump);
+    }
+}
+
+static void constants_command(uint32_t number, uint32_t values_va, uint32_t count)
+{
+    const uint32_t floats = count * 4u;
+    if (count == 1)
+        guest_call(D3D_SET_CONSTANT_VA, number, values_va, 0, NULL);
+    else if (count == 4)
+        guest_call(D3D_SET_4_CONSTANTS_VA, number, values_va, 0, NULL);
+    else
+        guest_call(D3D_SET_CONSTANTS_VA, number, values_va, 1, &floats);
+}
+
+static void test_result_command(uint32_t queue_va, float size, uint32_t test)
+{
+    RenderQueueDrawing *drawing = GUEST(RenderQueueDrawing, queue_va);
+    const uint32_t side = (uint32_t)(int32_t)size, count_va = queue_va + (uint32_t)offsetof(RenderQueueDrawing, seen_pixels);
+
+    drawing->spot_pixels = side * side;
+    if (test == TEST_NONE) {
+        drawing->seen_pixels = 0;
+        return;
+    }
+    drawing->seen_pixels = TEST_NOT_READY;
+    do {
+        const uint32_t arguments[3] = { test, count_va, 0 };
+        guest_call(D3D_TEST_RESULT_VA, 0, 0, 3, arguments);
+    } while (GUEST_U32(count_va) == TEST_NOT_READY);
+}
+
+/* the spot is one point, with no colour written: only the depths are asked */
+static void test_draw_command(uint32_t queue_va, uint32_t entry_va, uint32_t test, uint32_t spot_va)
+{
+    static const uint32_t no_texture[2] = { 0, 0 };
+    const uint32_t points[4] = { DRAW_POINTS, 1, spot_va, (uint32_t)sizeof(TestSpot) };
+    RenderQueueDrawing *drawing = GUEST(RenderQueueDrawing, queue_va);
+
+    drawing->shaders_set = 0xFFFFFFFFu;
+    drawing->transform_set = 0xFFFFu;
+    const int32_t transform = GUEST(const RenderEntry, entry_va)->transform;
+    const uint32_t matrix_va = GUEST(const RenderQueue, queue_va)->transforms + (uint32_t)transform * (uint32_t)sizeof(ViewMat4);
+    guest_call(D3D_SET_4_CONSTANTS_VA, CONSTANT_SPOT_TO_CLIP, matrix_va, 0, NULL);
+    d3d_set(D3D_SET_DEPTH_TEST_VA, 1);
+    d3d_set(D3D_SET_VERTEX_SHADER_VA, GUEST_U32(SHADER_PLAIN_VA));
+    d3d_set(D3D_SET_PIXEL_SHADER_VA, GUEST_U32(PIXEL_SHADER_SHADOWS_VA));
+    simple_state_set(METHOD_COLOUR_WRITE, 0, STATE_COPY_COLOUR_WRITE_VA);
+    GUEST_U32(TEXTURE_STATES_CHANGED_VA) |= POINT_STATES_CHANGED;
+    GUEST_U32(STATE_COPY_POINT_SPRITE_VA) = 1;
+    guest_call(D3D_SET_TEXTURE_VA, 0, 0, 2, no_texture);
+    guest_call(D3D_TEST_BEGIN_VA, 0, 0, 0, NULL);
+    guest_call(D3D_DRAW_VERTICES_VA, 0, 0, 4, points);
+    d3d_set(D3D_TEST_END_VA, test);
+    GUEST_U32(TEXTURE_STATES_CHANGED_VA) |= POINT_STATES_CHANGED;
+    GUEST_U32(STATE_COPY_POINT_SPRITE_VA) = 0;
+    simple_state_set(METHOD_COLOUR_WRITE, COLOUR_WRITE_ALL, STATE_COPY_COLOUR_WRITE_VA);
+}
+
+static void commands_run(uint32_t queue_va, uint32_t commands_va, uint32_t entry_va, uint32_t spot_va)
+{
+    const uint32_t *word = GUEST(const uint32_t, commands_va);
+    const float *number = GUEST(const float, commands_va);
+
+    for (uint32_t words = 0;; word += words, number += words) {
+        words = 3;
+        switch (word[0]) {
+        case RENDER_COMMAND_END: return;
+        case RENDER_COMMAND_STATE: state_command((int32_t)word[1], word[2]); break;
+        case RENDER_COMMAND_TEST_RESULT: test_result_command(queue_va, number[1], word[2]); break;
+        case RENDER_COMMAND_TEXTURE: guest_call(D3D_SET_TEXTURE_VA, 0, 0, 2, word + 1); break;
+        case RENDER_COMMAND_TARGET: guest_call(D3D_SET_TARGET_VA, 0, 0, 2, word + 1); break;
+        case RENDER_COMMAND_VIEWPORT: guest_thiscall(GRAPHICS_SET_VIEWPORT_VA, GUEST_U32(CAMERA_GLOBAL_COPY_VA), 2, word + 1); break;
+        case RENDER_COMMAND_CLEAR: guest_thiscall(GRAPHICS_CLEAR_VA, GUEST_U32(CAMERA_GLOBAL_COPY_VA), 2, word + 1); break;
+        case RENDER_COMMAND_TEXTURE_STATE:
+            texture_state_command(word[1], (int32_t)word[2], word[3]);
+            words = 4;
+            break;
+        case RENDER_COMMAND_CONSTANTS:
+            constants_command(word[1] + 0x60u, word[2], word[3]);
+            words = 4;
+            break;
+        case RENDER_COMMAND_TEST_DRAW:
+            *GUEST(TestSpot, spot_va) = (TestSpot){ number[2], number[3], number[4], number[1] };
+            test_draw_command(queue_va, entry_va, word[5], spot_va);
+            words = 6;
+            break;
+        default: words = 0; break;
+        }
+    }
+}
+
+/* thiscall (commands, entry); ret 8; the spot as local, four saved registers; its caller (0x000EAB20) reads no
+ * result. Direct3D's own buffer grows: draw_writes_decline. */
+void draw_glue_commands_run(void)
+{
+    const uint32_t entry = g_esp, commands = guest_arg(0), drawn = guest_arg(1);
+    const uint32_t spot = entry - (uint32_t)sizeof(TestSpot);
+    g_esp = spot - 16u;
+    commands_run(g_ecx, commands, drawn, spot);
+    g_esp = entry;
+    guest_return(8);
 }

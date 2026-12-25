@@ -1715,6 +1715,411 @@ void view_glue_hud_present_reticle(void)
 
 int view_writes_nothing(GuestRange *out, int max) { (void)out; (void)max; return 0; }
 
+/* 0x00063090: the prompt a HUD page shows: the part for the player's ability or an active object if there
+ * is one (0x00063000); else, for a player in character whose ship stands (state 0x258) within 1 of the
+ * second of the players and a quarter of its height, the part `takeoff`, or 2B3D35CA when that one moves
+ * at 1 or more. */
+#define HUD_PRESENT_RETICLE_VA 0x00063000u  /* thiscall (): the part, or 0 */
+#define HUD_STATE_NUMBER_VA    0x000817D0u  /* thiscall () */
+#define HUD_SPEED_VA           0x00081830u  /* thiscall () -> ST0: slot +0x38 of what is at +0x130 */
+#define HUD_VEC3_SUB_VA        0x000D4820u  /* registers: out, a; (b) */
+#define HUD_SQRT_VA            0x000D4160u  /* stdcall (float) -> ST0 */
+#define HUD_ABS_VA             0x000D41A0u
+#define HUD_NEAR_HEIGHT_VA     0x00228ED8u  /* 0.25f */
+#define HUD_CHARACTER_IN       0xCCDE9C0Eu  /* "in_character" */
+#define HUD_PART_TAKEOFF       0x2E85B141u
+#define HUD_PART_2B3D35CA      0x2B3D35CAu
+enum { HUD_STATE_STANDING = 0x258 };
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t player_mode; } HudPlayersMode;             /* +0x1C */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t place_vtable; } HudPlaced;                 /* +0x18 */
+typedef struct { ViewVec3 away, ship, other; } PromptFrame;
+_Static_assert(sizeof(PromptFrame) == 0x24, "PromptFrame size");
+
+/* where a thing is: slot 0 of its interface at +0x18 */
+static uint32_t hud_place_of(uint32_t thing)
+{
+    const uint32_t place = thing + (uint32_t)offsetof(HudPlaced, place_vtable);
+    return guest_thiscall(GUEST_U32(GUEST_U32(place)), place, 0, NULL);
+}
+static double hud_float_of(uint32_t va, float argument)
+{
+    const uint32_t bits = mark_float_bits(argument);
+    guest_thiscall(va, 0, 1, &bits);
+    return guest_pop_st0();
+}
+
+static uint32_t hud_present_prompt(uint32_t page, uint32_t frame)
+{
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    PromptFrame *f = GUEST(PromptFrame, frame);
+    const uint32_t shown = guest_thiscall(HUD_PRESENT_RETICLE_VA, page, 0, NULL);
+    if (shown)
+        return shown;
+    const uint32_t players = hud_players();
+    if (!players || GUEST_U32(GUEST(const HudPlayersMode, players)->player_mode) != HUD_CHARACTER_IN)
+        return 0;
+    const uint32_t ship = GUEST(const HudPlayers, players)->third, other = GUEST(const HudPlayers, players)->second;
+    if (guest_thiscall(HUD_STATE_NUMBER_VA, ship, 0, NULL) != HUD_STATE_STANDING)
+        return 0;
+    f->other = *GUEST(const ViewVec3, hud_place_of(other));
+    f->ship = *GUEST(const ViewVec3, hud_place_of(ship));
+    const uint32_t ship_place = frame + (uint32_t)offsetof(PromptFrame, ship);
+    guest_call(HUD_VEC3_SUB_VA, frame + (uint32_t)offsetof(PromptFrame, away),
+               frame + (uint32_t)offsetof(PromptFrame, other), 1, &ship_place);
+    const double flat = x87_add(x87_mul(f->away.y, f->away.y), x87_mul(f->away.x, f->away.x));
+    if (!(hud_float_of(HUD_SQRT_VA, (float)flat) < one)
+        || !(hud_float_of(HUD_ABS_VA, f->away.z) < *GUEST(const float, HUD_NEAR_HEIGHT_VA)))
+        return 0;
+    guest_thiscall(HUD_SPEED_VA, other, 0, NULL);
+    const uint32_t part = guest_pop_st0() < one ? HUD_PART_TAKEOFF : HUD_PART_2B3D35CA;
+    return guest_thiscall(HUD_FIND_PART_VA, page, 1, &part);
+}
+
+/* thiscall, plain ret; 0x24 bytes of locals and three saved registers; reached through a vtable
+ * (0x0022ACD0, slot 5), whose callers take the part. The methods it asks have no known bound: declines. */
+void view_glue_hud_present_prompt(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x30u;
+    g_eax = hud_present_prompt(g_ecx, entry - 0x24u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00061AB0: put the HUD's targets away: every page's `target` part is told, a reticle's state is brought
+ * back to rest first, and no target is current. */
+#define HUD_PART_TARGET          0xD6A8B702u  /* "target" */
+#define HUD_KIND_RETICLE         0x92102CE7u
+#define RETICLE_REST_VA          0x00062030u  /* thiscall () */
+#define HUD_PART_SHOW_VA         0x000F9350u  /* thiscall (byte): pair_set_sync_direction */
+enum { HUD_NO_TARGET = -1 };
+typedef struct { uint32_t next, prev, page; } HudPageNode;
+typedef struct {
+    uint8_t  unknown_0x00[0x44];
+    uint32_t pages;              /* +0x44  a ring of HudPageNode, this its head */
+    uint8_t  unknown_0x48[0x68];
+    uint32_t target;             /* +0xB0 */
+    uint32_t unknown_0xB4;
+    int32_t  target_index;       /* +0xB8 */
+} HudTargets;
+_Static_assert(offsetof(HudTargets, target) == 0xB0, "HudTargets layout");
+_Static_assert(offsetof(HudTargets, target_index) == 0xB8, "HudTargets layout");
+
+static void hud_targets_put_away(uint32_t targets_va)
+{
+    static const uint32_t named = HUD_PART_TARGET, kind = HUD_KIND_RETICLE, off = 0;
+    HudTargets *targets = GUEST(HudTargets, targets_va);
+    const uint32_t ring = targets_va + (uint32_t)offsetof(HudTargets, pages);
+    for (uint32_t at = targets->pages; at != ring; at = GUEST(const HudPageNode, at)->next) {
+        const uint32_t part = guest_thiscall(HUD_FIND_PART_VA, GUEST(const HudPageNode, at)->page, 1, &named);
+        if (!part)
+            continue;
+        if ((uint8_t)guest_thiscall(GUEST_U32(GUEST_U32(part)), part, 1, &kind))
+            guest_thiscall(RETICLE_REST_VA, part, 0, NULL);
+        guest_thiscall(HUD_PART_SHOW_VA, part, 1, &off);
+    }
+    targets->target = 0;
+    targets->target_index = HUD_NO_TARGET;
+}
+
+/* thiscall, plain ret, four saved registers; its one caller reads no result */
+void view_glue_hud_targets_put_away(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    hud_targets_put_away(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00060CA0: draw everything the round map shows, each as one mark (0x00060890): north; the people who
+ * are aware of the player or hypnotized; the script's groups; the landing zones in reach, or the ship; the
+ * missions that can be started from where the player is; the script's regions and tags. */
+#define ROUND_MAP_DRAWER_VA      0x00250E60u  /* an object whose slot +0x38 is called first */
+#define ROUND_MAP_WORLD_VA       0x0025AB54u
+#define ROUND_MAP_SCRIPTED_VA    0x0025B160u  /* what scripts put on it: RadarLists in script.c */
+#define ROUND_MAP_FAR_VA         0x0022A9F8u  /* 10000.0f: how far away north is */
+#define ROUND_MAP_MARK_VA        0x00060890u  /* thiscall (frame, position, mark) */
+#define ROUND_MAP_HYPNOTIZED_VA  0x00016E80u  /* thiscall () -> al */
+#define ROUND_MAP_IN_GROUP_VA    0x00111550u  /* thiscall on an id table: (group) -> al */
+#define ROUND_MAP_SAME_BODY_VA   0x00082550u  /* thiscall on the players () -> al: +0x30 is +0x34 */
+#define ROUND_MAP_ZONES_VA       0x0006ACE0u  /* () -> the ring of landing zones */
+#define ROUND_MAP_ZONE_NOW_VA    0x0006ACB0u  /* () */
+#define ROUND_MAP_MISSIONS_ON_VA 0x0006BD10u  /* () -> al */
+#define ROUND_MAP_MISSIONS_VA    0x0006BD00u  /* () -> the ring of missions */
+#define ROUND_MAP_MISSION_NOW_VA 0x0006BD20u  /* () */
+#define ROUND_MAP_MISSION_DONE_VA 0x00070800u /* thiscall on the mission () -> al */
+#define ROUND_MAP_TAGS_VA        0x00286774u
+#define ROUND_MAP_TAG_FIND_VA    0x0010E3F0u  /* thiscall (hash) -> the tag, or 0 */
+#define ROUND_MAP_PLACEMENTS_VA  0x0025B164u
+#define ROUND_MAP_PLACEMENT_VA   0x00063E30u  /* thiscall (the id's address) -> the placement, or 0 */
+#define ROUND_MAP_OBJECT_VA      0x00109F70u  /* register: the id's address -> the object, or 0 */
+#define MARK_NORTH               0x7DED5669u
+#define MARK_AWARE               0x02E1CB5Eu
+#define MARK_HYPNOTIZED          0xE6FD3C1Cu
+#define MARK_SHIP                0x0E997BF6u
+#define MAP_KIND_PERSON          0x54473A6Eu
+#define MAP_KIND_BUILDING        0xAB958B2Cu
+#define MAP_STATE_FALLING        0x02670AF1u
+#define MARK_ANY_DISTANCE        3.40282347e+38f
+enum { MAP_FLAG_AWARE = 1 << 11, MAP_PLAYER_NEITHER = 0, MAP_PLAYER_ON_FOOT, MAP_PLAYER_IN_SHIP };
+
+typedef struct { uint32_t next, prev, thing; } MapNode;
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t people; } RoundMapWorld;                   /* +0x1C  a ring */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x004[0x14];
+    uint32_t place_vtable;       /* +0x018 */
+    uint32_t config;             /* +0x01C */
+    uint8_t  unknown_0x020[0x9C];
+    uint32_t life_vtable;        /* +0x0BC  slot +0x48: is it dead */
+    uint8_t  unknown_0x0C0[0x14];
+    uint32_t state;              /* +0x0D4  of a building: a type's first word */
+    uint8_t  unknown_0x0D8[0x54];
+    uint32_t flags;              /* +0x12C */
+} MapThing;
+_Static_assert(offsetof(MapThing, life_vtable) == 0xBC, "MapThing layout");
+_Static_assert(offsetof(MapThing, state) == 0xD4, "MapThing layout");
+_Static_assert(offsetof(MapThing, flags) == 0x12C, "MapThing layout");
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t is_kind; } MapThingVtable;                 /* +0x1C  (kind) -> al */
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t is_dead; } MapLifeVtable;                  /* +0x48  () -> al */
+typedef struct { uint8_t unknown_0x00[0x78]; uint32_t mark; float reach; } MapMarkConfig;        /* +0x78, +0x7C */
+_Static_assert(offsetof(MapMarkConfig, mark) == 0x78, "MapMarkConfig layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t config;             /* +0x1C  MapMarkConfig */
+    uint8_t  unknown_0x20[0xA0];
+    uint8_t  is_open;            /* +0xC0 */
+    uint8_t  unknown_0xC1[0x13];
+    uint32_t region;             /* +0xD4  MapRegion */
+} MapZone;
+_Static_assert(offsetof(MapZone, is_open) == 0xC0, "MapZone layout");
+_Static_assert(offsetof(MapZone, region) == 0xD4, "MapZone layout");
+typedef struct { uint8_t unknown_0x00[0x40]; ViewVec3 centre; } MapRegion;                       /* +0x40 */
+typedef struct { uint8_t unknown_0x00[0x44]; uint32_t from; } MapMissionType;                    /* +0x44  MAP_PLAYER_... */
+typedef struct { uint32_t type, giver; } MapMission;
+typedef struct { uint32_t next, prev; RoundMapMark mark; uint32_t id, region; } MapScriptedNode;
+_Static_assert(offsetof(MapScriptedNode, region) == 0x18, "MapScriptedNode layout");
+typedef struct {
+    uint32_t regions;            /* +0x00  rings of MapScriptedNode */
+    uint8_t  unknown_0x04[0x20];
+    uint32_t tags;               /* +0x24 */
+    uint8_t  unknown_0x28[0x20];
+    uint32_t groups;             /* +0x48 */
+    uint8_t  unknown_0x4C[0x20];
+    float    north_x, north_y;   /* +0x6C */
+} MapScripted;
+_Static_assert(offsetof(MapScripted, tags) == 0x24, "MapScripted layout");
+_Static_assert(offsetof(MapScripted, groups) == 0x48, "MapScripted layout");
+_Static_assert(offsetof(MapScripted, north_x) == 0x6C, "MapScripted layout");
+typedef struct { uint8_t unknown_0x00[0x34]; uint32_t ship; } MapPlayers;                        /* +0x34 */
+typedef struct { uint8_t unknown_0x00[4]; uint32_t members; } MapTagVtable;                      /* +0x04 */
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t is_gone; uint32_t unknown_0x34, position; } MapPlacementVtable;
+_Static_assert(offsetof(MapPlacementVtable, is_gone) == 0x30, "MapPlacementVtable layout");
+_Static_assert(offsetof(MapPlacementVtable, position) == 0x38, "MapPlacementVtable layout");
+typedef struct { uint8_t unknown_0x00[0x38]; uint32_t begin; } MapDrawerVtable;                  /* +0x38 */
+_Static_assert(offsetof(MapDrawerVtable, begin) == 0x38, "MapDrawerVtable layout");
+typedef struct { uint8_t unknown_0x00[0xD8]; float ship_reach; } MapWithShip;                    /* +0xD8 */
+_Static_assert(offsetof(MapWithShip, ship_reach) == offsetof(RoundMap, unread_0xD8), "MapWithShip layout");
+
+/* the original's locals: two marks, one of them sharing its place with north's position */
+typedef struct { RoundMapMark mark; union { RoundMapMark second; ViewVec3 north; } u; } MapDrawFrame;
+_Static_assert(sizeof(MapDrawFrame) == 0x18, "MapDrawFrame size");
+typedef struct { uint32_t map, map_frame, mark, second; } MapDraw;           /* the last two are the marks' addresses */
+
+static void map_draw(const MapDraw *d, uint32_t position, uint32_t mark)
+{
+    const uint32_t arguments[3] = { d->map_frame, position, mark };
+    guest_thiscall(ROUND_MAP_MARK_VA, d->map, 3, arguments);
+}
+static void map_mark_set(uint32_t mark_va, uint32_t name, float reach, bool is_current)
+{
+    RoundMapMark *mark = GUEST(RoundMapMark, mark_va);
+    mark->name = name;
+    mark->reach = reach;
+    mark->is_current = is_current;
+}
+static bool map_ask(uint32_t va) { return (uint8_t)guest_call(va, 0, 0, 0, NULL) != 0; }
+static uint32_t map_scripted(void) { return GUEST_U32(ROUND_MAP_SCRIPTED_VA); }
+static uint32_t map_people(void) { return GUEST_U32(ROUND_MAP_WORLD_VA) + (uint32_t)offsetof(RoundMapWorld, people); }
+static bool map_thing_is_dead(uint32_t thing)
+{
+    const uint32_t life = thing + (uint32_t)offsetof(MapThing, life_vtable);
+    return (uint8_t)guest_thiscall(GUEST(const MapLifeVtable, GUEST_U32(life))->is_dead, life, 0, NULL) != 0;
+}
+static bool map_thing_is(uint32_t thing, uint32_t kind)
+{
+    return (uint8_t)guest_thiscall(GUEST(const MapThingVtable, GUEST(const MapThing, thing)->vtable)->is_kind,
+                                   thing, 1, &kind) != 0;
+}
+
+static void map_draw_north(const MapDraw *d, uint32_t position)
+{
+    const float far_away = *GUEST(const float, ROUND_MAP_FAR_VA);
+    const MapScripted *scripted = GUEST(const MapScripted, map_scripted());
+    *GUEST(ViewVec3, position) = (ViewVec3){ (float)x87_mul(scripted->north_x, far_away),
+                                             (float)x87_mul(scripted->north_y, far_away), 0.0f };
+    map_mark_set(d->mark, MARK_NORTH, MARK_ANY_DISTANCE, false);
+    map_draw(d, position, d->mark);
+}
+
+static void map_draw_people(const MapDraw *d)
+{
+    const uint32_t ring = map_people();
+    for (uint32_t at = GUEST_U32(ring); at != ring; at = GUEST(const MapNode, at)->next) {
+        const MapNode *node = GUEST(const MapNode, at);
+        if (map_thing_is_dead(node->thing))
+            continue;
+        if (GUEST(const MapThing, node->thing)->flags & MAP_FLAG_AWARE) {
+            map_mark_set(d->second, MARK_AWARE, MARK_ANY_DISTANCE, true);
+            map_draw(d, hud_place_of(node->thing), d->second);
+        }
+        const uint32_t person = node->thing;
+        if (person && map_thing_is(person, MAP_KIND_PERSON)
+            && (uint8_t)guest_thiscall(ROUND_MAP_HYPNOTIZED_VA, person, 0, NULL)) {
+            map_mark_set(d->mark, MARK_HYPNOTIZED, MARK_ANY_DISTANCE, true);
+            map_draw(d, hud_place_of(person), d->mark);
+        }
+    }
+}
+
+/* the living of a group who are not aware of the player: those have their mark already */
+static void map_draw_group(const MapDraw *d, uint32_t group_va)
+{
+    const uint32_t ring = map_people();
+    for (uint32_t at = GUEST_U32(ring); at != ring; at = GUEST(const MapNode, at)->next) {
+        const MapNode *node = GUEST(const MapNode, at);
+        if ((GUEST(const MapThing, node->thing)->flags & MAP_FLAG_AWARE) || map_thing_is_dead(node->thing))
+            continue;
+        if ((uint8_t)guest_thiscall(ROUND_MAP_IN_GROUP_VA, GUEST(const MapThing, node->thing)->config, 1,
+                                    &GUEST(const MapScriptedNode, group_va)->id))
+            map_draw(d, hud_place_of(node->thing), group_va + (uint32_t)offsetof(MapScriptedNode, mark));
+    }
+}
+
+static void map_draw_zones(const MapDraw *d)
+{
+    uint32_t at = GUEST_U32(guest_call(ROUND_MAP_ZONES_VA, 0, 0, 0, NULL));
+    for (; at != guest_call(ROUND_MAP_ZONES_VA, 0, 0, 0, NULL); at = GUEST(const MapNode, at)->next) {
+        const MapNode *node = GUEST(const MapNode, at);
+        const MapZone *zone = GUEST(const MapZone, node->thing);
+        if (!zone->is_open || !GUEST(const MapMarkConfig, zone->config)->mark)
+            continue;
+        const uint32_t zone_va = node->thing;
+        const MapMarkConfig *config = GUEST(const MapMarkConfig, zone->config);
+        const bool is_current = guest_call(ROUND_MAP_ZONE_NOW_VA, 0, 0, 0, NULL) == zone_va;
+        map_mark_set(d->second, config->mark, config->reach, is_current);
+        map_draw(d, GUEST(const MapZone, node->thing)->region + (uint32_t)offsetof(MapRegion, centre), d->second);
+    }
+}
+
+/* for who has the ship's body the zones, else the ship; returns where that puts the player (MAP_PLAYER_...).
+ * The first question is asked twice (kept). */
+static uint32_t map_draw_zones_or_ship(const MapDraw *d)
+{
+    const uint32_t players = hud_players();
+    if (!players)
+        return MAP_PLAYER_NEITHER;
+    if ((uint8_t)guest_thiscall(ROUND_MAP_SAME_BODY_VA, players, 0, NULL)) {
+        map_draw_zones(d);
+        return MAP_PLAYER_ON_FOOT;
+    }
+    if ((uint8_t)guest_thiscall(ROUND_MAP_SAME_BODY_VA, players, 0, NULL))
+        return MAP_PLAYER_NEITHER;
+    const uint32_t ship = GUEST(const MapPlayers, players)->ship;
+    map_mark_set(d->second, MARK_SHIP, GUEST(const MapWithShip, d->map)->ship_reach, false);
+    map_draw(d, hud_place_of(ship), d->second);
+    return MAP_PLAYER_IN_SHIP;
+}
+
+static void map_draw_missions(const MapDraw *d, uint32_t player_is)
+{
+    uint32_t at = GUEST_U32(guest_call(ROUND_MAP_MISSIONS_VA, 0, 0, 0, NULL));
+    for (; at != guest_call(ROUND_MAP_MISSIONS_VA, 0, 0, 0, NULL); at = GUEST(const MapNode, at)->next) {
+        const MapNode *node = GUEST(const MapNode, at);
+        const MapMission *mission = GUEST(const MapMission, node->thing);
+        if (!mission->giver || !mission->type || GUEST(const MapMissionType, mission->type)->from != player_is)
+            continue;
+        if ((uint8_t)guest_thiscall(ROUND_MAP_MISSION_DONE_VA, node->thing, 0, NULL))
+            continue;
+        const uint32_t mission_va = node->thing, giver = GUEST(const MapMission, mission_va)->giver;
+        const MapMarkConfig *config = GUEST(const MapMarkConfig, GUEST(const MapThing, giver)->config);
+        if (!config->mark)
+            continue;
+        const bool is_current = guest_call(ROUND_MAP_MISSION_NOW_VA, 0, 0, 0, NULL) == mission_va;
+        map_mark_set(d->second, config->mark, config->reach, is_current);
+        map_draw(d, hud_place_of(giver), d->second);
+    }
+}
+
+/* one object of a tag, unless it is gone or a building that is falling */
+static void map_draw_tagged(const MapDraw *d, uint32_t id_va, uint32_t mark)
+{
+    const uint32_t placement = guest_thiscall(ROUND_MAP_PLACEMENT_VA, GUEST_U32(ROUND_MAP_PLACEMENTS_VA), 1, &id_va);
+    if (!placement
+        || (uint8_t)guest_thiscall(GUEST(const MapPlacementVtable, GUEST_U32(placement))->is_gone, placement, 0, NULL))
+        return;
+    const uint32_t object = guest_call(ROUND_MAP_OBJECT_VA, id_va, 0, 0, NULL);
+    if (object && map_thing_is(object, MAP_KIND_BUILDING)) {
+        const uint32_t state = GUEST(const MapThing, object)->state;
+        if (state && GUEST_U32(state) == MAP_STATE_FALLING)
+            return;
+    }
+    map_draw(d, guest_thiscall(GUEST(const MapPlacementVtable, GUEST_U32(placement))->position, placement, 0, NULL), mark);
+}
+
+static void map_draw_tag(const MapDraw *d, uint32_t node_va)
+{
+    const uint32_t tag = guest_thiscall(ROUND_MAP_TAG_FIND_VA, GUEST_U32(ROUND_MAP_TAGS_VA), 1,
+                                        &GUEST(const MapScriptedNode, node_va)->id);
+    if (!tag)
+        return;
+    const uint32_t ids = guest_thiscall(GUEST(const MapTagVtable, GUEST_U32(tag))->members, tag, 0, NULL);
+    for (uint32_t i = 0; i != GUEST_U32(ids); i++)           /* how many, then the ids */
+        map_draw_tagged(d, ids + (i + 1u) * (uint32_t)sizeof(uint32_t), node_va + (uint32_t)offsetof(MapScriptedNode, mark));
+}
+
+/* what the script put on the map: `list` is one of its rings, read again each time */
+static void map_draw_scripted(const MapDraw *d, uint32_t list)
+{
+    uint32_t at = GUEST_U32(map_scripted() + list);
+    for (; at != map_scripted() + list; at = GUEST(const MapScriptedNode, at)->next) {
+        if (list == offsetof(MapScripted, groups))
+            map_draw_group(d, at);
+        else if (list == offsetof(MapScripted, tags))
+            map_draw_tag(d, at);
+        else
+            map_draw(d, GUEST(const MapScriptedNode, at)->region + (uint32_t)offsetof(MapRegion, centre),
+                     at + (uint32_t)offsetof(MapScriptedNode, mark));
+    }
+}
+
+static void round_map_draw_marks(uint32_t map, uint32_t map_frame, uint32_t frame)
+{
+    const MapDraw d = { map, map_frame, frame + (uint32_t)offsetof(MapDrawFrame, mark), frame + (uint32_t)offsetof(MapDrawFrame, u) };
+    const uint32_t drawer = GUEST_U32(ROUND_MAP_DRAWER_VA);
+    guest_thiscall(GUEST(const MapDrawerVtable, GUEST_U32(drawer))->begin, drawer, 0, NULL);
+    map_draw_north(&d, d.second);
+    map_draw_people(&d);
+    map_draw_scripted(&d, (uint32_t)offsetof(MapScripted, groups));
+    const uint32_t player_is = map_draw_zones_or_ship(&d);
+    if (map_ask(ROUND_MAP_MISSIONS_ON_VA))
+        map_draw_missions(&d, player_is);
+    map_draw_scripted(&d, (uint32_t)offsetof(MapScripted, regions));
+    map_draw_scripted(&d, (uint32_t)offsetof(MapScripted, tags));
+}
+
+/* thiscall (the map's frame), ret 4; 0x20 bytes of locals and four saved registers; its one caller reads no
+ * result. Drawing has no bound here: view_writes_decline. */
+void view_glue_round_map_draw_marks(void)
+{
+    const uint32_t entry = g_esp, map_frame = guest_arg(0);
+    g_esp = entry - 0x30u;
+    round_map_draw_marks(g_ecx, map_frame, entry - 0x18u);
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* 0x0006F440: should a part of the HUD show, by a comparison of one of the players' numbers with
  * one it holds? 2 for yes, 1 for no. The number is the player's health (D567B431) or the
  * ammunition of its ability (72572773; ammunition is a guess), unless a byte of the ability's

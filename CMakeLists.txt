@@ -190,6 +190,9 @@ set(GAME_SOURCES
     src/readable/abilities.c
     src/readable/movie.c
     src/readable/progression.c
+    src/readable/script.c
+
+    src/readable/gui_widgets.c
     src/readable/targeting.c
     src/readable/sounds.c
     src/readable/lockon.c

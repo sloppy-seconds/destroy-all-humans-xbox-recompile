@@ -48,6 +48,74 @@ void geometry_glue_mat34_set_rotation_identity(void)
 
 int geometry_writes_ecx_30(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x30); }
 
+/* 0x000F79E0: smooth noise at a point: the lattice noise (0x000F7700) at the four whole points around it,
+ *     fx = x - floor x,   fy = y - floor y
+ *     low  = (n(x1, y0) fx + n(x0, y0) (1 - fx)) (1 - fy)
+ *     high = (n(x0, y1) (1 - fx) + n(x1, y1) fx) fy
+ *     noise = low + high
+ * The noise routines are called by a convention of the compiler's own, with floats in the SSE registers: the
+ * lattice noise takes y in xmm3 and x in xmm6, and both leave their result in xmm0. The original's argument
+ * slots are scratch: the first ends holding the third product, the second 1 - fx (kept). */
+#define NOISE_LATTICE_VA 0x000F7700u         /* registers, see above; not readable yet */
+#define NOISE_FLOOR_VA   0x000D41E0u         /* (float); result on the x87 */
+#ifndef RECOMP_XMM_DEFINED
+#define RECOMP_XMM_DEFINED
+typedef union RecompXmm { float f[4]; double d[2]; uint32_t u[4]; int32_t i[4]; uint64_t q[2]; } RecompXmm;
+#endif
+extern __thread RecompXmm g_xmm0, g_xmm3, g_xmm6;
+
+static float noise_lattice(float x, float y)
+{
+    g_xmm3 = (RecompXmm){ .f = { y } };
+    g_xmm6 = (RecompXmm){ .f = { x } };
+    guest_thiscall(NOISE_LATTICE_VA, 0, 0, NULL);
+    return g_xmm0.f[0];
+}
+
+static float noise_floor(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    guest_thiscall(NOISE_FLOOR_VA, 0, 1, &bits);
+    return (float)guest_pop_st0();
+}
+
+typedef struct { float x, y; } NoiseSlots;   /* the arguments */
+
+static float noise_smooth(NoiseSlots *slots)
+{
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    const float x0 = noise_floor(slots->x), fx = slots->x - x0;
+    const float y0 = noise_floor(slots->y), fy = (float)x87_sub((double)slots->y, (double)y0);
+    const float x1 = x0 + one, y1 = y0 + one, past_fx = one - fx;
+
+    const float right_low = noise_lattice(x1, y0) * fx;
+    const float left_low = noise_lattice(x0, y0) * past_fx;
+    const float low = (right_low + left_low) * (one - fy);
+    const float left_high = noise_lattice(x0, y1) * past_fx;
+    const float right_high = noise_lattice(x1, y1) * fx;
+    slots->x = left_high;
+    slots->y = past_fx;
+    return low + (left_high + right_high) * fy;
+}
+
+/* (x, y), floats; ret 8; five words of locals. The result is in xmm0 (low + high), which no harness compares:
+ * the two argument slots are. The caller reads no other register. */
+void geometry_glue_noise_smooth(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    const float noise = noise_smooth(GUEST(NoiseSlots, entry + 4u));
+    g_xmm0 = (RecompXmm){ .f = { noise } };
+    g_esp = entry;
+    guest_return(8);
+}
+
+int geometry_writes_noise_smooth(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(NoiseSlots));
+}
+
 /* 0x001347D0: mirror a frame: swap the two words of each of two pairs, and
  * replace the three floats by 0 - value (a subtraction, so +0.0 stays +0.0:
  * not a sign flip). Returns the old first word of the second pair (the
@@ -1048,6 +1116,124 @@ void geometry_glue_cubic_segment_setup(void)
     guest_return(20);
 }
 
+/* The same cubic for a point in space: a row of four coefficients per axis (0x000D7CD0 sets one up from four
+ * points and a duration, 0x000D7E20 looks a time up in it). */
+typedef struct {
+    float axis[3][4];            /* +0x00 */
+    float scale;                 /* +0x30  1 / duration */
+    float duration;              /* +0x34 */
+} Cubic3;
+_Static_assert(offsetof(Cubic3, scale) == 0x30, "Cubic3 layout");
+#define CUBIC_TWO_VA 0x00226194u
+
+/* the sums of cubic_segment_setup, axis by axis */
+static void cubic3_segment_setup(Cubic3 *c, const float *p0, const float *p1, const float *p2, const float *p3,
+                                 float duration)
+{
+    const float k = *GUEST(const float, CUBIC_K_VA), k2 = *GUEST(const float, CUBIC_K2_VA);
+    c->duration = duration;
+    c->scale = CONST_225C28_F / duration;
+    for (int i = 0; i < 3; i++) {
+        const float start = p0[i], kp0 = start * k, kp1 = p1[i] * k, k2p1 = p1[i] * k2, kp2 = p2[i] * k;
+        const float cubed = ((kp1 - start) - kp2) + p3[i];
+        c->axis[i][0] = cubed;
+        c->axis[i][1] = (kp0 - k2p1) + kp2;
+        c->axis[i][2] = kp1 - kp0;
+        c->axis[i][3] = start;
+    }
+}
+
+/* thiscall (p0, p1, p2, p3, duration); ret 0x14; the one caller reads no result */
+void geometry_glue_cubic3_segment_setup(void)
+{
+    cubic3_segment_setup(GUEST(Cubic3, g_ecx), GUEST(const float, guest_arg(0)), GUEST(const float, guest_arg(1)),
+                         GUEST(const float, guest_arg(2)), GUEST(const float, guest_arg(3)),
+                         *GUEST(const float, g_esp + 20u));
+    guest_return(20);
+}
+
+int geometry_writes_cubic3(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(Cubic3)); }
+
+/* With t = time * scale, per axis, single precision:
+ *     point   = ((c0 t + c1) t + c2) t + c3
+ *     tangent = ((c0 t) 3 + c1 2) t + c2      (only when there is room for it) */
+static void cubic3_at(const Cubic3 *c, float *point, float time, float *tangent)
+{
+    const float three = *GUEST(const float, CUBIC_K_VA), two = *GUEST(const float, CUBIC_TWO_VA);
+    const float t = c->scale * time;
+    float at[3];
+    for (int i = 0; tangent && i < 3; i++)
+        tangent[i] = (c->axis[i][0] * t * three + c->axis[i][1] * two) * t + c->axis[i][2];
+    for (int i = 0; i < 3; i++)
+        at[i] = ((c->axis[i][0] * t + c->axis[i][1]) * t + c->axis[i][2]) * t + c->axis[i][3];
+    memcpy(point, at, sizeof at);
+}
+
+/* thiscall (point, time, tangent or 0); ret 0xC; the point's address */
+void geometry_glue_cubic3_at(void)
+{
+    const uint32_t point = guest_arg(0), tangent = guest_arg(2);
+    cubic3_at(GUEST(const Cubic3, g_ecx), GUEST(float, point), *GUEST(const float, g_esp + 8u),
+              tangent ? GUEST(float, tangent) : NULL);
+    g_eax = point;
+    guest_return(12);
+}
+
+int geometry_writes_cubic3_at(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, guest_arg(0), 3u * (uint32_t)sizeof(float));
+    return guest_arg(2) ? add_write_range(out, max, n, guest_arg(2), 3u * (uint32_t)sizeof(float)) : n;
+}
+
+/* 0x000D8C60: a smooth path along a row of points (a uniform cubic B-spline): the coefficients of every piece,
+ * from the four points it lies between. Per axis, sixth = the constant at 0x002337E8, single precision:
+ *     c0 = (((3 p1 - p0) - 3 p2) + p3) sixth      c1 = ((3 p2 - 6 p1) + 3 p0) sixth
+ *     c2 = (3 p2 - 3 p0) sixth                    c3 = ((4 p1 + p2) + p0) sixth */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t pieces;             /* +0x0C  SplinePiece[] */
+    int32_t  piece_count;        /* +0x10 */
+} SplinePath;
+typedef struct { float axis[3][4]; } SplinePiece;
+typedef struct { float axis[3]; } SplinePoint;
+_Static_assert(offsetof(SplinePath, piece_count) == 0x10, "SplinePath layout");
+#define SPLINE_SIXTH_VA 0x002337E8u
+#define SPLINE_FOUR_VA  0x00228850u
+
+static void spline_piece_axis(float c[4], float p0, float p1, float p2, float p3)
+{
+    const float three = *GUEST(const float, CUBIC_K_VA), six = *GUEST(const float, CUBIC_K2_VA);
+    const float sixth = *GUEST(const float, SPLINE_SIXTH_VA), four = *GUEST(const float, SPLINE_FOUR_VA);
+    c[0] = (((p1 * three - p0) - p2 * three) + p3) * sixth;
+    c[1] = ((p2 * three - p1 * six) + p0 * three) * sixth;
+    c[2] = (p2 * three - p0 * three) * sixth;
+    c[3] = ((p1 * four + p2) + p0) * sixth;
+}
+
+static void spline_path_setup(const SplinePath *path, const SplinePoint *point)
+{
+    for (int32_t i = 0; i < path->piece_count; i++, point++)
+        for (int k = 0; k < 3; k++)
+            spline_piece_axis(GUEST(SplinePiece, path->pieces)[i].axis[k],
+                              point[0].axis[k], point[1].axis[k], point[2].axis[k], point[3].axis[k]);
+}
+
+/* thiscall (points); ret 4; the one caller reads no result */
+void geometry_glue_spline_path_setup(void)
+{
+    spline_path_setup(GUEST(const SplinePath, g_ecx), GUEST(const SplinePoint, guest_arg(0)));
+    guest_return(4);
+}
+
+/* -1 for a path without a piece: then nothing is written */
+int geometry_writes_spline_path(GuestRange *out, int max)
+{
+    const SplinePath *path = GUEST(const SplinePath, g_ecx);
+    if (path->piece_count <= 0)
+        return -1;
+    return add_write_range(out, max, 0, path->pieces, (uint32_t)path->piece_count * (uint32_t)sizeof(SplinePiece));
+}
+
 int leaves_writes_ecx_18b(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, 0x18); }
 
 /* 0x000E0BB0: project x through two linear maps a = sa x + ba and
@@ -1780,6 +1966,137 @@ int geometry_writes_spheres_touching_region(GuestRange *out, int max)
 {
     int n = add_write_range(out, max, 0, g_esp + 8u, sizeof(uint32_t));
     return add_write_range(out, max, n, guest_arg(1), sizeof(SphereFound));
+}
+
+/* 0x00108430: describe solid number `index` of a model for the physics: the model has three lists of them,
+ * numbered through: balls, boxes and capsules. What is filled in depends on the kind:
+ *   ball:     place, no turn (0, 0, 0, 1), radius
+ *   box:      place = the matrix's last column + (its z axis) x height 0.5, the matrix's turn, the three sides
+ *   capsule:  place = its start + direction x length 0.5, the turn from the z axis to it, radius, length */
+#define SOLID_MATRIX_TO_QUAT_VA   0x000D6B80u    /* registers: matrix; (quaternion out) */
+#define SOLID_QUAT_TO_MATRIX_VA   0x000D58C0u    /* registers: matrix out, quaternion */
+#define SOLID_TURN_DIRECTION_VA   0x000D6830u    /* registers: out, v; (matrix) */
+#define SOLID_ADD_SCALED_VA       0x000D4B10u    /* registers: v, a; (s): v += a s */
+#define SOLID_AIM_QUAT_VA         0x000D7150u    /* registers: capsule axis; (quaternion out); not readable yet */
+enum { SOLID_BALL = 0, SOLID_BOX = 1, SOLID_CAPSULE = 2 };
+
+typedef struct { uint32_t name; uint16_t word_0x04; int16_t bone; } SolidHead;
+typedef struct { SolidHead head; float centre[3]; float radius; } SolidBall;
+typedef struct { SolidHead head; float matrix[3][4]; float side[3]; } SolidBox;                   /* +0x38 */
+typedef struct { SolidHead head; float start[3], direction[3]; float length, radius; } SolidCapsule;
+_Static_assert(sizeof(SolidBall) == 0x18, "SolidBall size");
+_Static_assert(offsetof(SolidBox, side) == 0x38, "SolidBox layout");
+_Static_assert(sizeof(SolidBox) == 0x44, "SolidBox size");
+_Static_assert(offsetof(SolidCapsule, direction) == 0x14, "SolidCapsule layout");
+_Static_assert(sizeof(SolidCapsule) == 0x28, "SolidCapsule size");
+typedef struct { uint32_t items; int32_t count; } SolidList;
+
+typedef struct {
+    uint32_t name;               /* +0x00 */
+    int32_t  bone;               /* +0x04 */
+    uint16_t word_0x08;
+    uint16_t unknown_0x0A;       /* +0x0A  left as it was */
+    uint32_t kind;               /* +0x0C */
+    float    place[3];           /* +0x10 */
+    float    turn[4];            /* +0x1C */
+    float    size[3];            /* +0x2C  as many as the kind has */
+} SolidPlacement;
+_Static_assert(offsetof(SolidPlacement, turn) == 0x1C, "SolidPlacement layout");
+_Static_assert(sizeof(SolidPlacement) == 0x38, "SolidPlacement size");
+
+/* The original's locals, in a frame aligned to 16. */
+typedef struct { uint8_t unknown_0x00[0x18]; float up[3], axis[3]; float matrix[4][4]; } SolidFrame;
+_Static_assert(offsetof(SolidFrame, axis) == 0x24, "SolidFrame layout");
+_Static_assert(offsetof(SolidFrame, matrix) == 0x30, "SolidFrame layout");
+
+static void solid_head_copy(SolidPlacement *out, const SolidHead *head, uint32_t kind)
+{
+    out->name = head->name;
+    out->bone = head->bone;
+    out->word_0x08 = head->word_0x04;
+    out->kind = kind;
+}
+
+static void solid_ball_place(SolidPlacement *out, const SolidBall *ball)
+{
+    solid_head_copy(out, &ball->head, SOLID_BALL);
+    memcpy(out->place, ball->centre, sizeof out->place);
+    out->turn[0] = out->turn[1] = out->turn[2] = 0.0f;
+    out->turn[3] = 1.0f;
+    out->size[0] = ball->radius;
+}
+
+static void solid_move_half(uint32_t place_va, uint32_t axis_va, float length)
+{
+    const float half = (float)x87_mul((double)length, (double)*GUEST(const float, GAME_FLOAT_HALF_VA));
+    uint32_t bits;
+    memcpy(&bits, &half, sizeof bits);
+    guest_call(SOLID_ADD_SCALED_VA, place_va, axis_va, 1, &bits);
+}
+
+static void solid_box_place(uint32_t out_va, uint32_t box_va, uint32_t frame_va)
+{
+    SolidPlacement *out = GUEST(SolidPlacement, out_va);
+    const SolidBox *box = GUEST(const SolidBox, box_va);
+    SolidFrame *f = GUEST(SolidFrame, frame_va);
+    const uint32_t turn_va = out_va + (uint32_t)offsetof(SolidPlacement, turn);
+    const uint32_t matrix_va = frame_va + (uint32_t)offsetof(SolidFrame, matrix), axis_va = frame_va + (uint32_t)offsetof(SolidFrame, axis);
+
+    solid_head_copy(out, &box->head, SOLID_BOX);
+    guest_thiscall(SOLID_MATRIX_TO_QUAT_VA, box_va + (uint32_t)offsetof(SolidBox, matrix), 1, &turn_va);
+    guest_call(SOLID_QUAT_TO_MATRIX_VA, matrix_va, turn_va, 0, NULL);
+    f->up[0] = f->up[1] = 0.0f;
+    f->up[2] = 1.0f;
+    guest_call(SOLID_TURN_DIRECTION_VA, axis_va, frame_va + (uint32_t)offsetof(SolidFrame, up), 1, &matrix_va);
+    for (int i = 0; i < 3; i++)
+        out->place[i] = box->matrix[i][3];
+    solid_move_half(out_va + (uint32_t)offsetof(SolidPlacement, place), axis_va, box->side[2]);
+    memcpy(out->size, box->side, sizeof out->size);
+}
+
+static void solid_capsule_place(uint32_t out_va, uint32_t capsule_va)
+{
+    SolidPlacement *out = GUEST(SolidPlacement, out_va);
+    const SolidCapsule *capsule = GUEST(const SolidCapsule, capsule_va);
+    const uint32_t turn_va = out_va + (uint32_t)offsetof(SolidPlacement, turn);
+
+    solid_head_copy(out, &capsule->head, SOLID_CAPSULE);
+    memcpy(out->place, capsule->start, sizeof out->place);
+    solid_move_half(out_va + (uint32_t)offsetof(SolidPlacement, place), capsule_va + (uint32_t)offsetof(SolidCapsule, direction),
+                    capsule->length);
+    guest_thiscall(SOLID_AIM_QUAT_VA, capsule_va + (uint32_t)offsetof(SolidCapsule, start), 1, &turn_va);
+    out->size[0] = capsule->radius;
+    out->size[1] = capsule->length;
+}
+
+/* An index past the last capsule is not looked for (kept). */
+static void model_solid_describe(uint32_t out_va, int32_t index, const SolidList *balls, const SolidList *boxes,
+                                 const SolidList *capsules, uint32_t frame_va)
+{
+    const int32_t box = index - balls->count;
+    if (index < balls->count)
+        solid_ball_place(GUEST(SolidPlacement, out_va), &GUEST(const SolidBall, balls->items)[index]);
+    else if (box < boxes->count)
+        solid_box_place(out_va, boxes->items + (uint32_t)box * (uint32_t)sizeof(SolidBox), frame_va);
+    else
+        solid_capsule_place(out_va, capsules->items + (uint32_t)(box - boxes->count) * (uint32_t)sizeof(SolidCapsule));
+}
+
+/* registers: where to, the index; stack (balls, boxes, capsules), ret 0xC; the callers read no result */
+void geometry_glue_model_solid_describe(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x70u;
+    const SolidList *balls = GUEST(const SolidList, guest_arg(0)), *boxes = GUEST(const SolidList, guest_arg(1));
+    const SolidList *capsules = GUEST(const SolidList, guest_arg(2));
+    g_esp = frame;
+    model_solid_describe(g_ecx, (int32_t)g_edx, balls, boxes, capsules, frame);
+    g_esp = entry;
+    guest_return(12);
+}
+
+int geometry_writes_model_solid_describe(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(SolidPlacement));
 }
 
 /* 0x00108670 and 0x001087A0: the upright box around one of a model's two oriented boxes: the
@@ -3142,6 +3459,220 @@ void geometry_glue_swing_parts_update(void)
     guest_return(4);
 }
 
+/* 0x0003B5D0, 0x0003AD20, 0x0003BD00: the rest of the object whose four hinged parts swing: a way of moving a character
+ * (its owner). It is started by 0x0003A940; it has sounds of its own, and follows the owner with one of them. */
+#define SWINGER_VTABLE         0x00228AECu
+#define SWINGER_SOUNDS_STEP_VA 0x0003B490u    /* thiscall (dt) */
+#define SWINGER_PARTS_STEP_VA  0x0003B270u    /* thiscall (dt): swing_parts_update */
+#define SWINGER_START_VA       0x0003A940u    /* thiscall () */
+#define SWINGER_REACH_VA       0x0003BB30u    /* thiscall (bone) -> the x87 */
+#define SOUND_SLOT_INIT_VA     0x000CFB50u    /* thiscall (): construct_232a14 */
+#define SOUND_SLOT_PLACE_VA    0x000CFD00u    /* thiscall (vec3 *): set_kind3_vector */
+#define SWINGER_RNG_VA         0x00278A58u
+#define SWINGER_RNG_UNIT_VA    0x000D42C0u    /* thiscall () -> 0 to 1 on the x87 */
+#define SWINGER_WAIT_LEAST_VA  0x00228AD8u    /* 2.0 */
+#define SWINGER_WAIT_MORE_VA   0x00228ADCu    /* 3.0 */
+#define SWINGER_FAST_VA        0x002262F8u    /* 0.1 */
+#define SWINGER_FIRST_EFFECT   0x7EFDBA24u
+typedef struct { uint32_t unknown_0x00, sound; } SoundSlot;                                /* +0x04  or 0 */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t velocity[3]; } FollowingSound;       /* +0x10 */
+typedef struct {
+    uint32_t  vtable;            /* +0x00  its slot +0x10 is a step of its own: (dt) */
+    uint32_t  owner;             /* +0x04  SwingerOwner * */
+    uint8_t   flag_0x08, flag_0x09;                                                        /* 0x08: the first effect is due */
+    uint8_t   unknown_0x0A[2];
+    uint32_t  unknown_0x0C, unknown_0x10;
+    uint32_t  unknown_0x14[2][5];
+    SwingPart parts[SWING_PART_COUNT];                                                     /* +0x3C, as in SwingOwner */
+    SoundSlot sounds[2];         /* +0x7C */
+    uint8_t   unknown_0x8C[4];
+    float     blend[2];          /* +0x90  the first when it stands, the second when it moves */
+    SoundSlot sound_0x98;        /* +0x98 */
+    float     wait;              /* +0xA0  2 to 5 seconds */
+    SoundSlot following;         /* +0xA4 */
+    uint32_t  unknown_0xAC;
+} Swinger;
+_Static_assert(offsetof(Swinger, unknown_0x14) == 0x14, "Swinger layout");
+_Static_assert(offsetof(Swinger, parts) == offsetof(SwingOwner, parts), "Swinger layout");
+_Static_assert(offsetof(Swinger, sounds) == 0x7C, "Swinger layout");
+_Static_assert(offsetof(Swinger, blend) == 0x90, "Swinger layout");
+_Static_assert(offsetof(Swinger, following) == 0xA4, "Swinger layout");
+_Static_assert(offsetof(Swinger, unknown_0xAC) == 0xAC, "Swinger layout");
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t step; } SwingerVtable;               /* +0x10  (dt) */
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0x14]; uint32_t place; uint8_t unknown_0x1C[0x0C]; uint32_t model; } SwingerOwner;
+_Static_assert(offsetof(SwingerOwner, model) == 0x28, "SwingerOwner layout");              /* +0x18, +0x28 */
+typedef struct {
+    uint8_t  unknown_0x00[0x6C];
+    uint32_t play;               /* +0x6C  (effect, 0, 0, 0, 1, 0) */
+    uint8_t  unknown_0x70[0x88];
+    uint32_t mover;              /* +0xF8  () -> SwingerMotion * */
+} SwingerOwnerVtable;
+_Static_assert(offsetof(SwingerOwnerVtable, mover) == 0xF8, "SwingerOwnerVtable layout");
+typedef struct { uint8_t unknown_0x00[0x30]; float speed; uint32_t unknown_0x34; uint32_t velocity[3]; } SwingerMotion;   /* +0x30, +0x38 */
+_Static_assert(offsetof(SwingerMotion, velocity) == 0x38, "SwingerMotion layout");
+
+static const SwingerMotion *swinger_owner_motion(uint32_t owner)
+{
+    const uint32_t mover = GUEST(const SwingerOwnerVtable, GUEST_U32(owner))->mover;
+    return GUEST(const SwingerMotion, guest_thiscall(mover, owner, 0, NULL));
+}
+
+/* 0x0003B5D0: a step: its sounds, its own, its parts; and the sound that follows the owner is put where he is and given
+ * his velocity. */
+static void swinger_step(uint32_t self, uint32_t dt_bits)
+{
+    const Swinger *swinger = GUEST(const Swinger, self);
+    guest_thiscall(SWINGER_SOUNDS_STEP_VA, self, 1, &dt_bits);
+    guest_thiscall(GUEST(const SwingerVtable, swinger->vtable)->step, self, 1, &dt_bits);
+    guest_thiscall(SWINGER_PARTS_STEP_VA, self, 1, &dt_bits);
+    if (!swinger->following.sound)
+        return;
+    const uint32_t place = swinger->owner + (uint32_t)offsetof(SwingerOwner, place);
+    const uint32_t position = guest_thiscall(GUEST_U32(GUEST_U32(place)), place, 0, NULL);
+    guest_thiscall(SOUND_SLOT_PLACE_VA, self + (uint32_t)offsetof(Swinger, following), 1, &position);
+    const SwingerMotion *motion = swinger_owner_motion(swinger->owner);
+    FollowingSound *sound = GUEST(FollowingSound, swinger->following.sound);
+    for (int i = 0; i < 3; i++)
+        sound->velocity[i] = motion->velocity[i];
+}
+
+/* thiscall (dt), ret 4, two saved registers; the one caller reads no result: geometry_writes_decline */
+void geometry_glue_swinger_step(void)
+{
+    const uint32_t entry = g_esp, dt = guest_arg(0);
+    g_esp = entry - 8u;
+    swinger_step(g_ecx, dt);
+    g_esp = entry;
+    guest_return(4);
+}
+
+static void swinger_clear(Swinger *swinger, uint32_t owner)
+{
+    swinger->owner = owner;
+    swinger->vtable = SWINGER_VTABLE;
+    swinger->flag_0x08 = 1;
+    swinger->flag_0x09 = 0;
+    swinger->unknown_0x0C = 0;
+    swinger->unknown_0x10 = 0;
+    memset(swinger->unknown_0x14, 0, sizeof swinger->unknown_0x14);
+    for (int i = 0; i < SWING_PART_COUNT; i++) {
+        SwingPart *part = &swinger->parts[i];
+        part->moving = 0;
+        part->node = 0;
+        part->speed = 1.0f;
+        part->angle = 0.0f;
+    }
+}
+
+static float swinger_random_wait(void)
+{
+    guest_thiscall(SWINGER_RNG_UNIT_VA, SWINGER_RNG_VA, 0, NULL);
+    return (float)x87_add(x87_mul(guest_pop_st0(), *GUEST(const float, SWINGER_WAIT_MORE_VA)),
+                          *GUEST(const float, SWINGER_WAIT_LEAST_VA));
+}
+
+/* 0x0003AD20: its constructor: nothing moves; the first effect is played at once; and it starts from how fast its owner
+ * is going. */
+static void swinger_construct(uint32_t self, uint32_t owner)
+{
+    Swinger *swinger = GUEST(Swinger, self);
+    swinger_clear(swinger, owner);
+    for (uint32_t i = 0; i < 2; i++)
+        guest_thiscall(SOUND_SLOT_INIT_VA, self + (uint32_t)(offsetof(Swinger, sounds) + i * sizeof(SoundSlot)), 0, NULL);
+    guest_thiscall(SOUND_SLOT_INIT_VA, self + (uint32_t)offsetof(Swinger, sound_0x98), 0, NULL);
+    swinger->wait = swinger_random_wait();
+    guest_thiscall(SOUND_SLOT_INIT_VA, self + (uint32_t)offsetof(Swinger, following), 0, NULL);
+    swinger->unknown_0xAC = 0;
+    guest_thiscall(SWINGER_START_VA, self, 0, NULL);
+    if (swinger->flag_0x08 == 1) {
+        const uint32_t play[6] = { SWINGER_FIRST_EFFECT, 0, 0, 0, 1, 0 };
+        guest_thiscall(GUEST(const SwingerOwnerVtable, GUEST_U32(swinger->owner))->play, swinger->owner, 6, play);
+        swinger->flag_0x08 = 0;
+    }
+    const bool moves = swinger_owner_motion(owner)->speed > *GUEST(const float, SWINGER_FAST_VA);
+    swinger->blend[0] = moves ? 0.0f : 1.0f;
+    swinger->blend[1] = moves ? 1.0f : 0.0f;
+}
+
+/* thiscall (owner), ret 4, four saved registers; the result is the object: geometry_writes_decline */
+void geometry_glue_swinger_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, owner = guest_arg(0);
+    g_esp = entry - 16u;
+    swinger_construct(self, owner);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x0003BD00: what one with six bones that reach notes when it starts: each bone's record in the owner's model, how it is
+ * turned at rest, and how far it reaches; nothing turned and hardly any reach when the model has no such bone. */
+#define REACH_BONES_VA         0x00228B40u    /* six names */
+#define REACH_BONE_RECORD_VA   0x001078C0u    /* thiscall on the model (name): object_record_for_key */
+#define REACH_NOT_TURNED_VA    0x002509CCu    /* the quaternion 0, 0, 0, 1 */
+#define REACH_ONE_VA           0x00225C28u    /* 1.0 */
+#define REACH_HARDLY_ANY       0x38D1B717u    /* 1e-4 */
+enum { REACH_BONES = 6 };
+typedef struct { uint32_t word[4]; } ReachTurn;                                            /* a quaternion, as bits */
+typedef struct { uint8_t unknown_0x00[0x40]; ReachTurn turn; } ReachBoneRecord;            /* +0x40 */
+typedef struct { uint32_t bone, unknown_0x04[3], unknown_0x10; } ReachEntry;
+typedef struct {
+    uint32_t   vtable, owner;    /* +0x04 */
+    uint8_t    unknown_0x08[0xA8];
+    uint32_t   record[REACH_BONES];                                                        /* +0xB0 */
+    ReachTurn  turn[REACH_BONES];                                                          /* +0xC8 */
+    uint32_t   unknown_0x128;
+    float      reach[REACH_BONES];                                                         /* +0x12C */
+    float      one_over_first;   /* +0x144 */
+    ReachEntry entry[REACH_BONES];                                                         /* +0x148 */
+} SwingerWithReach;
+_Static_assert(offsetof(SwingerWithReach, record) == 0xB0, "SwingerWithReach layout");
+_Static_assert(offsetof(SwingerWithReach, turn) == 0xC8, "SwingerWithReach layout");
+_Static_assert(offsetof(SwingerWithReach, reach) == 0x12C, "SwingerWithReach layout");
+_Static_assert(offsetof(SwingerWithReach, entry) == 0x148, "SwingerWithReach layout");
+_Static_assert(sizeof(SwingerWithReach) == 0x1C0, "SwingerWithReach size");
+
+static void swinger_note_bone(uint32_t self, uint32_t model, int i)
+{
+    SwingerWithReach *swinger = GUEST(SwingerWithReach, self);
+    const uint32_t record = guest_thiscall(REACH_BONE_RECORD_VA, model, 1, &GUEST(const uint32_t, REACH_BONES_VA)[i]);
+    swinger->record[i] = record;
+    if (record) {
+        swinger->turn[i] = GUEST(const ReachBoneRecord, record)->turn;
+        guest_thiscall(SWINGER_REACH_VA, self, 1, &GUEST(const uint32_t, REACH_BONES_VA)[i]);
+        swinger->reach[i] = (float)guest_pop_st0();
+    } else {
+        const uint32_t hardly_any = REACH_HARDLY_ANY;
+        swinger->turn[i] = *GUEST(const ReachTurn, REACH_NOT_TURNED_VA);
+        memcpy(&swinger->reach[i], &hardly_any, sizeof hardly_any);
+    }
+}
+
+static void swinger_note_bones(uint32_t self)
+{
+    static const uint32_t bones[REACH_BONES] = { 0x16BB51E1u, 0x69743606u, 0x05BF273Du, 0x277BB0FFu, 0x7A7040DAu, 0xE96A618Au };
+    SwingerWithReach *swinger = GUEST(SwingerWithReach, self);
+    guest_thiscall(SWINGER_START_VA, self, 0, NULL);
+    const uint32_t model = GUEST(const SwingerOwner, swinger->owner)->model;
+    for (int i = 0; i < REACH_BONES; i++)
+        swinger_note_bone(self, model, i);
+    swinger->one_over_first = (float)x87_div(*GUEST(const float, REACH_ONE_VA), swinger->reach[0]);
+    for (int i = 0; i < REACH_BONES; i++) {
+        swinger->entry[i].unknown_0x10 = 0;
+        swinger->entry[i].bone = bones[i];
+    }
+}
+
+/* thiscall, plain ret; a local and four saved registers; the one caller reads no result: geometry_writes_decline */
+void geometry_glue_swinger_note_bones(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 20u;
+    swinger_note_bones(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
 /* the four parts always, and the rotation of each moving part's node */
 int geometry_writes_swing_parts_update(GuestRange *out, int max)
 {
@@ -3733,6 +4264,59 @@ int geometry_writes_insect_update(GuestRange *out, int max)
     return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
 }
 
+/* 0x000ABDE0 (slot +0x0C of the vtable 0x002303CC): one frame of a swarm: the wings beat on, a swarm that is
+ * not full yet gets one more insect out of the pool of twenty, if there is one, each insect is moved on, and
+ * last the swarm's own fading. */
+#define INSECT_BEGINS_VA      0x000AB800u    /* thiscall (swarm); not readable yet */
+#define INSECT_UPDATE_VA      0x000ABA40u    /* thiscall (step, swarm): insect_update */
+#define SWARM_FADE_VA         0x000B0BF0u    /* thiscall (step): ramp_28 */
+#define WING_BEAT_RATE_VA     0x0024AF00u    /* 30.0f */
+#define INSECT_POOL_VA        0x00266220u
+enum { SWARM_INSECTS = 3, INSECT_POOL_SIZE = 20 };
+typedef struct { uint32_t insect[INSECT_POOL_SIZE]; uint32_t count; } InsectPool;        /* those not in use */
+typedef struct {
+    uint8_t  unknown_0x00[0x30];
+    uint32_t insect[SWARM_INSECTS];          /* +0x30  Insect *[] */
+    int32_t  count;              /* +0x3C */
+    float    wing_beat;          /* +0x40 */
+} SwarmMembers;                  /* the same object as Swarm */
+_Static_assert(offsetof(SwarmMembers, count) == 0x3C, "SwarmMembers layout");
+_Static_assert(offsetof(InsectPool, count) == 0x50, "InsectPool layout");
+
+static uint32_t insect_pool_take(InsectPool *pool)
+{
+    return pool->count ? pool->insect[--pool->count] : 0;
+}
+
+static void swarm_update(uint32_t swarm_va, float step)
+{
+    SwarmMembers *swarm = GUEST(SwarmMembers, swarm_va);
+    const uint32_t args[2] = { angle_bits(step), swarm_va };
+    swarm->wing_beat = (float)x87_add(x87_mul(insect_tuning(WING_BEAT_RATE_VA), step), swarm->wing_beat);
+    if (swarm->count < SWARM_INSECTS) {
+        const uint32_t insect = insect_pool_take(GUEST(InsectPool, INSECT_POOL_VA));
+        swarm->insect[swarm->count] = insect;
+        if (insect) {
+            guest_thiscall(INSECT_BEGINS_VA, insect, 1, &swarm_va);
+            swarm->count++;
+        }
+    }
+    for (int32_t i = 0; i < swarm->count; i++)
+        guest_thiscall(INSECT_UPDATE_VA, swarm->insect[i], 2, args);
+    guest_thiscall(SWARM_FADE_VA, swarm_va, 1, args);
+}
+
+/* thiscall (step in seconds); ret 4; three saved registers, a fourth round the loop; no result. Insects that
+ * begin and pick what to do next by chance: objects_writes_decline. */
+void geometry_glue_swarm_update(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x10u;
+    swarm_update(g_ecx, *GUEST(const float, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* 0x000F4380: move a rippling surface (ripple_height above) on to now. The heights are a mix of three
  * of eight fixed layers, each coming in and going out in turn: with i = 0, 1, 2
  *     weight(i) = sin((2 - i + into_step) pi/3) ^ 2                               (x87)
@@ -3887,4 +4471,363 @@ int geometry_writes_box_screen_place(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(BoxScreen, place),
                            (uint32_t)(offsetof(BoxScreen, is_on) - offsetof(BoxScreen, place)));
+}
+
+/* 0x000A95B0, 0x000A9C30: construct two objects of a player's that watch for something in boxes that go with him: no
+ * handles yet, a point at the origin, no rotation, a quarter turn, and the boxes, of fixed sizes, at the origin. The first has
+ * two handles and a box for each; the second twelve. */
+#define WATCH_BOXES_2_VTABLE   0x002302A0u
+#define WATCH_BOXES_12_VTABLE  0x002302B4u
+#define WATCH_ORIGIN_VA        0x00278BECu
+#define WATCH_NO_ROTATION_VA   0x002509CCu   /* 0, 0, 0, 1 */
+#define WATCH_BOX_FIRST_VA     0x0024AE64u   /* 15, 40, 2 */
+#define WATCH_BOX_SECOND_VA    0x0024AE58u   /* 15, 70, 5 */
+#define WATCH_BOX_TWELVE_VA    0x0024AE8Cu   /* 10, 50, 20 */
+#define WATCH_BOX_SET_VA       0x000D7430u   /* thiscall (rotation, centre, size) -> the box */
+#define WATCH_BOX_COPY_VA      0x000D6B90u   /* thiscall (from) */
+#define WATCH_QUARTER_TURN     0x3FC90FDBu   /* pi / 2 */
+typedef struct { uint32_t word[3]; } WatchPoint;
+typedef struct { uint32_t word[4]; } WatchRotation;
+typedef struct {
+    WatchPoint    point;
+    WatchRotation rotation;
+    uint32_t      zero_0x1C;
+    uint32_t      angle;         /* a float */
+    uint8_t       flag_0x24;
+} WatchPlace;
+typedef struct { uint32_t vtable, handles[2]; OrientedBox boxes[2]; WatchPlace place; } WatchBoxes2;             /* +0x84 */
+typedef struct { uint32_t vtable, handles[12]; OrientedBox boxes[12]; WatchPlace place; } WatchBoxes12;          /* +0x304 */
+_Static_assert(offsetof(WatchPlace, flag_0x24) == 0x24, "WatchPlace layout");
+_Static_assert(offsetof(WatchBoxes2, boxes) == 0x0C && offsetof(WatchBoxes2, place) == 0x84, "WatchBoxes2 layout");
+_Static_assert(offsetof(WatchBoxes12, boxes) == 0x34 && offsetof(WatchBoxes12, place) == 0x304, "WatchBoxes12 layout");
+
+static void watch_place_construct(WatchPlace *p)
+{
+    p->point = *GUEST(const WatchPoint, WATCH_ORIGIN_VA);
+    p->rotation = *GUEST(const WatchRotation, WATCH_NO_ROTATION_VA);
+    p->zero_0x1C = 0;
+    p->angle = WATCH_QUARTER_TURN;
+    p->flag_0x24 = 0;
+}
+
+/* built in a local and copied from there */
+static void watch_box_construct(uint32_t box_va, uint32_t size_va, uint32_t local_va)
+{
+    const uint32_t args[3] = { WATCH_NO_ROTATION_VA, WATCH_ORIGIN_VA, size_va };
+    const uint32_t built = guest_thiscall(WATCH_BOX_SET_VA, local_va, 3, args);
+    guest_thiscall(WATCH_BOX_COPY_VA, box_va, 1, &built);
+}
+
+static void watch_boxes2_construct(WatchBoxes2 *w, uint32_t self, uint32_t local_va)
+{
+    const uint32_t boxes = self + (uint32_t)offsetof(WatchBoxes2, boxes);
+    w->vtable = WATCH_BOXES_2_VTABLE;
+    memset(w->handles, 0, sizeof w->handles);
+    watch_place_construct(&w->place);
+    watch_box_construct(boxes, WATCH_BOX_FIRST_VA, local_va);
+    watch_box_construct(boxes + (uint32_t)sizeof(OrientedBox), WATCH_BOX_SECOND_VA, local_va);
+}
+
+static void watch_boxes12_construct(WatchBoxes12 *w, uint32_t self, uint32_t local_va)
+{
+    const uint32_t boxes = self + (uint32_t)offsetof(WatchBoxes12, boxes);
+    w->vtable = WATCH_BOXES_12_VTABLE;
+    memset(w->handles, 0, sizeof w->handles);
+    watch_place_construct(&w->place);
+    for (uint32_t i = 0; i < 12; i++)
+        watch_box_construct(boxes + i * (uint32_t)sizeof(OrientedBox), WATCH_BOX_TWELVE_VA, local_va);
+}
+
+/* Both: thiscall, no arguments; the local box, then one saved register or three; eax = this. */
+void geometry_glue_watch_boxes2_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 0x40u;
+    watch_boxes2_construct(GUEST(WatchBoxes2, self), self, entry - (uint32_t)sizeof(OrientedBox));
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+void geometry_glue_watch_boxes12_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 0x48u;
+    watch_boxes12_construct(GUEST(WatchBoxes12, self), self, entry - (uint32_t)sizeof(OrientedBox));
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+int geometry_writes_watch_boxes2_construct(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(WatchBoxes2)); }
+int geometry_writes_watch_boxes12_construct(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(WatchBoxes12)); }
+
+/* 0x000AF6C0: from a named place of the level (its inverse matrix and its point), where something is to stand and how large
+ * it is along each axis: the lengths of the matrix's inverse's rows. A size near 2.5, 2.5, 1 is taken for the given one instead.
+ * The place is then raised by the height and 0.03. */
+#define PLACE_MATRIX_INVERT_VA 0x000D6110u   /* ecx = out, edx = matrix */
+#define PLACE_LENGTH_VA        0x000D4E40u   /* ecx = vector -> float */
+#define PLACE_SIZE_MOST_VA     0x002305F0u   /* 2.6 */
+#define PLACE_SIZE_LEAST_VA    0x002305ECu   /* 2.4 */
+#define PLACE_HEIGHT_MOST_VA   0x002305E8u   /* 1.1 */
+#define PLACE_HEIGHT_LEAST_VA  0x0022F250u
+#define PLACE_RAISED_VA        0x002305E4u   /* 0.03 */
+typedef struct { float x, y, z; } PlaceVec3;
+typedef struct { float matrix[4][4]; PlaceVec3 point; } NamedPlace;                  /* +0x40 */
+_Static_assert(offsetof(NamedPlace, point) == 0x40, "NamedPlace layout");
+
+static double place_row_length(uint32_t rows_va, uint32_t row)
+{
+    guest_call(PLACE_LENGTH_VA, rows_va + row * (uint32_t)sizeof(float[4]), 0, 0, NULL);
+    return guest_pop_st0();
+}
+
+static bool place_between(double v, uint32_t least_va, uint32_t most_va)
+{
+    return v < *GUEST(const float, most_va) && v > *GUEST(const float, least_va);
+}
+
+/* `rows_va`: room for a matrix */
+static void place_and_size(uint32_t place_va, PlaceVec3 *at, PlaceVec3 *size, const PlaceVec3 *usual, uint32_t rows_va)
+{
+    *at = GUEST(const NamedPlace, place_va)->point;
+    guest_call(PLACE_MATRIX_INVERT_VA, rows_va, place_va, 0, NULL);
+    const float z = (float)place_row_length(rows_va, 2), y = (float)place_row_length(rows_va, 1);
+    const double x = place_row_length(rows_va, 0);
+    *size = (PlaceVec3){ (float)x, y, z };
+    if (place_between(x, PLACE_SIZE_LEAST_VA, PLACE_SIZE_MOST_VA) && place_between(y, PLACE_SIZE_LEAST_VA, PLACE_SIZE_MOST_VA)
+        && place_between(z, PLACE_HEIGHT_LEAST_VA, PLACE_HEIGHT_MOST_VA))
+        *size = *usual;
+    at->z = (float)x87_add(x87_add(at->z, size->z), *GUEST(const float, PLACE_RAISED_VA));
+}
+
+/* ecx = the place, edx = where the point goes; (size out, usual size), ret 8. A frame aligned to 16 with the matrix at its top and
+ * a saved register below; the callers read no result. */
+void geometry_glue_place_and_size(void)
+{
+    const uint32_t entry = g_esp, aligned = (entry - 4u) & ~0xFu, size = guest_arg(0), usual = guest_arg(1);
+    PlaceVec3 *at = GUEST(PlaceVec3, g_edx);
+    g_esp = aligned - 0x50u;
+    place_and_size(g_ecx, at, GUEST(PlaceVec3, size), GUEST(const PlaceVec3, usual), aligned - 0x40u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+int geometry_writes_place_and_size(GuestRange *out, int max)
+{
+    return add_write_range(out, max, add_write_range(out, max, 0, g_edx, sizeof(PlaceVec3)), guest_arg(0), sizeof(PlaceVec3));
+}
+
+/* 0x000AD790: plant a stalk somewhere in its owner's box. The place is drawn in the box, 5 above its middle, and a ray from there down to below the middle
+ * (not to below the drawn place: its lower end is the middle itself, kept) finds the ground, whose point is the base; with none found the base
+ * and what is at +0x2C stay as they were. Then the stalk stands upright and still, not grown yet, with a drawn rest point near the base, way
+ * to sway, size, length, and one of two looks. */
+#define STALK_RNG_VA         0x00278A58u     /* the shared generator */
+#define STALK_RNG_UNIT_VA    0x000D42C0u     /* thiscall () -> 0 to 1 on the x87 */
+#define STALK_RNG_BELOW_VA   0x000D4290u     /* thiscall (n); al is enough here */
+#define STALK_RAY_VA         0x000B1040u     /* registers: from, to; (point out, normal out, filter); al */
+#define STALK_HALF_VA        0x00225C3Cu     /* 0.5f */
+#define STALK_REST_SPREAD_VA 0x00228DC4u     /* 0.05f */
+#define STALK_BELOW_VA       0x002269F0u     /* 10.0f */
+#define STALK_SIZE_SPREAD_VA 0x00227A8Cu     /* 0.15f */
+#define STALK_SIZE_LEAST_VA  0x00230454u     /* 0.35f */
+#define STALK_LENGTH_SPREAD_VA 0x002279D4u   /* 0.4f */
+#define STALK_LENGTH_LEAST_VA  0x00225C40u   /* 0.3f */
+#define STALK_NO_FILTER      0xFFFFFFFFu
+typedef struct { float x, y, z; } StalkVector;
+typedef struct { uint32_t unknown_0x00; StalkVector middle; float half_x, half_y, height; } StalkBox;   /* the start of the owner, +0x04 .. +0x1C */
+_Static_assert(sizeof(StalkBox) == 0x1C, "StalkBox layout");
+typedef struct {                             /* the same object as Stalk */
+    StalkVector rest_and_speed_x;            /* +0x00  rest x, rest y, velocity x */
+    uint8_t     unknown_0x0C[0x20];
+    StalkVector normal;                      /* +0x2C  of the ground */
+    StalkVector sway;                        /* +0x38 */
+    float       length;                      /* +0x44 */
+    uint8_t     look;                        /* +0x48  0 or 1 */
+    uint8_t     unknown_0x49[3];
+    float       size[3];                     /* +0x4C */
+    float       grown;                       /* +0x58 */
+} PlantedStalk;
+_Static_assert(offsetof(PlantedStalk, normal) == 0x2C && offsetof(PlantedStalk, look) == 0x48, "PlantedStalk layout");
+_Static_assert(offsetof(PlantedStalk, grown) == offsetof(Stalk, grown), "PlantedStalk layout");
+typedef struct { StalkVector from, offset, to; } StalkPlantFrame;    /* the original's locals */
+
+static double stalk_draw_unit(void) { return geometry_call_st0(STALK_RNG_UNIT_VA, STALK_RNG_VA, 0, NULL); }
+
+/* -0.5 to 0.5 */
+static double stalk_draw_centred(void) { return x87_sub(stalk_draw_unit(), *GUEST(const float, STALK_HALF_VA)); }
+
+static double stalk_twice(double v) { return x87_add(v, v); }
+
+static void stalk_ground_find(uint32_t stalk_va, const StalkBox *box, float *y_slot, uint32_t frame_va)
+{
+    StalkPlantFrame *f = GUEST(StalkPlantFrame, frame_va);
+    const uint32_t offset = frame_va + (uint32_t)offsetof(StalkPlantFrame, offset);
+    const uint32_t hit[3] = { stalk_va + (uint32_t)offsetof(Stalk, base), stalk_va + (uint32_t)offsetof(PlantedStalk, normal), STALK_NO_FILTER };
+    f->from = box->middle;
+    *y_slot = (float)stalk_twice(x87_mul(stalk_draw_centred(), box->half_y));
+    f->offset.x = (float)stalk_twice(x87_mul(stalk_draw_centred(), box->half_x));
+    f->offset.y = *y_slot;
+    f->offset.z = 5.0f;
+    guest_call(STALK_ADD_VA, frame_va, frame_va, 1, &offset);
+    f->to.x = box->middle.x;
+    f->to.y = box->middle.y;
+    f->to.z = (float)x87_sub(box->middle.z, x87_add(stalk_twice(box->height), *GUEST(const float, STALK_BELOW_VA)));
+    guest_call(STALK_RAY_VA, frame_va, frame_va + (uint32_t)offsetof(StalkPlantFrame, to), 3, hit);
+}
+
+static void stalk_plant(uint32_t stalk_va, uint32_t box_va, float *y_slot, uint32_t frame_va)
+{
+    static const uint32_t k_looks = 2;
+    Stalk *stalk = GUEST(Stalk, stalk_va);
+    PlantedStalk *planted = GUEST(PlantedStalk, stalk_va);
+    const float spread = *GUEST(const float, STALK_REST_SPREAD_VA);
+
+    stalk_ground_find(stalk_va, GUEST(const StalkBox, box_va), y_slot, frame_va);
+    stalk->rest[0] = (float)x87_add(x87_mul(stalk_draw_centred(), spread), stalk->base[0]);
+    stalk->rest[1] = (float)x87_add(x87_mul(stalk_draw_centred(), spread), stalk->base[1]);
+    for (int i = 0; i < 3; i++) {
+        stalk->direction[i] = i == 2 ? 1.0f : 0.0f;
+        stalk->velocity[i] = 0.0f;
+    }
+    planted->sway.x = (float)stalk_draw_centred();
+    planted->sway.y = (float)stalk_draw_centred();
+    planted->sway.z = 0.01f;
+    guest_call(STALK_UNIT_VA, stalk_va + (uint32_t)offsetof(PlantedStalk, sway), 0, 0, NULL);
+
+    const float size = (float)x87_add(x87_mul(stalk_draw_unit(), *GUEST(const float, STALK_SIZE_SPREAD_VA)), *GUEST(const float, STALK_SIZE_LEAST_VA));
+    planted->size[0] = planted->size[1] = planted->size[2] = size;
+    planted->grown = 0.0f;
+    planted->length = (float)x87_add(x87_mul(stalk_draw_unit(), *GUEST(const float, STALK_LENGTH_SPREAD_VA)), *GUEST(const float, STALK_LENGTH_LEAST_VA));
+    planted->look = (uint8_t)guest_thiscall(STALK_RNG_BELOW_VA, STALK_RNG_VA, 1, &k_looks);
+}
+
+/* thiscall (owner), ret 4; three vectors in the frame and three saved registers; the owner's argument slot is left with how far along y the place was drawn;
+ * its caller reads no result. A ray through the physics world is not bounded: geometry_writes_decline. */
+void geometry_glue_stalk_plant(void)
+{
+    const uint32_t entry = g_esp, box = guest_arg(0), frame = entry - (uint32_t)sizeof(StalkPlantFrame);
+    g_esp = frame - 12u;
+    stalk_plant(g_ecx, box, GUEST(float, entry + 4u), frame);
+    g_esp = entry;
+    guest_return(4);
+}
+int geometry_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* ---- a row of points laid along a curve (the object that camera_array_update, 0x00092EC0, steps) ----
+ * The curve starts at the object's origin, goes off along y and comes in to the last point with half of that, all of it in `time` 1. The points 3 .. count - 4
+ * are put on it, each moved off it by its own distance, in the direction its own turn about the curve gives. */
+#define CURVE_FROM_CONTROLS_VA 0x000D7CD0u   /* thiscall (start, its control, the end's control, end, time): a cubic Bezier's coefficients */
+#define CURVE_POINT_VA         0x000D7E20u   /* thiscall (out, time, tangent out or 0) -> out */
+#define CURVE_ROTATE_VA        0x000D5D30u   /* ecx = out, edx = v, (quaternion) */
+#define CURVE_ORIGIN_VA        0x00278BECu   /* the zero vector */
+#define CURVE_REACH_VA         0x00228ED8u   /* 0.25f */
+#define CURVE_HALF_VA          0x00225C3Cu   /* 0.5f */
+enum { CURVE_FIRST_LAID = 3, CURVE_LAST_KEPT = 3, CURVE_ENDS = 5 };
+typedef struct { float x, y, z; } CurveVector;
+typedef struct { uint32_t turn; uint32_t unknown_0x04; uint32_t distance; } CurveOffset;       /* floats, passed on as they are */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t is_live;            /* +0x18 */
+    uint32_t unknown_0x1C;
+    uint32_t has_points;         /* +0x20 */
+    uint32_t unknown_0x24;
+    uint32_t offsets;            /* +0x28  CurveOffset[], one for each point laid */
+    uint32_t unknown_0x2C;
+    int32_t  count;              /* +0x30 */
+    uint32_t unknown_0x34;
+    uint32_t points;             /* +0x38  CurveVector[count] */
+    uint32_t curve[14];          /* +0x3C  what 0x000D7CD0 fills */
+    uint8_t  unknown_0x74[0x28];
+    float    length;             /* +0x9C */
+} CurvedRow;
+_Static_assert(offsetof(CurvedRow, points) == 0x38 && offsetof(CurvedRow, curve) == 0x3C, "CurvedRow layout");
+_Static_assert(offsetof(CurvedRow, length) == 0x9C, "CurvedRow layout");
+
+/* 0x00092D10: the curve */
+typedef struct { CurveVector end_control, start_control; } CurveControls;                     /* the original's locals */
+
+static void curved_row_curve_set(uint32_t row_va, uint32_t frame_va)
+{
+    const uint32_t half = angle_bits(0.5f);
+    const CurvedRow *row = GUEST(const CurvedRow, row_va);
+    CurveControls *f = GUEST(CurveControls, frame_va);
+    if (!row->is_live || !row->has_points)
+        return;
+    const uint32_t last = row->points + (uint32_t)(row->count - 1) * (uint32_t)sizeof(CurveVector);
+    const float reach = (float)x87_mul(row->length, *GUEST(const float, CURVE_REACH_VA));
+    f->start_control = (CurveVector){ 0.0f, reach, 0.0f };
+    f->end_control = f->start_control;
+    guest_call(STALK_ADD_VA, frame_va, frame_va, 1, &last);
+    guest_call(STALK_SCALE_VA, frame_va, frame_va, 1, &half);
+    const uint32_t bend[5] = { CURVE_ORIGIN_VA, frame_va + (uint32_t)offsetof(CurveControls, start_control), frame_va, last, angle_bits(1.0f) };
+    guest_thiscall(CURVE_FROM_CONTROLS_VA, row_va + (uint32_t)offsetof(CurvedRow, curve), 5, bend);
+}
+
+/* thiscall, no arguments; two vectors in the frame and two saved registers; no result */
+void geometry_glue_curved_row_curve_set(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(CurveControls);
+    g_esp = frame - 8u;
+    curved_row_curve_set(g_ecx, frame);
+    g_esp = entry;
+    guest_return(0);
+}
+int geometry_writes_curved_row_curve_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(CurvedRow, curve), sizeof(uint32_t[14]));
+}
+
+/* 0x00092DB0: the points: all but three at each end. The first is half a step in, a step being 1 / (count - 5). */
+typedef struct { CurveVector unit, tangent, side, point; float turn[4]; } CurveLayFrame;      /* the original's locals, from -0x40 */
+_Static_assert(sizeof(CurveLayFrame) == 0x40, "CurveLayFrame size");
+#define CURVE_LOCAL(frame_va, member) ((frame_va) + (uint32_t)offsetof(CurveLayFrame, member))
+
+static void curved_row_point_lay(const CurvedRow *row, uint32_t row_va, int32_t i, float time, uint32_t frame_va)
+{
+    CurveLayFrame *f = GUEST(CurveLayFrame, frame_va);
+    const CurveOffset *offset = &GUEST(const CurveOffset, row->offsets)[i];
+    const uint32_t to = row->points + (uint32_t)(i + CURVE_FIRST_LAID) * (uint32_t)sizeof(CurveVector);
+    const uint32_t at[3] = { CURVE_LOCAL(frame_va, point), angle_bits(time), CURVE_LOCAL(frame_va, tangent) }, turn = CURVE_LOCAL(frame_va, turn);
+    memcpy(GUEST(uint32_t, to), GUEST(const uint32_t, guest_thiscall(CURVE_POINT_VA, row_va + (uint32_t)offsetof(CurvedRow, curve), 3, at)),
+           sizeof(CurveVector));
+    guest_call(SWING_QUAT_VA, turn, CURVE_LOCAL(frame_va, tangent), 1, &offset->turn);
+    f->unit = (CurveVector){ 1.0f, 0.0f, 0.0f };
+    guest_call(CURVE_ROTATE_VA, CURVE_LOCAL(frame_va, side), CURVE_LOCAL(frame_va, unit), 1, &turn);
+    guest_call(VECTOR_ADD_SCALED_VA, to, CURVE_LOCAL(frame_va, side), 1, &offset->distance);
+}
+
+static void curved_row_points_lay(uint32_t row_va, uint32_t frame_va)
+{
+    const CurvedRow *row = GUEST(const CurvedRow, row_va);
+    if (!row->is_live || !row->has_points)
+        return;
+    const double exact = x87_div(*GUEST(const float, GAME_FLOAT_1_VA), (double)(row->count - CURVE_ENDS));
+    const float step = (float)exact;
+    const int32_t laid = row->count - CURVE_FIRST_LAID - CURVE_LAST_KEPT;
+    float time = (float)x87_mul(exact, *GUEST(const float, CURVE_HALF_VA));
+    for (int32_t i = 0; i < laid; i++) {
+        curved_row_point_lay(row, row_va, i, time, frame_va);
+        time = (float)x87_add(time, step);
+    }
+}
+
+/* thiscall, no arguments; 0x4C bytes of locals (the step, the time and the count above the vectors') and four saved registers; no result */
+void geometry_glue_curved_row_points_lay(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x5Cu;
+    curved_row_points_lay(g_ecx, entry - (uint32_t)sizeof(CurveLayFrame));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the points laid; none: the pointer to them, which stays */
+int geometry_writes_curved_row_points_lay(GuestRange *out, int max)
+{
+    const CurvedRow *row = GUEST(const CurvedRow, g_ecx);
+    if (!row->is_live || !row->has_points || row->count <= CURVE_FIRST_LAID + CURVE_LAST_KEPT)
+        return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(CurvedRow, points), 4u);
+    return add_write_range(out, max, 0, row->points + CURVE_FIRST_LAID * (uint32_t)sizeof(CurveVector),
+                           (uint32_t)(row->count - CURVE_FIRST_LAID - CURVE_LAST_KEPT) * (uint32_t)sizeof(CurveVector));
 }

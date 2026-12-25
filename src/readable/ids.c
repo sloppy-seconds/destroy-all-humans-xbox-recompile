@@ -353,3 +353,52 @@ void ids_glue_is_ee6c29ec_or_55546bf7(void)
     static const uint32_t ids[] = { 0xEE6C29ECu, 0x55546BF7u };
     glue_id_in_set(ids, 2);
 }
+
+/* 0x000514A0: is an object the player, by the id its class checks accept? No for a null one. The player's
+ * mover hands this routine to its base's constructor (0x000824D0) as a callback. */
+#define PLAYER_CHECK_ID 0xF149B6B8u
+typedef struct { uint32_t is_kind; } KindVtable;             /* +0x00  (id) -> al */
+
+/* `argument`: the caller's own argument is not used; its slot carries the id to the method */
+static uint32_t is_player_kind(uint32_t object, uint32_t *argument)
+{
+    *argument = PLAYER_CHECK_ID;
+    return guest_thiscall(GUEST(const KindVtable, GUEST_U32(object))->is_kind, object, 1, argument);
+}
+
+/* thiscall, one argument, ret 4 (the method's own, by a tail jump). For a null object the result register
+ * is the caller's; else the vtable is in it at the jump, and the method may leave its upper bytes. */
+void ids_glue_is_player_kind(void)
+{
+    const uint32_t object = g_ecx;
+    if (object) {
+        g_eax = GUEST_U32(object);
+        g_eax = is_player_kind(object, GUEST(uint32_t, g_esp + 4u));
+    }
+    guest_return(4);
+}
+
+/* the argument's slot; the classes' kind checks compare the id with constants and write nothing */
+int ids_writes_is_player_kind(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+}
+
+
+/* 0x000A1250 (slot +0x1C of a vtable): is the id the class's own, or one its base class answers to (0x0009A020)? */
+#define CLASS_6460CAB8_ID      0x6460CAB8u
+#define CLASS_6460CAB8_BASE_VA 0x0009A020u   /* thiscall (id) -> al */
+
+static uint32_t class_6460cab8_is(uint32_t object, uint32_t id)
+{
+    if (id == CLASS_6460CAB8_ID)
+        return (id & ~0xFFu) | 1u;
+    return guest_thiscall(CLASS_6460CAB8_BASE_VA, object, 1, &id);
+}
+
+/* one argument (the id); ret 4; the answer is in al. The original jumps to the base class's method. */
+void ids_glue_class_6460cab8_is(void)
+{
+    g_eax = class_6460cab8_is(g_ecx, guest_arg(0));
+    guest_return(4);
+}

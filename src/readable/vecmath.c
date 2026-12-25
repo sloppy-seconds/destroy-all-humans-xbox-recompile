@@ -19,6 +19,7 @@
  */
 #include "readable.h"
 #include "types/anim.h"
+#include "types/resources.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -831,6 +832,24 @@ void vecmath_glue_fmod(void)
     guest_return_st0(r);
 }
 
+/* 0x000D4200: base to the power of exponent: the C runtime's pow, called like fmod above. */
+#define CRT_POW_ST_VA 0x0013B5B4u
+
+static double float_pow(float base, float exponent)
+{
+    guest_push_st0((double)base);
+    guest_push_st0((double)exponent);
+    return guest_call_float(CRT_POW_ST_VA);
+}
+
+/* stdcall (base, exponent); ret 8; st0 */
+void vecmath_glue_pow(void)
+{
+    const double power = float_pow(STACK_FLOAT(0), STACK_FLOAT(1));
+    guest_return(8);
+    guest_return_st0(power);
+}
+
 void vecmath_glue_quat_multiply(void)
 {
     quat_multiply(VEC4(g_ecx), VEC4(g_edx), VEC4(guest_arg(0)), &STACK_FLOAT(0));
@@ -1196,6 +1215,90 @@ int vecmath_writes_spline_path_point(GuestRange *out, int max)
     if (guest_arg(2))
         n = add_write_range(out, max, n, guest_arg(2), sizeof(Vec3));
     return add_write_range(out, max, n, CONTROL_WORD_SCRATCH_VA, 2);
+}
+
+/* 0x00092EF0: give such a curve its description and make room for its points: the curve gets points + 2
+ * pieces, the time from 0 to 1 is laid over all but the first and the last of them, a list of points - 1
+ * steps starts as (0, 0, 1) each, a list of points + 5 control points and its first three again as the
+ * constant at 0x00278BEC, and the steps are then drawn at random (spread_list_fill). The lists' counts are
+ * not set back (kept): they are 0 for a new curve. */
+#define SPLINE_PIECES_RESIZE_VA 0x000D9060u  /* thiscall (pieces); not readable yet */
+#define SPLINE_STEPS_GAP_VA     0x000923C0u  /* thiscall on the list: (to, from): element12_make_room */
+#define SPLINE_POINTS_GAP_VA    0x000924D0u  /* the same for the other list; not readable yet */
+#define SPLINE_STEPS_SPREAD_VA  0x00092A40u  /* thiscall (): spread_list_fill */
+#define SPLINE_ALLOCATE_VA      0x0006B6F0u  /* cdecl (bytes) */
+#define SPLINE_FREE_VA          0x0006B710u  /* cdecl (block) */
+#define SPLINE_POINT_START_VA   0x00278BECu
+enum { SPLINE_EXTRA_PIECES = 2, SPLINE_EXTRA_POINTS = 5, SPLINE_FIRST_POINTS = 3 };
+typedef struct { uint32_t word[3]; } SplineVec3Bits;
+typedef struct { int32_t points; } SplineDescription;
+typedef struct { uint32_t unknown_0x00; int32_t count, capacity; uint32_t data; } SplineVec3List;
+typedef struct {
+    uint8_t        unknown_0x00[0x18];
+    uint32_t       description;  /* +0x18  SplineDescription * */
+    SplineVec3List steps;        /* +0x1C */
+    SplineVec3List points;       /* +0x2C */
+} SplinePathLists;               /* the same object as SplinePath */
+_Static_assert(offsetof(SplinePathLists, description) == offsetof(SplinePath, present), "SplinePathLists layout");
+_Static_assert(offsetof(SplinePathLists, steps) == 0x1C, "SplinePathLists layout");
+_Static_assert(offsetof(SplinePathLists, points) == 0x2C, "SplinePathLists layout");
+
+static void spline_list_reserve(SplineVec3List *list, int32_t capacity)
+{
+    const uint32_t old = list->data, bytes = (uint32_t)capacity * (uint32_t)sizeof(SplineVec3Bits);
+    guest_call(SPLINE_FREE_VA, 0, 0, 1, &old);
+    list->capacity = capacity;
+    list->data = guest_call(SPLINE_ALLOCATE_VA, 0, 0, 1, &bytes);
+}
+
+static void spline_list_append(uint32_t list_va, uint32_t gap_va, const SplineVec3Bits *value)
+{
+    const SplineVec3List *list = GUEST(const SplineVec3List, list_va);
+    const uint32_t at = (uint32_t)list->count * (uint32_t)sizeof(SplineVec3Bits), end = list->data + at;
+    const uint32_t gap[2] = { end + (uint32_t)sizeof(SplineVec3Bits), end };
+    guest_thiscall(gap_va, list_va, 2, gap);
+    if (list->data + at)
+        *GUEST(SplineVec3Bits, list->data + at) = *value;
+}
+
+/* `argument`: the argument's place, reused for the number of pieces (kept) */
+static void spline_path_describe(uint32_t path_va, uint32_t *argument)
+{
+    static const SplineVec3Bits k_step = { { 0, 0, 0x3F800000u } };          /* (0, 0, 1) */
+    SplinePathLists *path = GUEST(SplinePathLists, path_va);
+    const uint32_t steps_va = path_va + (uint32_t)offsetof(SplinePathLists, steps);
+    const uint32_t points_va = path_va + (uint32_t)offsetof(SplinePathLists, points);
+    const SplineDescription *description = GUEST(const SplineDescription, *argument);
+    const SplineVec3Bits *start = GUEST(const SplineVec3Bits, SPLINE_POINT_START_VA);
+
+    path->description = *argument;
+    const uint32_t pieces = (uint32_t)description->points + SPLINE_EXTRA_PIECES;
+    *argument = pieces;
+    const double one = *GUEST(const float, ONE_VA), span = x87_div(one, (int32_t)pieces);
+    GUEST(SplinePath, path_va)->u_offset = (float)span;
+    GUEST(SplinePath, path_va)->u_rate = (float)x87_sub(one, x87_add(span, span));
+    guest_thiscall(SPLINE_PIECES_RESIZE_VA, path_va, 1, &pieces);
+
+    spline_list_reserve(&path->steps, description->points - 1);
+    for (int32_t i = 0; i < description->points - 1; i++)
+        spline_list_append(steps_va, SPLINE_STEPS_GAP_VA, &k_step);
+    spline_list_reserve(&path->points, description->points + SPLINE_EXTRA_POINTS);
+    for (int32_t i = 0; i < description->points + SPLINE_EXTRA_POINTS; i++)
+        spline_list_append(points_va, SPLINE_POINTS_GAP_VA, start);
+    for (int i = 0; i < SPLINE_FIRST_POINTS; i++)
+        GUEST(SplineVec3Bits, path->points.data)[i] = *start;
+    guest_thiscall(SPLINE_STEPS_SPREAD_VA, path_va, 0, NULL);
+}
+
+/* thiscall (description); ret 4; three locals and four saved registers; none of the four callers reads a
+ * result. Six calls of the allocator: objects_writes_decline. */
+void vecmath_glue_spline_path_describe(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x1Cu;
+    spline_path_describe(g_ecx, GUEST(uint32_t, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
 }
 
 /* ================================================================ batch 5: texture transforms */
@@ -2620,6 +2723,58 @@ int vecmath_writes_angle_turn_between(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_esp + 4u, 2u * sizeof(float));
 }
 
+/* 0x0010ECE0: turn an angle (radians) towards another by at most `step`, the shorter way round. Both are
+ * first brought into [0, 2 pi). Going up takes `ahead`, going down takes `back`; when the shorter of
+ * the two is no longer than the step the answer is the target itself, otherwise from + step or from - step.
+ * The answer is not brought back into the range. */
+#define FMOD_ROUTINE_VA 0x000D41B0u          /* (float, float); result on the x87 */
+
+static double angle_remainder(float angle)
+{
+    const float values[2] = { angle, *GUEST(const float, TWO_PI_VA) };
+    uint32_t bits[2];
+    memcpy(bits, values, sizeof bits);
+    guest_thiscall(FMOD_ROUTINE_VA, 0, 2, bits);
+    return guest_pop_st0();
+}
+
+/* The two angles' argument slots are the original's scratch: the first ends holding the first angle in range,
+ * the second `back` (kept). */
+static double angle_turn_towards(float *from, float *to, float step)
+{
+    const double two_pi = (double)*GUEST(const float, TWO_PI_VA), zero = (double)*GUEST(const float, GAME_FLOAT_0_VA);
+    double turn = angle_remainder(*from), target, ahead;
+
+    *from = (float)turn;
+    if (turn < zero)
+        *from = (float)x87_add((double)*from, two_pi);
+    target = angle_remainder(*to);
+    if (target < zero)
+        target = x87_add(target, two_pi);
+
+    if ((double)*from < target) {
+        ahead = x87_sub(target, (double)*from);
+        *to = (float)x87_add(x87_sub(two_pi, target), (double)*from);
+    } else {
+        ahead = x87_add(x87_sub(two_pi, (double)*from), target);
+        *to = (float)x87_sub((double)*from, target);
+    }
+    const float back = *to;
+    if ((double)back >= ahead && (double)step < ahead)
+        return x87_add((double)*from, (double)step);
+    if ((double)back < ahead && step < back)
+        return x87_sub((double)*from, (double)step);
+    return target;
+}
+
+/* (from, to, step), floats; ret 0xC; the angle in ST0 */
+void vecmath_glue_angle_turn_towards(void)
+{
+    const double r = angle_turn_towards(&STACK_FLOAT(0), &STACK_FLOAT(1), STACK_FLOAT(2));
+    guest_return(12);
+    guest_return_st0(r);
+}
+
 /* 0x000D55D0: the unit quaternion of a rotation by `angle` about `axis`, written to `out`:
  *   inv = 1 / sqrt(|axis|^2),  half = angle * 0.5,  s = sin(half) * inv
  *   out = ( s * axis.x, s * axis.y, s * axis.z, cos(half) )
@@ -3444,6 +3599,36 @@ int vecmath_writes_heading_set(GuestRange *out, int max)
     return add_write_range(out, max, n, g_ecx + follow, (uint32_t)sizeof(HeadingFollower) - follow);
 }
 
+/* 0x00050800: keep an angle, brought into [0, 2 pi): x mod 2 pi, plus 2 pi when that is negative (a
+ * NaN stays). The same heading field heading_set writes, and only that. */
+#define FLOAT_FMOD_VA 0x000D41B0u    /* (x, y), floats; result on the x87 */
+#define TWO_PI_BITS   0x40C90FDBu    /* 6.2831855f */
+
+static void heading_store(HeadingFollower *o, uint32_t angle_bits)
+{
+    const uint32_t args[2] = { angle_bits, TWO_PI_BITS };
+    guest_thiscall(FLOAT_FMOD_VA, 0, 2, args);
+    const double wrapped = guest_pop_st0();
+    o->heading = (float)wrapped;
+    if (wrapped < *GUEST(const float, GAME_FLOAT_0_VA))
+        o->heading = (float)x87_add(wrapped, *GUEST(const float, TWO_PI_VA));
+}
+
+/* thiscall, (angle, a float), ret 4, one saved register; its caller (0x00057F90) reads no result */
+void vecmath_glue_heading_store(void)
+{
+    const uint32_t entry = g_esp, angle = guest_arg(0);
+    g_esp = entry - 4u;
+    heading_store(GUEST(HeadingFollower, g_ecx), angle);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int vecmath_writes_heading_store(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(HeadingFollower, heading), sizeof(float));
+}
+
 /* 0x00139AF0: the C runtime's float to integer: towards zero, whatever rounding the FPU is
  * set to, 64 bits wide. It stores the value rounded the FPU's way, then steps back by one
  * when that went away from zero, which the sign of the remainder tells (a float, kept). What
@@ -3687,6 +3872,77 @@ int vecmath_writes_look_sets_sample(GuestRange *out, int max)
     return add_write_range(out, max, n, g_esp + 4u, sizeof(LookSetsScratch));
 }
 
+/* 0x0010F6D0: a set of tracks (0x0010F100 samples it) goes on to the game's time now. A set not started yet
+ * starts now. A track that is over goes away, or, in a set that loops, its length is added to the start; a
+ * set with no track left is off, and back to its fixed values unless it is to keep the last ones. The
+ * lengths are compared with the time as it was at first (kept). */
+#define LOOK_TRACKS_RESET_VA 0x0010F240u     /* thiscall () */
+enum { TRACKS_LOOP = 0x04, TRACKS_KEEP_LAST = 0x40 };
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t tracks[3]; } LookTrackPlaces;        /* +0x1C  colour, offset, alpha */
+_Static_assert(offsetof(LookTrackPlaces, tracks) == offsetof(LookTracks, colour_track), "LookTrackPlaces layout");
+
+/* the last key's tick, 0 without a track */
+static int16_t point_track_last_tick(uint32_t track_va)
+{
+    const KeyTrack *track = GUEST(const KeyTrack, track_va);
+    return track_va ? GUEST(const PointKey, track->keys_va)[track->count - 1].tick : (int16_t)0;
+}
+
+static int16_t scalar_track_last_tick(uint32_t track_va)
+{
+    const KeyTrack *track = GUEST(const KeyTrack, track_va);
+    return track_va ? GUEST(const ScalarKey, track->keys_va)[track->count - 1].tick : (int16_t)0;
+}
+
+/* `slot` ends up with the track's length in seconds */
+static void look_track_end(LookTracks *t, uint32_t flags, uint32_t *track_va, int16_t last_tick, double elapsed, float *slot)
+{
+    if (!*track_va)
+        return;
+    const float length = (float)x87_mul(last_tick, *GUEST(const float, SECONDS_PER_TICK_VA));
+    *slot = length;
+    if (!(elapsed > length))
+        return;
+    if (flags & TRACKS_LOOP)
+        t->when = (float)x87_sub(t->when, length);
+    else
+        *track_va = 0;
+}
+
+static void look_tracks_step(uint32_t tracks_va, float *slot)
+{
+    LookTracks *t = GUEST(LookTracks, tracks_va);
+    uint32_t *track = GUEST(LookTrackPlaces, tracks_va)->tracks;
+    const uint32_t flags = t->flags;
+    if (flags & TRACKS_AT_FRACTION)
+        return;
+    if (t->when <= *GUEST(const float, GAME_FLOAT_0_VA))
+        memcpy(&t->when, slot, sizeof t->when);
+    const double elapsed = x87_sub(*slot, t->when);
+    look_track_end(t, flags, &track[1], point_track_last_tick(track[1]), elapsed, slot);
+    look_track_end(t, flags, &track[0], point_track_last_tick(track[0]), elapsed, slot);
+    look_track_end(t, flags, &track[2], scalar_track_last_tick(track[2]), elapsed, slot);
+    if (track[1] || track[0] || track[2])
+        return;
+    t->flags |= TRACKS_OFF;
+    if (!(t->flags & TRACKS_KEEP_LAST))
+        guest_thiscall(LOOK_TRACKS_RESET_VA, tracks_va, 0, NULL);
+}
+
+/* thiscall (time: a float, whose slot is used again); ret 4; no saved register at the one call; its caller
+ * (0x0010F850) reads no result */
+void vecmath_glue_look_tracks_step(void)
+{
+    look_tracks_step(g_ecx, GUEST(float, g_esp + 4u));
+    guest_return(4);
+}
+
+int vecmath_writes_look_tracks_step(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(LookTracks));
+    return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
+}
+
 /* ---- how fast a vec3 curve moves ---- */
 
 #define CURVE_VEC3_ADD_VA        0x000D4770u /* registers: out, a; (b) */
@@ -3806,4 +4062,167 @@ int vecmath_writes_vec3_track_speed(GuestRange *out, int max)
 {
     const int n = add_write_range(out, max, 0, guest_arg(1), sizeof(Vec3));
     return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
+}
+
+/* 0x000D7150: the turn that takes the z axis to the direction an object keeps at +0x0C, as a quaternion. */
+#define TURN_BETWEEN_VA 0x000D54E0u          /* thiscall (quaternion out), (from, to); the result is out */
+typedef struct { uint8_t unknown_0x00[0x0C]; Vec3 direction; } TurnTarget;          /* +0x0C */
+_Static_assert(offsetof(TurnTarget, direction) == 0x0C, "TurnTarget layout");
+typedef struct { Vec3 z_axis; Vec4 turn; } ZTurnFrame;                  /* the original's locals */
+_Static_assert(sizeof(ZTurnFrame) == 0x1C, "ZTurnFrame size");
+
+static void turn_from_z_axis(uint32_t object_va, uint32_t out_va, uint32_t frame_va)
+{
+    const uint32_t between[2] = { frame_va + (uint32_t)offsetof(ZTurnFrame, z_axis),
+                                  object_va + (uint32_t)offsetof(TurnTarget, direction) };
+    GUEST(ZTurnFrame, frame_va)->z_axis = (Vec3){ 0.0f, 0.0f, *GUEST(const float, GAME_FLOAT_1_VA) };
+    const uint32_t turn = guest_thiscall(TURN_BETWEEN_VA, frame_va + (uint32_t)offsetof(ZTurnFrame, turn), 2, between);
+    *VEC4(out_va) = *VEC4(turn);
+}
+
+/* thiscall (quaternion out); ret 4; its one caller (0x00108430) uses no result */
+void vecmath_glue_turn_from_z_axis(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0);
+    g_esp = entry - (uint32_t)sizeof(ZTurnFrame);
+    turn_from_z_axis(g_ecx, out, g_esp);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int vecmath_writes_turn_from_z_axis(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), sizeof(Vec4)); }
+
+
+/* 0x00114770: give a point-track player (above) a track by name, from its first key, looping or
+ * not. With no name the player is left as it is. Returns whether it has a track. */
+#define TRACK_MANAGER_VA     0x000DAAF0u      /* () -> the resource manager */
+#define RESOURCE_TYPE_POINT_TRACK 0xA59BEED0u
+
+static bool track_player_start(TrackPlayer *player, uint32_t name, bool loops)
+{
+    if (name) {
+        const uint32_t args[2] = { RESOURCE_TYPE_POINT_TRACK, name };
+        player->time = 0.0f;
+        player->key = 1;
+        const uint32_t manager = guest_thiscall(TRACK_MANAGER_VA, 0, 0, NULL);
+        player->track = guest_thiscall(GUEST(const ResourceManagerVtable, GUEST_U32(manager))->find, manager, 2, args);
+        player->flags = (uint8_t)(loops ? player->flags | TRACK_PLAYER_LOOPS : player->flags & ~TRACK_PLAYER_LOOPS);
+    }
+    return player->track != 0;
+}
+
+/* thiscall, (name, whether it loops: the byte alone counts); ret 8; two saved registers. The one caller
+ * does not look at the result. */
+void vecmath_glue_track_player_start(void)
+{
+    const uint32_t entry = g_esp, name = guest_arg(0);
+    const bool loops = (guest_arg(1) & 0xFFu) != 0;
+    g_esp = entry - 8u;
+    const bool playing = track_player_start(GUEST(TrackPlayer, g_ecx), name, loops);
+    g_esp = entry;
+    g_eax = playing ? 1u : 0u;
+    guest_return(8);
+}
+
+/* the player; finding a resource only reads */
+int vecmath_writes_track_player_start(GuestRange *out, int max)
+{
+    return guest_arg(0) ? add_write_range(out, max, 0, g_ecx, sizeof(TrackPlayer)) : 0;
+}
+
+/* 0x000B8770: acos(x) by the C runtime while |x| is below 1; from there on what acos gives at the ends: 0, or pi for a negative x. A NaN goes to the
+ * runtime. */
+#define ACOS_LIMIT_VA     0x00225C28u        /* 1.0f */
+#define ACOS_ZERO_VA      0x00225C20u        /* 0.0f */
+#define ACOS_AT_MINUS_ONE_VA 0x00231084u     /* 3.1415927f */
+
+static double acos_or_end(float x)
+{
+    if (!(fabs((double)x) >= *GUEST(const float, ACOS_LIMIT_VA)))
+        return crt_acos((double)x);
+    return x > *GUEST(const float, ACOS_ZERO_VA) ? *GUEST(const float, ACOS_ZERO_VA) : *GUEST(const float, ACOS_AT_MINUS_ONE_VA);
+}
+
+/* cdecl (float), the result in ST0; the argument slot is only read. vecmath_writes_none. */
+void vecmath_glue_acos_or_end(void)
+{
+    const double r = acos_or_end(STACK_FLOAT(0));
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+
+/* 0x0010C6D0: start a track in the first player of a list that is not in use, or in a new one at its end while
+ * the list has room. Returns the player's number, or -1. */
+#define LISTED_PLAYER_INIT_VA   0x00114750u  /* thiscall () -> the player: record_114750_init */
+#define LISTED_PLAYER_END_VA    0x00029B30u  /* thiscall (): nothing */
+#define LISTED_PLAYER_INSERT_VA 0x0010C650u  /* thiscall (place out, place, player) */
+#define TRACK_PLAYER_START_VA   0x00114770u  /* thiscall (name, whether it loops) */
+enum { LISTED_PLAYER_IN_USE = 1 };
+typedef struct { uint32_t flags; uint8_t unknown_0x04[0x18]; } ListedPlayer;               /* a TrackPlayer and more */
+_Static_assert(sizeof(ListedPlayer) == 0x1C, "ListedPlayer size");
+typedef struct { uint32_t unknown_0x00; int32_t count, capacity; uint32_t players; } TrackPlayerList;       /* ListedPlayer[] */
+_Static_assert(offsetof(TrackPlayerList, players) == 0x0C, "TrackPlayerList layout");
+typedef struct { uint32_t place; ListedPlayer player; } NewPlayerFrame;      /* the original's locals */
+_Static_assert(sizeof(NewPlayerFrame) == 0x20, "NewPlayerFrame size");
+
+static uint32_t listed_player_va(const TrackPlayerList *list, int32_t index)
+{
+    return list->players + (uint32_t)index * (uint32_t)sizeof(ListedPlayer);
+}
+
+/* the number of one not in use, or the count */
+static int32_t listed_player_unused(const TrackPlayerList *list)
+{
+    int32_t i = 0;
+    while (i < list->count && (GUEST(const ListedPlayer, listed_player_va(list, i))->flags & LISTED_PLAYER_IN_USE))
+        i++;
+    return i;
+}
+
+static int32_t listed_player_add(uint32_t list_va, uint32_t frame_va)
+{
+    const TrackPlayerList *list = GUEST(const TrackPlayerList, list_va);
+    const uint32_t record = frame_va + (uint32_t)offsetof(NewPlayerFrame, player);
+    const uint32_t made = guest_thiscall(LISTED_PLAYER_INIT_VA, record, 0, NULL);
+    const uint32_t insert[3] = { frame_va, listed_player_va(list, list->count), made };
+    guest_thiscall(LISTED_PLAYER_INSERT_VA, list_va, 3, insert);
+    guest_thiscall(LISTED_PLAYER_END_VA, record, 0, NULL);
+    return list->count - 1;
+}
+
+static int32_t track_player_list_start(uint32_t list_va, const uint32_t arguments[2], uint32_t frame_va)
+{
+    const TrackPlayerList *list = GUEST(const TrackPlayerList, list_va);
+    int32_t index = listed_player_unused(list);
+    if (index >= list->count) {
+        if (list->count == list->capacity)
+            return -1;
+        index = listed_player_add(list_va, frame_va);
+    }
+    const uint32_t player = listed_player_va(list, index);
+    GUEST(ListedPlayer, player)->flags |= LISTED_PLAYER_IN_USE;
+    guest_thiscall(TRACK_PLAYER_START_VA, player, 2, arguments);
+    return index;
+}
+
+/* thiscall (name, whether it loops); ret 8; 0x20 bytes of locals and two saved registers; eax = the number */
+void vecmath_glue_track_player_list_start(void)
+{
+    const uint32_t entry = g_esp, arguments[2] = { guest_arg(0), guest_arg(1) };
+    g_esp = entry - 0x28u;
+    g_eax = (uint32_t)track_player_list_start(g_ecx, arguments, entry - (uint32_t)sizeof(NewPlayerFrame));
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* The player, and the count when it is a new one: it goes at the end of a block that has the room. */
+int vecmath_writes_track_player_list_start(GuestRange *out, int max)
+{
+    const TrackPlayerList *list = GUEST(const TrackPlayerList, g_ecx);
+    const int32_t index = listed_player_unused(list);
+    if (index >= list->count && list->count == list->capacity)
+        return 0;
+    const int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(TrackPlayerList, count), sizeof(int32_t));
+    return add_write_range(out, max, n, listed_player_va(list, index), sizeof(ListedPlayer));
 }

@@ -158,6 +158,33 @@ void records_glue_record_248_float_10(void)
     guest_return_st0(r);
 }
 
+/* 0x000FF220: set the third word of row i of this one's record, a float. */
+typedef struct { float value; uint32_t unknown_0x04; float third; uint32_t unknown_0x0C[2]; } Record248RowThird;
+typedef struct { uint8_t unknown_0x00[0x10]; Record248RowThird row[28]; } Record248RowsThird;
+_Static_assert(sizeof(Record248RowsThird) == sizeof(Record248Rows), "Record248RowsThird layout");
+_Static_assert(offsetof(Record248RowsThird, row[0].third) == 0x18, "Record248RowsThird layout");
+
+static void record_248_set_row_third(uint32_t index, uint32_t i, float value)
+{
+    GUEST(Record248RowsThird, record_248_address(index))->row[i].third = value;
+}
+
+/* thiscall (row, float); ret 8; eax is left holding the row number, which the one caller does not read */
+void records_glue_record_248_set_row_third(void)
+{
+    const uint32_t i = guest_arg(0);
+    record_248_set_row_third(GUEST_U32(g_ecx), i, *GUEST(const float, g_esp + 8u));
+    g_eax = i;
+    guest_return(8);
+}
+
+int records_writes_record_248_set_row_third(GuestRange *out, int max)
+{
+    const uint32_t row = guest_arg(0) * (uint32_t)sizeof(Record248RowThird);
+    return add_write_range(out, max, 0, record_248_address(GUEST_U32(g_ecx)) + row
+                           + (uint32_t)offsetof(Record248RowsThird, row[0].third), sizeof(float));
+}
+
 /* Yet another view of a Record248: 12-byte entries from +0x180. */
 typedef struct { uint8_t unknown_0x000[0x180]; Record248Entry entry[16]; } Record248Entries180;
 _Static_assert(sizeof(Record248Entries180) <= sizeof(Record248), "Record248Entries180 fits");
@@ -673,4 +700,173 @@ int records_writes_motor_curves_step(GuestRange *out, int max)
     const uint32_t record = record_248_address(handle->index);
     n = add_write_range(out, max, n, record + (uint32_t)offsetof(Record248, tail.at_1f8.value), MOTORS * (uint32_t)sizeof(float));
     return add_write_range(out, max, n, record + (uint32_t)offsetof(Record248, tail.at_1f8.dirty), sizeof(uint8_t));
+}
+
+/* ---- the controllers' vibration, switched by the game's Lua ---- */
+
+#define VIBRATION_STATE_PTR_VA 0x00258548u   /* -> VibrationState */
+#define LUA_ARG_IS_NIL_VA      0x00139490u   /* thiscall on the Lua state (argument number); al */
+#define RECORD_BY_NUMBER_VA    0x000FF250u   /* ecx = the number */
+#define RECORD_SWITCH_VA       0x000FF3C0u   /* thiscall (on: a byte) */
+#define RECORDS_SWITCHED       4u
+typedef struct { uint32_t unknown_0x00; uint8_t on; } VibrationState;                     /* +0x04 */
+
+/* 0x000FFC60 (a routine the Lua calls): on unless the argument is nil. */
+static void lua_vibration_state_switch(uint32_t lua)
+{
+    const uint32_t first = 1;
+    const bool is_nil = (guest_thiscall(LUA_ARG_IS_NIL_VA, lua, 1, &first) & 0xFFu) != 0;
+    GUEST(VibrationState, GUEST_U32(VIBRATION_STATE_PTR_VA))->on = !is_nil;
+}
+
+/* ecx = the Lua state; plain ret; the number of results: none */
+void records_glue_lua_vibration_state_switch(void)
+{
+    lua_vibration_state_switch(g_ecx);
+    g_eax = 0;
+    guest_return(0);
+}
+
+int records_writes_lua_vibration_state_switch(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, GUEST_U32(VIBRATION_STATE_PTR_VA) + (uint32_t)offsetof(VibrationState, on),
+                           sizeof(uint8_t));
+}
+
+/* 0x00100960 (a routine the Lua calls): the first four records switched on, or off when the argument
+ * is nil. Each record starts with its own handle (its number and whether it is on). */
+static void lua_records_switch(uint32_t lua)
+{
+    const uint32_t first = 1;
+    const bool is_nil = (guest_thiscall(LUA_ARG_IS_NIL_VA, lua, 1, &first) & 0xFFu) != 0;
+    /* only the byte is set in what is pushed; the rest is the Lua state's address, not looked at */
+    const uint32_t on = (lua & ~0xFFu) | (is_nil ? 0u : 1u);
+    for (uint32_t i = 0; i < RECORDS_SWITCHED; i++)
+        guest_thiscall(RECORD_SWITCH_VA, guest_thiscall(RECORD_BY_NUMBER_VA, i, 0, NULL), 1, &on);
+}
+
+void records_glue_lua_records_switch(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    lua_records_switch(g_ecx);
+    g_esp = entry;
+    g_eax = 0;
+    guest_return(0);
+}
+
+/* whether each is on, and what switching it off clears in the record its handle names */
+int records_writes_lua_records_switch(GuestRange *out, int max)
+{
+    int n = 0;
+    for (uint32_t i = 0; i < RECORDS_SWITCHED; i++) {
+        const uint32_t handle_va = record_248_address(i);
+        const uint32_t record = record_248_address(GUEST(const Record248Handle, handle_va)->index);
+        n = add_write_range(out, max, n, handle_va + (uint32_t)offsetof(Record248Handle, live), sizeof(uint8_t));
+        n = add_write_range(out, max, n, record + (uint32_t)offsetof(Record248, tail.at_1f8.value), 2u * (uint32_t)sizeof(float));
+        n = add_write_range(out, max, n, record + (uint32_t)offsetof(Record248, tail.at_1f8.dirty), sizeof(uint8_t));
+    }
+    return n;
+}
+
+/* 0x000FF430: open and close the controllers of the four ports whose bits are set in `ports`; each one
+ * opened or closed leaves an event for the game. */
+#define XINPUT_OPEN_VA            0x00221653u    /* stdcall (type, port, 0, 0) -> handle, 0 when there is none */
+#define XINPUT_CLOSE_VA           0x002216A9u    /* stdcall (handle) */
+#define XDEVICE_TYPE_GAMEPAD_VA   0x0021F92Cu
+#define CONTROLLER_EVENT_ADD_VA   0x000FF340u    /* thiscall on the record (what) */
+enum { CONTROLLER_PORTS = 4, CONTROLLER_EVENTS = 10, CONTROLLER_CAME = 0, CONTROLLER_WENT = 1 };
+typedef struct { uint32_t port, what, unknown_0x08; } ControllerEvent;
+typedef struct {
+    uint32_t        port;            /* +0x000 */
+    uint32_t        unknown_0x004;
+    uint32_t        handle;          /* +0x008  0: not open */
+    uint8_t         unknown_0x00C[0x17C - 0x0C];
+    uint32_t        event_count;     /* +0x17C */
+    ControllerEvent events[CONTROLLER_EVENTS];   /* +0x180 */
+    uint8_t         unknown_0x1F8[0x246 - 0x1F8];
+    uint8_t         changed;         /* +0x246 */
+} ControllerRecord;
+_Static_assert(offsetof(ControllerRecord, events) == 0x180, "ControllerRecord layout");
+_Static_assert(offsetof(ControllerRecord, changed) == 0x246, "ControllerRecord layout");
+_Static_assert(sizeof(ControllerRecord) == sizeof(Record248), "ControllerRecord size");
+
+static void controller_open(uint32_t record_va)
+{
+    ControllerRecord *c = GUEST(ControllerRecord, record_va);
+    const uint32_t open[4] = { XDEVICE_TYPE_GAMEPAD_VA, c->port, 0, 0 }, what = CONTROLLER_CAME;
+    c->handle = guest_call(XINPUT_OPEN_VA, 0, 0, 4, open);
+    if (!c->handle)
+        return;
+    guest_thiscall(CONTROLLER_EVENT_ADD_VA, record_va, 1, &what);
+    c->changed = 1;
+}
+
+static void controller_close(uint32_t record_va)
+{
+    ControllerRecord *c = GUEST(ControllerRecord, record_va);
+    const uint32_t handle = c->handle;
+    guest_call(XINPUT_CLOSE_VA, 0, 0, 1, &handle);
+    c->handle = 0;
+    if (c->event_count >= CONTROLLER_EVENTS)
+        return;
+    c->events[c->event_count].port = c->port;
+    c->events[c->event_count].what = CONTROLLER_WENT;
+    c->event_count++;
+}
+
+static void controllers_open_close(uint32_t ports, bool open)
+{
+    for (uint32_t i = 0; i < CONTROLLER_PORTS; i++) {
+        if (!(ports & 1u << i))
+            continue;
+        const uint32_t record_va = record_248_address(i);
+        const bool is_open = GUEST(const ControllerRecord, record_va)->handle != 0;
+        if (open && !is_open)
+            controller_open(record_va);
+        else if (!open && is_open)
+            controller_close(record_va);
+    }
+}
+
+/* (ports, open); ret 8; no result. The system calls write into the drivers' memory. */
+void records_glue_controllers_open_close(void)
+{
+    const uint32_t entry = g_esp, ports = guest_arg(0);
+    const bool open = (guest_arg(1) & 0xFFu) != 0;
+    g_esp = entry - 12u;
+    controllers_open_close(ports, open);
+    g_esp = entry;
+    guest_return(8);
+}
+
+int records_writes_decline(GuestRange *out, int max);
+int records_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x000F8580: start the controllers: tell the system there may be four, wait until it has looked for
+ * them, and open those it found. */
+#define XINIT_DEVICES_VA          0x0022155Du    /* stdcall (count, XdevicePreallocType *) */
+#define XDEVICE_LOOKING_VA        0x00220990u    /* () -> 1 while it looks */
+#define CONTROLLERS_BEGIN_VA      0x000FEFB0u    /* (): the names' list, and the first opening */
+enum { XDEVICE_ENUMERATION_BUSY = 1 };
+typedef struct { uint32_t type, count; } XDevicePreallocType;
+
+static void controllers_start(uint32_t types_va)
+{
+    const uint32_t init[2] = { 1, types_va };
+    *GUEST(XDevicePreallocType, types_va) = (XDevicePreallocType){ XDEVICE_TYPE_GAMEPAD_VA, CONTROLLER_PORTS };
+    guest_call(XINIT_DEVICES_VA, 0, 0, 2, init);
+    while (guest_call(XDEVICE_LOOKING_VA, 0, 0, 0, NULL) == XDEVICE_ENUMERATION_BUSY)
+        ;
+    guest_call(CONTROLLERS_BEGIN_VA, 0, 0, 0, NULL);
+}
+
+/* no arguments; plain ret; no result; the types are a local under the return address */
+void records_glue_controllers_start(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - (uint32_t)sizeof(XDevicePreallocType);
+    controllers_start(g_esp);
+    g_esp = entry;
+    guest_return(0);
 }

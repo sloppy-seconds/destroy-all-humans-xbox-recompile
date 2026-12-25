@@ -698,6 +698,29 @@ int timing_writes_targets_retarget_now(GuestRange *out, int max)
     return target_channel_ranges(out, max, n, g_ecx, guest_arg(0), (uint32_t)offsetof(Retarget, start), 12);
 }
 
+/* 0x000594A0: the same for the targets an object holds at +0x2C, without the start and with no copy. */
+#define TARGETS_RETARGET_NOW_VA 0x0010BEB0u  /* thiscall (key, value, add the start, out or 0) */
+typedef struct { uint8_t unknown_0x00[0x2C]; uint8_t targets[1]; } TargetsHolder;         /* +0x2C */
+_Static_assert(offsetof(TargetsHolder, targets) == 0x2C, "TargetsHolder layout");
+
+static void held_targets_set(uint32_t holder, uint32_t key, uint32_t value)
+{
+    const uint32_t arguments[4] = { key, value, 0, 0 };
+    guest_thiscall(TARGETS_RETARGET_NOW_VA, holder + (uint32_t)offsetof(TargetsHolder, targets), 4, arguments);
+}
+
+/* thiscall (key, value: a float), ret 8; the one caller reads no result */
+void timing_glue_held_targets_set(void)
+{
+    held_targets_set(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+int timing_writes_held_targets_set(GuestRange *out, int max)
+{
+    return target_channel_ranges(out, max, 0, g_ecx + (uint32_t)offsetof(TargetsHolder, targets), guest_arg(0),
+                                 (uint32_t)offsetof(Retarget, start), 12);
+}
+
 int timing_writes_targets_bias(GuestRange *out, int max)
 {
     return target_channel_ranges(out, max, 0, g_ecx, guest_arg(0), (uint32_t)offsetof(BiasedChannel, bias), 16);
@@ -1083,4 +1106,697 @@ void timing_glue_activity_stamp_get(void)
 int timing_writes_activity_stamp(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx + 0x1C4u, 4);
+}
+
+/* 0x0005AF90: set the level of something that has up to six (a number of them at +0x24, each with a count
+ * and a time): the level asked for, held within the lowest and the highest allowed now, starts from the
+ * beginning, and a word gets the bits of what the level includes:
+ *     below the last level   0x10 << (level - 1)      (0x1F0 for a level past 5)
+ *     the last level         that bit and all those above it, up to 0x200
+ * With no levels nothing happens. What the levels are of is not known. */
+#define LEVEL_BIT_FIRST  0x10u
+#define LEVEL_BITS_ALL   0x1F0u
+enum { LEVEL_SLOTS = 6 };
+typedef struct { uint32_t count, time; } LevelSetting;                 /* the time is a float, copied as bits */
+typedef struct {
+    uint32_t     unknown_0x00;
+    int32_t      level;          /* +0x04  1 to levels */
+    uint32_t     includes;       /* +0x08 */
+    int32_t      lowest, highest;        /* +0x0C, +0x10 */
+    uint32_t     start_0x14, now_0x18;
+    uint32_t     start_0x1C, now_0x20;
+    int32_t      levels;         /* +0x24 */
+    LevelSetting setting[LEVEL_SLOTS];   /* +0x28 */
+    LevelSetting current;        /* +0x58 */
+    uint32_t     done;           /* +0x60 */
+} LevelKeeper;
+_Static_assert(offsetof(LevelKeeper, lowest) == 0x0C, "LevelKeeper layout");
+_Static_assert(offsetof(LevelKeeper, levels) == 0x24, "LevelKeeper layout");
+_Static_assert(offsetof(LevelKeeper, current) == 0x58, "LevelKeeper layout");
+_Static_assert(sizeof(LevelKeeper) == 0x64, "LevelKeeper layout");
+
+static uint32_t level_includes(int32_t level, int32_t levels)
+{
+    const uint32_t own = (uint32_t)level - 1u;
+    if (level != levels)
+        return own < LEVEL_SLOTS - 1 ? LEVEL_BIT_FIRST << own : LEVEL_BITS_ALL;
+    uint32_t bits = LEVEL_BIT_FIRST << (own & 31u);
+    for (uint32_t above = LEVEL_SLOTS - 1; above != own; above--)      /* a level past 6 counts all the way round (kept) */
+        bits |= LEVEL_BIT_FIRST << (above & 31u);
+    return bits;
+}
+
+static void level_set(LevelKeeper *keeper, int32_t wanted)
+{
+    const int32_t levels = keeper->levels;
+    if (levels == 0)
+        return;
+    int32_t level = keeper->lowest < wanted ? wanted : keeper->lowest;
+    if (level > keeper->highest)
+        level = keeper->highest;
+    keeper->current = keeper->setting[level - 1];
+    keeper->level = level;
+    keeper->includes = level_includes(level, levels);
+    keeper->done = 0;
+    keeper->now_0x18 = keeper->start_0x14;
+    keeper->now_0x20 = keeper->start_0x1C;
+}
+
+/* thiscall, one argument, ret 4; no caller reads a result */
+void timing_glue_level_set(void)
+{
+    level_set(GUEST(LevelKeeper, g_ecx), (int32_t)guest_arg(0));
+    guest_return(4);
+}
+
+int timing_writes_level_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(LevelKeeper));
+}
+
+/* 0x0005B490: say which levels are allowed now: from one to another, in either order, each held within 1 and
+ * the number there are; a level outside them is set again, which brings it within. */
+#define LEVEL_SET_VA 0x0005AF90u             /* thiscall (level) */
+
+static int32_t level_held(int32_t level, int32_t levels)
+{
+    if (level <= 1)
+        level = 1;
+    return level > levels ? levels : level;
+}
+
+static void levels_allow(uint32_t keeper_va, int32_t from, int32_t to)
+{
+    LevelKeeper *keeper = GUEST(LevelKeeper, keeper_va);
+    const int32_t a = level_held(from, keeper->levels), b = level_held(to, keeper->levels);
+    keeper->lowest = a < b ? a : b;
+    keeper->highest = a < b ? b : a;
+    const uint32_t level = (uint32_t)keeper->level;
+    if (keeper->level < keeper->lowest || keeper->level > keeper->highest)
+        guest_thiscall(LEVEL_SET_VA, keeper_va, 1, &level);
+}
+
+/* thiscall (from, to), ret 8; the one caller reads no result; both write within the keeper */
+void timing_glue_levels_allow(void)
+{
+    levels_allow(g_ecx, (int32_t)guest_arg(0), (int32_t)guest_arg(1));
+    guest_return(8);
+}
+
+/* 0x0005B820: add a level (its count and its time) after the last one, if there is room; then go to the first
+ * level and allow them all. */
+#define LEVEL_GAP_OPEN_VA 0x0005AE00u        /* thiscall on the levels: (end of the gap, position) */
+
+static void level_add(uint32_t keeper_va, const LevelSetting *setting)
+{
+    LevelKeeper *keeper = GUEST(LevelKeeper, keeper_va);
+    const uint32_t first = 1, levels_va = keeper_va + (uint32_t)offsetof(LevelKeeper, levels);
+    if (keeper->levels == LEVEL_SLOTS)
+        return;
+    const uint32_t last = (uint32_t)keeper->levels;
+    const uint32_t position = keeper_va + (uint32_t)offsetof(LevelKeeper, setting) + last * (uint32_t)sizeof(LevelSetting);
+    const uint32_t gap[2] = { position + (uint32_t)sizeof(LevelSetting), position };
+    guest_thiscall(LEVEL_GAP_OPEN_VA, levels_va, 2, gap);
+    *GUEST(LevelSetting, position) = *setting;
+    guest_thiscall(LEVEL_SET_VA, keeper_va, 1, &first);
+    levels_allow(keeper_va, 1, keeper->levels);
+}
+
+/* thiscall (count, time), ret 8; two words of locals and four saved registers; no result. The gap is after
+ * the last level, so nothing moves. -1 for a number of levels that cannot be. */
+void timing_glue_level_add(void)
+{
+    const uint32_t entry = g_esp;
+    const LevelSetting setting = { guest_arg(0), guest_arg(1) };
+    g_esp = entry - 24u;
+    level_add(g_ecx, &setting);
+    g_esp = entry;
+    guest_return(8);
+}
+int timing_writes_level_add(GuestRange *out, int max)
+{
+    const int32_t levels = GUEST(const LevelKeeper, g_ecx)->levels;
+    return levels < 0 || levels > LEVEL_SLOTS ? -1 : timing_writes_level_set(out, max);
+}
+
+/* 0x0005B900, 0x0005B9A0: the whole object (vtable 0x0022A488), which is in a list of the world's: construct
+ * it with no levels, and its deleting destructor. Its two hash tables are not known by use. */
+#define VTABLE_22A488            0x0022A488u
+#define LEVELS_INIT_VA           0x0005AC90u /* thiscall (): init_six_pairs */
+#define TABLE_OF_TWO_INIT_VA     0x000954F0u /* both: thiscall (capacity) */
+#define TABLE_OF_FIVE_INIT_VA    0x0005ACF0u
+#define TABLE_DESTROY_VA         0x000FC870u /* thiscall () */
+#define LEVELS_ERASE_VA          0x0005AEA0u /* thiscall (first, last) */
+#define WORLD_LIST_JOIN_VA       0x0009E310u /* both: thiscall (object) */
+#define WORLD_LIST_LEAVE_VA      0x0002FB70u
+enum { KEEPER_TABLE_CAPACITY = 32 };
+typedef struct { int32_t last; uint32_t records, states, used; } KeeperTable;
+typedef struct {
+    LevelKeeper keeper;
+    uint32_t    zero_0x64;
+    KeeperTable twos, fives;     /* +0x68, +0x78  records of two words, and of five */
+    uint32_t    zero_0x88;
+    float       value_0x8C, value_0x90;
+} LevelKeeperObject;
+typedef struct { uint32_t next, prev, object; } KeeperLink;
+typedef struct {
+    uint8_t    unknown_0x00[0x10];
+    KeeperLink ends;             /* +0x10 */
+    uint32_t   count;
+    uint8_t    unknown_0x20[0x10];
+    uint32_t   spare, taken;     /* +0x30 */
+} KeeperList;
+typedef struct { uint8_t unknown_0x0000[0x30D8]; KeeperList keepers; } KeeperWorld;        /* +0x30D8 */
+_Static_assert(offsetof(LevelKeeperObject, twos) == 0x68, "LevelKeeperObject layout");
+_Static_assert(sizeof(LevelKeeperObject) == 0x94, "LevelKeeperObject size");
+_Static_assert(offsetof(KeeperList, spare) == 0x30, "KeeperList layout");
+_Static_assert(offsetof(KeeperWorld, keepers) == 0x30D8, "KeeperWorld layout");
+
+static uint32_t keeper_list_va(void) { return world_va() + (uint32_t)offsetof(KeeperWorld, keepers); }
+
+static void level_keeper_construct(uint32_t self)
+{
+    LevelKeeperObject *object = GUEST(LevelKeeperObject, self);
+    LevelKeeper *keeper = &object->keeper;
+    const uint32_t capacity = KEEPER_TABLE_CAPACITY;
+    keeper->unknown_0x00 = VTABLE_22A488;
+    keeper->level = 1;
+    keeper->includes = 0;
+    keeper->lowest = 1;
+    keeper->highest = 1;
+    keeper->start_0x14 = float_bits(120.0f);
+    keeper->now_0x18 = 0;
+    keeper->start_0x1C = float_bits(2.0f);
+    keeper->now_0x20 = 0;
+    guest_thiscall(LEVELS_INIT_VA, self + (uint32_t)offsetof(LevelKeeper, levels), 0, NULL);
+    keeper->current = (LevelSetting){ 6, float_bits(5.0f) };
+    keeper->done = 0;
+    object->zero_0x64 = 0;
+    guest_thiscall(TABLE_OF_TWO_INIT_VA, self + (uint32_t)offsetof(LevelKeeperObject, twos), 1, &capacity);
+    guest_thiscall(TABLE_OF_FIVE_INIT_VA, self + (uint32_t)offsetof(LevelKeeperObject, fives), 1, &capacity);
+    object->zero_0x88 = 0;
+    object->value_0x8C = 1.9f;
+    object->value_0x90 = 2.0f;
+    guest_thiscall(WORLD_LIST_JOIN_VA, keeper_list_va(), 1, &self);
+}
+
+/* thiscall, plain ret, two saved registers; the object is the result */
+void timing_glue_level_keeper_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 8u;
+    level_keeper_construct(self);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+/* the object, the tables' four blocks, the world's list and the link it takes */
+int memory_alloc_run_writes(GuestRange *out, int max, int n, const uint32_t *bytes, int count, uint32_t *made);     /* memory.c */
+int memory_free_many_writes(GuestRange *out, int max, int n, const uint32_t *blocks, int count);
+int timing_writes_level_keeper_construct(GuestRange *out, int max)
+{
+    enum { WORD = sizeof(uint32_t) };
+    const uint32_t bytes[4] = { KEEPER_TABLE_CAPACITY * 2 * WORD, KEEPER_TABLE_CAPACITY * WORD,
+                                KEEPER_TABLE_CAPACITY * 5 * WORD, KEEPER_TABLE_CAPACITY * WORD };
+    const KeeperList *list = GUEST(const KeeperList, keeper_list_va());
+    uint32_t made[4];
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(LevelKeeperObject));
+    n = memory_alloc_run_writes(out, max, n, bytes, 4, made);
+    n = add_write_range(out, max, n, keeper_list_va(), sizeof(KeeperList));
+    n = add_write_range(out, max, n, list->spare, sizeof(KeeperLink));
+    return add_write_range(out, max, n, list->ends.prev, sizeof(uint32_t));
+}
+
+uint32_t memory_finish_delete(uint32_t self, uint32_t flags);              /* memory.c */
+static uint32_t level_keeper_delete(uint32_t self, uint32_t flags)
+{
+    LevelKeeper *keeper = GUEST(LevelKeeper, self);
+    const uint32_t settings = self + (uint32_t)offsetof(LevelKeeper, setting);
+    keeper->unknown_0x00 = VTABLE_22A488;
+    guest_thiscall(WORLD_LIST_LEAVE_VA, keeper_list_va(), 1, &self);
+    guest_thiscall(TABLE_DESTROY_VA, self + (uint32_t)offsetof(LevelKeeperObject, fives), 0, NULL);
+    guest_thiscall(TABLE_DESTROY_VA, self + (uint32_t)offsetof(LevelKeeperObject, twos), 0, NULL);
+    const uint32_t all[2] = { settings, settings + (uint32_t)keeper->levels * (uint32_t)sizeof(LevelSetting) };
+    guest_thiscall(LEVELS_ERASE_VA, self + (uint32_t)offsetof(LevelKeeper, levels), 2, all);
+    return memory_finish_delete(self, flags);
+}
+
+/* thiscall (delete flags), ret 4, two saved registers; the object is the result */
+void timing_glue_level_keeper_delete(void)
+{
+    const uint32_t entry = g_esp, flags = guest_arg(0);
+    g_esp = entry - 8u;
+    g_eax = level_keeper_delete(g_ecx, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the object, its link and the two beside it, the world's list, the slot states (the slots in use are given
+ * back first), and the frees together */
+int timing_writes_level_keeper_delete(GuestRange *out, int max)
+{
+    const LevelKeeperObject *object = GUEST(const LevelKeeperObject, g_ecx);
+    const KeeperTable *tables[2] = { &object->fives, &object->twos };
+    const uint32_t ends = keeper_list_va() + (uint32_t)offsetof(KeeperList, ends);
+    uint32_t blocks[5], at = GUEST(const KeeperLink, ends)->next;
+    int count = 0, n = add_write_range(out, max, 0, g_ecx, sizeof *object);
+    while (at != ends && GUEST(const KeeperLink, at)->object != g_ecx)
+        at = GUEST(const KeeperLink, at)->next;
+    n = add_write_range(out, max, n, keeper_list_va(), sizeof(KeeperList));
+    if (at != ends) {
+        n = add_write_range(out, max, n, at, sizeof(KeeperLink));
+        n = add_write_range(out, max, n, GUEST(const KeeperLink, at)->prev, sizeof(KeeperLink));
+        n = add_write_range(out, max, n, GUEST(const KeeperLink, at)->next, sizeof(KeeperLink));
+    }
+    for (int i = 0; i < 2; i++) {
+        n = add_write_range(out, max, n, tables[i]->states, ((uint32_t)tables[i]->last + 1u) * (uint32_t)sizeof(uint32_t));
+        blocks[count++] = tables[i]->records;
+        blocks[count++] = tables[i]->states;
+    }
+    if (guest_arg(0) & 1u)
+        blocks[count++] = g_ecx;
+    return n < 0 ? -1 : memory_free_many_writes(out, max, n, blocks, count);
+}
+
+
+/* 0x0011ADD0: the emitter's entry with the id, or its first one for an id of 0; 0 when there is none
+ * (emitter_entry, which the emitting above uses to name what it writes). */
+/* thiscall (id), ret 4 */
+void timing_glue_emitter_entry(void)
+{
+    g_eax = emitter_entry(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* Changes nothing. */
+int timing_writes_emitter_entry(GuestRange *out, int max) { (void)out; (void)max; return 0; }
+
+/* 0x0011CE20: put a place, a velocity and a turn in the next empty slot of an entry's chain (EmitChain, above).
+ * False when all are full or the chain is shorter than it says; the cursor is left on the slot, or 0. */
+typedef struct { uint32_t x, y, z; } EmitVec3;            /* floats, copied as words */
+typedef struct { uint32_t x, y, z, w; } EmitTurn;
+typedef struct { EmitVec3 velocity, place; EmitTurn turn; } EmitSlotValues;
+_Static_assert(sizeof(EmitSlotValues) == offsetof(EmitSlot, next), "EmitSlotValues layout");
+
+static bool emit_chain_push(EmitChain *chain, const EmitVec3 *place, const EmitVec3 *velocity, const EmitTurn *turn)
+{
+    if (chain->fill_count >= chain->capacity)
+        return false;
+    chain->cursor = chain->head;
+    for (int32_t i = 0; chain->cursor && i < chain->fill_count; i++)
+        chain->cursor = GUEST(const EmitSlot, chain->cursor)->next;
+    if (!chain->cursor)
+        return false;
+    EmitSlotValues *slot = GUEST(EmitSlotValues, chain->cursor);
+    slot->velocity = *velocity;
+    slot->place = *place;
+    slot->turn = *turn;
+    chain->fill_count++;
+    return true;
+}
+
+/* thiscall (place, velocity, turn), ret 0xC; the callers read al */
+void timing_glue_emit_chain_push(void)
+{
+    const bool pushed = emit_chain_push(GUEST(EmitChain, g_ecx), GUEST(const EmitVec3, guest_arg(0)),
+                                        GUEST(const EmitVec3, guest_arg(1)), GUEST(const EmitTurn, guest_arg(2)));
+    g_eax = (g_eax & ~0xFFu) | (pushed ? 1u : 0u);
+    guest_return(12);
+}
+
+/* The cursor, the count and the slot the count names. */
+int timing_writes_emit_chain_push(GuestRange *out, int max)
+{
+    const EmitChain *chain = GUEST(const EmitChain, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(EmitChain, cursor), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(EmitChain, fill_count), sizeof(int32_t));
+    if (chain->fill_count >= chain->capacity)
+        return n;
+    uint32_t slot = chain->head;
+    for (int32_t i = 0; slot && i < chain->fill_count; i++)
+        slot = GUEST(const EmitSlot, slot)->next;
+    return slot ? add_write_range(out, max, n, slot, (uint32_t)sizeof(EmitSlotValues)) : n;
+}
+
+
+/* 0x0005B6F0: once a step, for the same object: forget the things that count towards the level and are not
+ * there any more, then run its time down. When the time is over one of the counts left is used up in turn,
+ * and with none left the level falls by one, or, at the lowest, what counts is forgotten. While there is
+ * time, enough counts raise the level by one. The time runs faster by what the player's slot +0x4C says
+ * (x87, rounded):  time = time - (faster + 1) * dt */
+#define LEVEL_SET_VA            0x0005AF90u  /* thiscall (level) */
+#define LEVEL_COUNTED_FORGET_VA 0x0005AD70u  /* thiscall on the table */
+#define COUNTED_RELEASE_VA      0x000909C0u  /* thiscall on the table: (slot) */
+#define COUNTED_FIND_VA         0x0010E290u  /* thiscall on the table: (out, key's address) */
+#define LEVEL_OBJECT_BY_ID_VA   0x00109F70u  /* register: the id's address -> the object, or 0 */
+#define LEVEL_SESSION_VA        0x0025FCECu
+typedef struct { uint32_t id, unknown_0x04; } CountedThing;
+typedef struct { int32_t mask; uint32_t things, slots; int32_t used; } CountedTable;   /* CountedThing[]; 0 = in use */
+typedef struct {
+    LevelKeeper  keeper;
+    uint8_t      unknown_0x64[4];
+    CountedTable counted;        /* +0x68 */
+} LevelClock;
+_Static_assert(offsetof(LevelClock, counted) == 0x68, "LevelClock layout");
+typedef struct { uint8_t unknown_0x00[0x38]; uint32_t players; } LevelSession;                  /* +0x38 */
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t player; } LevelPlayers;                   /* +0x30 */
+typedef struct { uint8_t unknown_0x00[0xBC]; uint32_t vtable; } LevelPlayer;                    /* +0xBC */
+typedef struct { uint8_t unknown_0x00[0x4C]; uint32_t faster; } LevelPlayerVtable;              /* +0x4C  () -> ST0 */
+_Static_assert(offsetof(LevelPlayer, vtable) == 0xBC, "LevelPlayer layout");
+_Static_assert(offsetof(LevelPlayerVtable, faster) == 0x4C, "LevelPlayerVtable layout");
+typedef struct { uint32_t id, found; } CountedFrame;
+
+static void counted_drop_gone(uint32_t table_va, uint32_t frame)
+{
+    const CountedTable *table = GUEST(const CountedTable, table_va);
+    const uint32_t id_va = frame + (uint32_t)offsetof(CountedFrame, id);
+    const uint32_t find[2] = { frame + (uint32_t)offsetof(CountedFrame, found), id_va };
+    for (int32_t i = 0; i < table->mask + 1; i++) {
+        if (GUEST(const uint32_t, table->slots)[i] != 0)
+            continue;
+        GUEST(CountedFrame, frame)->id = GUEST(const CountedThing, table->things)[i].id;
+        if (guest_call(LEVEL_OBJECT_BY_ID_VA, id_va, 0, 0, NULL))
+            continue;
+        guest_thiscall(COUNTED_FIND_VA, table_va, 2, find);
+        const uint32_t slot = (uint32_t)((int32_t)(GUEST(const CountedFrame, frame)->found - table->things)
+                                         >> 3);              /* by the size of a CountedThing */
+        guest_thiscall(COUNTED_RELEASE_VA, table_va, 1, &slot);
+    }
+}
+
+static double level_time_faster(void)
+{
+    const uint32_t players = GUEST(const LevelSession, GUEST_U32(LEVEL_SESSION_VA))->players;
+    if (!players)
+        return *GUEST(const float, GAME_FLOAT_0_VA);
+    const uint32_t player = GUEST(const LevelPlayers, players)->player;
+    guest_thiscall(GUEST(const LevelPlayerVtable, GUEST(const LevelPlayer, player)->vtable)->faster,
+                   player + (uint32_t)offsetof(LevelPlayer, vtable), 0, NULL);
+    return guest_pop_st0();
+}
+
+/* a time kept as bits, run down; is it over? (a NaN is not) */
+static bool level_time_down(uint32_t *bits, double by)
+{
+    float time;
+    memcpy(&time, bits, sizeof time);
+    const double left = x87_sub(time, by);
+    time = (float)left;
+    memcpy(bits, &time, sizeof time);
+    return left <= *GUEST(const float, GAME_FLOAT_0_VA);
+}
+
+static void level_step(uint32_t clock_va, float dt, uint32_t frame)
+{
+    LevelKeeper *keeper = &GUEST(LevelClock, clock_va)->keeper;
+    const uint32_t table_va = clock_va + (uint32_t)offsetof(LevelClock, counted);
+    uint32_t level;
+    counted_drop_gone(table_va, frame);
+    const double faster = x87_add(level_time_faster(), *GUEST(const float, GAME_FLOAT_1_VA));
+    if (!level_time_down(&keeper->now_0x18, x87_mul(faster, dt))) {
+        if ((int32_t)keeper->done >= (int32_t)keeper->current.count && keeper->level < keeper->highest) {
+            level = (uint32_t)keeper->level + 1u;
+            guest_thiscall(LEVEL_SET_VA, clock_va, 1, &level);
+        }
+    } else if ((int32_t)keeper->done > 0) {
+        if (level_time_down(&keeper->now_0x20, dt)) {
+            keeper->done--;
+            keeper->now_0x20 = keeper->start_0x1C;
+        }
+    } else if (keeper->level > keeper->lowest) {
+        level = (uint32_t)keeper->level - 1u;
+        guest_thiscall(LEVEL_SET_VA, clock_va, 1, &level);
+    } else if (GUEST(const CountedTable, table_va)->used != 0) {
+        guest_thiscall(LEVEL_COUNTED_FORGET_VA, table_va, 0, NULL);
+    }
+}
+
+/* thiscall (dt), ret 4; two locals and three saved registers; no result is read */
+void timing_glue_level_step(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 20u;
+    level_step(g_ecx, *GUEST(const float, entry + 4u), entry - 8u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the player's own method (+0x4C) and the releases have no common bound */
+int timing_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x000598E0: step a store that something of the player's draws on (its owner is at +0x00): it fills up again
+ * by itself some time after it was last used, and the HUD's dial follows it.
+ *     part = value / whole
+ * When the part has come half over where the dial stood, the dial goes to its whole number below, and when
+ * it has gone half under, to the whole number above; each new number starts a clip of the owner's and puts
+ * that clip's channels at the number less 20. x87, rounded. */
+#define STORE_OWNER_BUSY_VA    0x000596A0u   /* thiscall on the store: (dt) */
+#define STORE_GROW_VA          0x0009D320u   /* thiscall on its Grower: (dt) */
+#define STORE_FLOOR_VA         0x000D41E0u   /* stdcall (float) -> ST0 */
+#define STORE_CEIL_VA          0x000D41C0u
+#define STORE_RETARGET_NOW_VA  0x0010BEB0u   /* thiscall on the owner's targets: (clip, value, 0, 0) */
+#define STORE_BIAS_VA          0x0010BF40u   /* thiscall on the owner's targets: (clip, value, 0) */
+#define STORE_OWNER_RETARGET_VA 0x000594A0u  /* thiscall on the owner: (clip, value) */
+#define STORE_NUMBER_BIAS_VA   0x00234318u   /* 20.0f */
+#define CLIP_DIAL_UP           0xF280DA79u
+#define CLIP_DIAL_DOWN         0x89EDBF7Du
+enum { STORE_WAITS = 2 };                    /* flag: it does not grow until `wait` is over */
+typedef struct {
+    uint32_t owner;              /* +0x00  StoreOwner */
+    float    whole;              /* +0x04  with the next four, a Grower */
+    float    rate;               /* +0x08 */
+    float    value;              /* +0x0C */
+    float    limit;              /* +0x10 */
+    uint32_t flags;              /* +0x14  held while it is not 0 */
+    uint8_t  is_on;              /* +0x18 */
+    uint8_t  unknown_0x19[0x0F];
+    float    before_growing;     /* +0x28  time left */
+    uint32_t unknown_0x2C;
+    float    rate_most;          /* +0x30 */
+    float    rate_rise;          /* +0x34  per second */
+    float    pause;              /* +0x38 */
+    float    dial_number;        /* +0x3C */
+    float    dial_part;          /* +0x40 */
+    float    wait;               /* +0x44 */
+} PowerStore;
+_Static_assert(offsetof(PowerStore, whole) + offsetof(Grower, hold) == offsetof(PowerStore, flags), "PowerStore layout");
+_Static_assert(offsetof(PowerStore, before_growing) == 0x28, "PowerStore layout");
+_Static_assert(offsetof(PowerStore, wait) == 0x44, "PowerStore layout");
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x004[0x18];
+    uint32_t config;             /* +0x01C  StoreConfig */
+    uint8_t  unknown_0x020[0x0C];
+    uint32_t targets;            /* +0x02C  the eased targets of its clips */
+    uint8_t  unknown_0x030[0x2CC];
+    uint32_t busy;               /* +0x2FC */
+} StoreOwner;
+_Static_assert(offsetof(StoreOwner, targets) == 0x2C, "StoreOwner layout");
+_Static_assert(offsetof(StoreOwner, busy) == 0x2FC, "StoreOwner layout");
+typedef struct {
+    uint8_t  unknown_0x000[0x1A4];
+    float    busy_rate;          /* +0x1A4 */
+    uint8_t  unknown_0x1A8[8];
+    uint32_t up_value;           /* +0x1B0  a float, passed on as bits */
+    float    down_empty;         /* +0x1B4 */
+    float    down_part;          /* +0x1B8 */
+    float    down_full;          /* +0x1BC */
+} StoreConfig;
+_Static_assert(offsetof(StoreConfig, busy_rate) == 0x1A4, "StoreConfig layout");
+_Static_assert(offsetof(StoreConfig, up_value) == 0x1B0, "StoreConfig layout");
+typedef struct { uint8_t unknown_0x000[0x140]; uint32_t start_clip; } StoreOwnerVtable;  /* +0x140 (clip, 0, 0, 0, 1) -> al */
+_Static_assert(offsetof(StoreOwnerVtable, start_clip) == 0x140, "StoreOwnerVtable layout");
+
+static uint32_t store_float_bits(float f) { uint32_t u; memcpy(&u, &f, sizeof u); return u; }
+static double store_whole_number(uint32_t rounding, float part)
+{
+    const uint32_t bits = store_float_bits(part);
+    guest_thiscall(rounding, 0, 1, &bits);
+    return guest_pop_st0();
+}
+static const StoreConfig *store_config(uint32_t owner) { return GUEST(const StoreConfig, GUEST(const StoreOwner, owner)->config); }
+
+/* may it grow now? The rate it grows at is set. */
+static bool store_may_grow(PowerStore *store, float dt)
+{
+    const float zero = *GUEST(const float, GAME_FLOAT_0_VA);
+    if (GUEST(const StoreOwner, store->owner)->busy) {
+        store->rate = store_config(store->owner)->busy_rate;
+        return true;
+    }
+    double left = x87_sub(store->before_growing, dt);
+    if (!(zero < left))
+        left = zero;
+    store->before_growing = (float)left;
+    if (!(left <= zero))
+        return false;
+    if (store->rate < store->rate_most)
+        store->rate = (float)x87_add(x87_mul(dt, store->rate_rise), store->rate);
+    return true;
+}
+
+/* the dial's clip for a new number; was it started? */
+static bool store_start_clip(uint32_t owner, uint32_t clip)
+{
+    const uint32_t arguments[5] = { clip, 0, 0, 0, 1 };
+    return (uint8_t)guest_thiscall(GUEST(const StoreOwnerVtable, GUEST(const StoreOwner, owner)->vtable)->start_clip,
+                                   owner, 5, arguments) != 0;
+}
+static void store_bias_clip(const PowerStore *store, uint32_t clip, float number)
+{
+    const float value = (float)x87_sub(number, *GUEST(const float, STORE_NUMBER_BIAS_VA));
+    const uint32_t arguments[3] = { clip, store_float_bits(value), 0 };
+    guest_thiscall(STORE_BIAS_VA, store->owner + (uint32_t)offsetof(StoreOwner, targets), 3, arguments);
+}
+
+static void store_dial_up(PowerStore *store, float number)
+{
+    store->dial_number = number;
+    if (!store_start_clip(store->owner, CLIP_DIAL_UP))
+        return;
+    const uint32_t owner = store->owner;
+    const uint32_t arguments[4] = { CLIP_DIAL_UP, store_config(owner)->up_value, 0, 0 };
+    guest_thiscall(STORE_RETARGET_NOW_VA, owner + (uint32_t)offsetof(StoreOwner, targets), 4, arguments);
+    store_bias_clip(store, CLIP_DIAL_UP, number);
+}
+
+/* down, the clip's value falls with the part:  empty + part / down_part * (full - empty), empty above it (kept) */
+static void store_dial_down(PowerStore *store, float number, float part)
+{
+    store->dial_number = number;
+    if (!store_start_clip(store->owner, CLIP_DIAL_DOWN))
+        return;
+    const uint32_t owner = store->owner;
+    const StoreConfig *config = store_config(owner);
+    float value = config->down_empty;
+    if (!(part > config->down_part))
+        value = (float)x87_add(x87_mul(x87_div(part, config->down_part), x87_sub(config->down_full, config->down_empty)),
+                               config->down_empty);
+    const uint32_t arguments[2] = { CLIP_DIAL_DOWN, store_float_bits(value) };
+    guest_thiscall(STORE_OWNER_RETARGET_VA, owner, 2, arguments);
+    store_bias_clip(store, CLIP_DIAL_DOWN, number);
+}
+
+/* `dt_slot` is the argument's place: the part, and then the number below it, are kept there */
+static void power_store_step(uint32_t store_va, float *dt_slot)
+{
+    PowerStore *store = GUEST(PowerStore, store_va);
+    const float half = *GUEST(const float, GAME_FLOAT_HALF_VA), dt = *dt_slot;
+    const uint32_t dt_bits = store_float_bits(dt);
+    if (GUEST(const StoreOwner, store->owner)->busy && !store->flags) {
+        store->before_growing = store->pause;
+        guest_thiscall(STORE_OWNER_BUSY_VA, store_va, 1, &dt_bits);
+    }
+    if (store->is_on) {
+        if (store->flags & STORE_WAITS) {
+            const double left = x87_sub(store->wait, dt);
+            store->wait = (float)left;
+            if (left <= *GUEST(const float, GAME_FLOAT_0_VA)) {
+                store->wait = 0.0f;
+                store->flags &= ~(uint32_t)STORE_WAITS;
+            }
+        }
+        if (store_may_grow(store, dt))
+            guest_thiscall(STORE_GROW_VA, store_va + (uint32_t)offsetof(PowerStore, whole), 1, &dt_bits);
+    }
+    const double part = x87_div(store->value, store->whole);
+    const float part_kept = (float)part;
+    *dt_slot = part_kept;
+    if (part > x87_add(store->dial_part, half)) {
+        store->dial_part = (float)part;
+        const double number = store_whole_number(STORE_FLOOR_VA, part_kept);
+        *dt_slot = (float)number;
+        if (store->dial_number != number)
+            store_dial_up(store, (float)number);
+    } else if (part < x87_sub(store->dial_part, half)) {
+        store->dial_part = (float)part;
+        const double number = store_whole_number(STORE_CEIL_VA, part_kept);
+        if (store->dial_number != number)
+            store_dial_down(store, (float)number, part_kept);
+    }
+}
+
+/* thiscall (dt), ret 4; two locals and two saved registers; 0x0007FC30 reads no result */
+void timing_glue_power_store_step(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    power_store_step(g_ecx, GUEST(float, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000D8300: read the game's clock: how many milliseconds have passed since it was read last. */
+#define CLOCK_NOW_VA 0x000D83E0u                 /* (): milliseconds, from the processor's counter */
+typedef struct {
+    uint8_t  unknown_0x00[0x24];
+    uint32_t last_read;          /* +0x24 */
+    uint32_t passed;             /* +0x28  what clock_milliseconds (objects.c) gives out */
+} ReadClock;
+_Static_assert(offsetof(ReadClock, last_read) == 0x24, "ReadClock layout");
+_Static_assert(offsetof(ReadClock, passed) == offsetof(GameClock, milliseconds), "ReadClock layout");
+
+static void game_clock_read(void)
+{
+    const uint32_t now = guest_call(CLOCK_NOW_VA, 0, 0, 0, NULL);
+    ReadClock *clock = GUEST(ReadClock, GUEST_U32(GAME_CLOCK_VA));
+    clock->passed = now - clock->last_read;
+    clock->last_read = now;
+}
+
+/* no arguments; plain ret; one saved register; 0x000DAC40 reads no result. The clock goes on between two
+ * runs: timing_writes_decline. */
+void timing_glue_game_clock_read(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    game_clock_read();
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000FBC00: have a part of the front end wait so many milliseconds; 0x000FBC30: whether that time is over, which
+ * is said once. */
+typedef struct { uint8_t unknown_0x00[0x58]; uint32_t ends; } WaitingPart;            /* +0x58  0: not waiting */
+_Static_assert(offsetof(WaitingPart, ends) == 0x58, "WaitingPart layout");
+
+static void part_wait(uint32_t self, uint32_t milliseconds)
+{
+    GUEST(WaitingPart, self)->ends = guest_call(CLOCK_NOW_VA, 0, 0, 0, NULL) + milliseconds;
+}
+
+static bool part_wait_over(uint32_t self)
+{
+    WaitingPart *part = GUEST(WaitingPart, self);
+    if (!part->ends || part->ends >= guest_call(CLOCK_NOW_VA, 0, 0, 0, NULL))
+        return false;
+    part->ends = 0;
+    return true;
+}
+
+/* thiscall (milliseconds); ret 4; one saved register; no caller reads a result. The clock goes on between two
+ * runs: timing_writes_decline. */
+void timing_glue_part_wait(void)
+{
+    const uint32_t entry = g_esp, milliseconds = guest_arg(0);
+    g_esp = entry - 4u;
+    part_wait(g_ecx, milliseconds);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* thiscall; plain ret; al; one saved register. Two runs can only differ in the millisecond in which it ends. */
+void timing_glue_part_wait_over(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = part_wait_over(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int timing_writes_part_wait_over(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(WaitingPart, ends), (uint32_t)sizeof(uint32_t));
 }

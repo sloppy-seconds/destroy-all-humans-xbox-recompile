@@ -255,6 +255,25 @@ void vertex_glue_drawable_step(void)
     guest_return(4);
 }
 
+/* 0x000AA860 (slot +0x18 of the vtable 0x0022AF08): only the fading in of a drawable's step: one that is not
+ * drawn this frame still fades in. */
+static void drawable_fade_step(SteppedDrawable *d, float *dt)
+{
+    if (d->object && (d->flags & DRAWABLE_FADING_IN))
+        drawable_fade_in(d, dt);
+}
+
+/* thiscall (dt), whose slot is left with the raised opacity; ret 4; one saved register; no result. The object
+ * is of many classes: objects_writes_decline. */
+void vertex_glue_drawable_fade_step(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    drawable_fade_step(GUEST(SteppedDrawable, g_ecx), GUEST(float, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* What the object's classes do with an opacity (0x0010A060, 0x00016E30, 0x0007E2A0) is not
  * bounded: always declined, checked against a recording instead (DAH_READABLE=trace). */
 int vertex_writes_drawable_step(GuestRange *out, int max)
@@ -378,6 +397,61 @@ int vertex_writes_construct_22ae78(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, sizeof(Object22AE78));
 }
 
+/* 0x000AA740: construct a drawable (vtable 0x0022AF08) of a named resource: the base above from the last five
+ * arguments, then the first and third arguments, the resource, no object yet, and an empty format block. */
+#define DRAWABLE_BASE_CONSTRUCT_VA 0x000AA610u   /* thiscall: construct_22ae78 */
+#define DRAWABLE_RESOURCE_VA       0x001105F0u   /* thiscall (name) -> the resource of one of four types, or 0 */
+#define DRAWABLE_FORMAT_INIT_VA    0x0010D940u   /* thiscall: init_sentinel_pair */
+#define DRAWABLE_WORLD_VA          0x00286768u
+#define DRAWABLE_VTABLE            0x0022AF08u
+typedef struct {
+    Object22AE78 base;
+    uint32_t     field_0x3C;     /* +0x3C  the first argument */
+    uint32_t     object;         /* +0x40  what it is attached to, 0 at first */
+    uint32_t     resource;       /* +0x44 */
+    uint32_t     field_0x48;     /* +0x48  the third argument */
+    uint32_t     format[2];      /* +0x4C  a FormatBlock */
+} ResourceDrawable;
+_Static_assert(offsetof(ResourceDrawable, resource) == 0x44, "ResourceDrawable layout");
+_Static_assert(offsetof(ResourceDrawable, format) == 0x4C, "ResourceDrawable layout");
+typedef struct {
+    uint32_t field_0x3C, resource_name, field_0x48;
+    uint32_t base[5];            /* id, vector, quad, field, flags */
+} ResourceDrawableArguments;
+typedef struct { uint8_t unknown_0x00[0x3050]; uint32_t resources; } DrawableWorld;      /* +0x3050 */
+_Static_assert(offsetof(DrawableWorld, resources) == 0x3050, "DrawableWorld layout");
+
+static uint32_t resource_drawable_construct(uint32_t drawable_va, const ResourceDrawableArguments *with)
+{
+    ResourceDrawable *drawable = GUEST(ResourceDrawable, drawable_va);
+    const uint32_t resources = GUEST(const DrawableWorld, GUEST_U32(DRAWABLE_WORLD_VA))->resources;
+    const uint32_t resource = guest_thiscall(DRAWABLE_RESOURCE_VA, resources, 1, &with->resource_name);
+    guest_thiscall(DRAWABLE_BASE_CONSTRUCT_VA, drawable_va, 5, with->base);
+    drawable->field_0x3C = with->field_0x3C;
+    drawable->object = 0;
+    drawable->resource = resource;
+    drawable->field_0x48 = with->field_0x48;
+    guest_thiscall(DRAWABLE_FORMAT_INIT_VA, drawable_va + (uint32_t)offsetof(ResourceDrawable, format), 0, NULL);
+    drawable->base.vtable = DRAWABLE_VTABLE;
+    return drawable_va;
+}
+
+/* thiscall, eight arguments; ret 0x20; two saved registers; the object */
+void vertex_glue_resource_drawable_construct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = resource_drawable_construct(g_ecx, GUEST(const ResourceDrawableArguments, entry + 4u));
+    g_esp = entry;
+    guest_return(32);
+}
+
+/* the object; looking the resource up writes nothing */
+int vertex_writes_resource_drawable_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(ResourceDrawable));
+}
+
 /* 0x000A9D80: set the four fixed-point values of the same kind of object (the four floats
  * of a quad, each scaled by 32768 and converted, the low half stored). Returns the last
  * conversion, whole (what the original leaves in its result register). */
@@ -404,6 +478,49 @@ int vertex_writes_object_22ae78_set_fixed(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Object22AE78, fixed), sizeof(uint16_t[4]));
 }
 
+/* 0x0010DC10: the end of the first seven parts of a vertex, or 0 unless the format has part 7. */
+static uint32_t vertex_part_end3(const VertexFormat *f)
+{
+    return (f->flags & 0x80u) ? f->base + vertex_parts_size(f->flags, 7) : 0u;
+}
+
+void vertex_glue_vertex_part_end3(void)
+{
+    g_eax = vertex_part_end3(GUEST(VertexFormat, g_ecx));
+    guest_return(0);
+}
+
+/* 0x0010DD70: store a 20-byte value as part 6 of a vertex, which starts where vertex_part_end2 says; nothing
+ * when the format has no part 6. The original looks at the value's second word and copies the other three
+ * words one way for 2 and another way for anything else, with the same outcome. */
+typedef struct { uint32_t word[5]; } VertexPart20;
+_Static_assert(sizeof(VertexPart20) == 0x14, "VertexPart20 size");
+
+static void vertex_part6_store(const VertexFormat *f, const VertexPart20 *value)
+{
+    if (!(f->flags & 0x40u))
+        return;
+    VertexPart20 *part = GUEST(VertexPart20, vertex_part_end2(f));
+    for (int i = 0; i < 5; i++)
+        part->word[i] = value->word[i];
+}
+
+/* thiscall (value by address); ret 4; the callers read no result */
+void vertex_glue_vertex_part6_store(void)
+{
+    vertex_part6_store(GUEST(const VertexFormat, g_ecx), GUEST(const VertexPart20, guest_arg(0)));
+    guest_return(4);
+}
+
+/* the part, or for a format without it the format itself, which stays as it is */
+int vertex_writes_vertex_part6_store(GuestRange *out, int max)
+{
+    const uint32_t part = vertex_part_end2(GUEST(const VertexFormat, g_ecx));
+    if (!part)
+        return add_write_range(out, max, 0, g_ecx, sizeof(VertexFormat));
+    return add_write_range(out, max, 0, part, sizeof(VertexPart20));
+}
+
 /* 0x0010DCA0: the address just past this buffer's vertex parts (its base at +4 plus
  * vertex_size, 0x0010DAC0) when the format flag's bit 0x400 is set; else zero. */
 #define VERTEX_SIZE_VA 0x0010DAC0u
@@ -423,3 +540,104 @@ void vertex_glue_vertex_sized_total(void)
     g_eax = vertex_sized_total(g_ecx);
     guest_return(0);
 }
+
+/* 0x000AAB60: a drawable that follows an object (+0x40) takes from it, before it is drawn, what the object may change: its place and turn, how solid it is,
+ * and, for a character, a word and a tagged value of its state and whether something of it is switched off. Which of these the drawable has vertex
+ * data for the bits of its format say. */
+#define FOLLOWED_TURN_SET_VA   0x000A9D80u   /* thiscall (quaternion): object_22ae78_set_fixed */
+#define FORMAT_OPACITY_SET_VA  0x0010DCC0u   /* thiscall on the format (float by address): format_set_one */
+#define FORMAT_STATE_SET_VA    0x0010DCF0u   /* thiscall on the format (FollowedState by address) */
+#define FORMAT_SWITCH_SET_VA   0x0010DEA0u   /* thiscall on the format (a byte) */
+#define FOLLOWED_STATE_VA      0x000112E0u   /* thiscall on the character () -> its state */
+#define FOLLOWED_VALUE_AT_VA   0x000112F0u   /* thiscall on the state's owner () -> where the value is */
+#define FOLLOWED_VALUE_INIT_VA 0x00041730u   /* thiscall () */
+#define FOLLOWED_VALUE_COPY_VA 0x0001E280u   /* thiscall (from) */
+#define FOLLOWED_VALUE_DROP_VA 0x00029B30u   /* thiscall (): does nothing */
+#define FOLLOWED_IS_PLAIN_VA   0x00015320u   /* thiscall on the character (); al */
+#define KIND_FOLLOWED_CHARACTER 0xB405C7B6u
+#define KIND_FOLLOWED_SWITCHED  0x5A5313A0u
+enum { FORMAT_OPACITY = 0x04, FORMAT_PLACE = 0x10, FORMAT_STATE = 0x20, FORMAT_SWITCH = 0x200 };
+enum { FOLLOWER_WAITS = 0x800 };
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t flags;              /* +0x08 */
+    uint32_t unknown_0x0C;
+    uint32_t position[3];        /* +0x10 */
+    uint8_t  unknown_0x1C[0x24];
+    uint32_t followed;           /* +0x40  FollowedObject *, may be 0 */
+    uint8_t  unknown_0x44[8];
+    uint32_t format;             /* +0x4C  the first word of the format, FORMAT_... */
+} FollowingDrawable;
+_Static_assert(offsetof(FollowingDrawable, followed) == 0x40 && offsetof(FollowingDrawable, format) == 0x4C, "FollowingDrawable layout");
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0x14]; uint32_t place_vtable; } FollowedObject;    /* +0x18 */
+typedef struct { uint32_t position, turn; } FollowedPlaceVtable;                                          /* both () -> address */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t is_kind; uint8_t unknown_0x20[0x30]; uint32_t opacity; } FollowedVtable;   /* +0x1C, +0x50 */
+_Static_assert(offsetof(FollowedVtable, opacity) == 0x50, "FollowedVtable layout");
+typedef struct { uint32_t unknown_0x00, value_owner, word; } FollowedBehaviour;                           /* +0x04, +0x08 */
+typedef struct { uint32_t word, value[4]; } FollowedState;                                                /* value: a tagged one */
+typedef struct { float opacity; FollowedState state; } FollowingFrame;                                    /* the original's locals */
+_Static_assert(sizeof(FollowingFrame) == 0x18, "FollowingFrame size");
+
+static uint32_t followed_place_call(uint32_t followed, size_t method)
+{
+    const uint32_t place = followed + (uint32_t)offsetof(FollowedObject, place_vtable);
+    return guest_thiscall(GUEST_U32(GUEST_U32(place) + (uint32_t)method), place, 0, NULL);
+}
+
+static bool followed_is_kind(uint32_t followed, uint32_t kind)
+{
+    return (guest_thiscall(GUEST(const FollowedVtable, GUEST_U32(followed))->is_kind, followed, 1, &kind) & 0xFFu) != 0;
+}
+
+static void following_state_take(uint32_t format_va, uint32_t character, uint32_t frame_va)
+{
+    const uint32_t state = frame_va + (uint32_t)offsetof(FollowingFrame, state), value = state + (uint32_t)offsetof(FollowedState, value);
+    guest_thiscall(FOLLOWED_VALUE_INIT_VA, value, 0, NULL);
+    GUEST(FollowedState, state)->word = GUEST(const FollowedBehaviour, guest_thiscall(FOLLOWED_STATE_VA, character, 0, NULL))->word;
+    const uint32_t owner = GUEST(const FollowedBehaviour, guest_thiscall(FOLLOWED_STATE_VA, character, 0, NULL))->value_owner;
+    const uint32_t from = guest_thiscall(FOLLOWED_VALUE_AT_VA, owner, 0, NULL);
+    guest_thiscall(FOLLOWED_VALUE_COPY_VA, value, 1, &from);
+    guest_thiscall(FORMAT_STATE_SET_VA, format_va, 1, &state);
+    guest_thiscall(FOLLOWED_VALUE_DROP_VA, value, 0, NULL);
+}
+
+static void following_drawable_take(uint32_t self, uint32_t frame_va)
+{
+    FollowingDrawable *d = GUEST(FollowingDrawable, self);
+    const uint32_t format_va = self + (uint32_t)offsetof(FollowingDrawable, format);
+    if (d->format & FORMAT_PLACE) {
+        const uint32_t position = followed_place_call(d->followed, offsetof(FollowedPlaceVtable, position));
+        for (int i = 0; i < 3; i++)
+            d->position[i] = GUEST(const uint32_t, position)[i];
+        const uint32_t turn = followed_place_call(d->followed, offsetof(FollowedPlaceVtable, turn));
+        guest_thiscall(FOLLOWED_TURN_SET_VA, self, 1, &turn);
+    }
+    if (d->format & FORMAT_OPACITY) {
+        guest_thiscall(GUEST(const FollowedVtable, GUEST_U32(d->followed))->opacity, d->followed, 0, NULL);
+        GUEST(FollowingFrame, frame_va)->opacity = (float)guest_pop_st0();
+        guest_thiscall(FORMAT_OPACITY_SET_VA, format_va, 1, &frame_va);
+    }
+    const uint32_t followed = d->followed;
+    if (followed && followed_is_kind(followed, KIND_FOLLOWED_CHARACTER)) {
+        if (d->format & FORMAT_STATE)
+            following_state_take(format_va, followed, frame_va);
+        if ((d->format & FORMAT_SWITCH) && followed_is_kind(followed, KIND_FOLLOWED_SWITCHED)) {
+            const uint32_t is_off = (guest_thiscall(FOLLOWED_IS_PLAIN_VA, followed, 0, NULL) & 0xFFu) == 0;
+            guest_thiscall(FORMAT_SWITCH_SET_VA, format_va, 1, &is_off);
+        }
+    }
+    d->flags &= ~(uint32_t)FOLLOWER_WAITS;
+}
+
+/* thiscall, no arguments; 24 bytes of locals and three saved registers; its caller reads no result */
+void vertex_glue_following_drawable_take(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(FollowingFrame);
+    g_esp = entry - 0x24u;
+    following_drawable_take(g_ecx, frame);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* its getters are methods of any class, and the vertex data lies where the format says */
+int vertex_writes_following_drawable_take(GuestRange *out, int max) { (void)out; (void)max; return -1; }

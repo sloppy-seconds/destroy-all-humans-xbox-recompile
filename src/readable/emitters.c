@@ -511,6 +511,7 @@ int emitters_writes_particle_stream_count(GuestRange *out, int max)
 #define EFFECT_TURN_NORMALIZE_VA  0x000D5CC0u  /* thiscall in place */
 #define EFFECT_TRANSFORM_POINT_VA 0x000D68C0u  /* registers: out, v; (matrix) */
 #define EFFECT_INVERSE_RIGID_VA   0x000D69B0u  /* registers: out, matrix */
+#define EFFECT_ZERO_VEC3_VA       0x00278BECu  /* set at start-up */
 #define EFFECT_LEAST_VA           0x00236E40u  /* 1e-6f */
 #define EFFECT_NEARLY_LEVEL_VA    0x00226E38u  /* 0.01f */
 #define DRAG_BALL_CLASS_VA        0x00236EB0u  /* vtable: the pushing class that keeps a direction */
@@ -644,25 +645,39 @@ typedef struct {
     uint32_t emitter;            /* +0x010  ParticleEmitter * */
     uint32_t cloud;              /* +0x014  EffectCloud * */
     uint32_t def;                /* +0x018  EffectDef * */
-    uint8_t  unknown_0x01C[0x1C];
+    uint32_t unknown_0x01C;
+    uint32_t node;               /* +0x020  the scene node starts here: its class */
+    uint8_t  unknown_0x024[0x14];
     uint32_t node_model;         /* +0x038  EffectNodeModel * */
     uint8_t  unknown_0x03C[0x10];
     uint32_t node_flags;         /* +0x04C  EFFECT_NODE_... */
-    uint8_t  unknown_0x050[0x20];
+    uint8_t  unknown_0x050[0x10];
+    uint32_t orientation[4];     /* +0x060  a quaternion */
     float    world[4][4];        /* +0x070 */
     float    inverse_world[4][4];        /* +0x0B0 */
-    uint8_t  unknown_0x0F0[0x20];
+    uint8_t  unknown_0x0F0[0x0C];
+    uint32_t unknown_0x0FC;      /* +0x0FC  the scene the node is drawn in gives it */
+    uint8_t  unknown_0x100[0x10];
     uint32_t pushing;            /* +0x110  EffectPushing *, or 0 */
-    uint8_t  unknown_0x114[8];
+    uint32_t unknown_0x114;
+    int32_t  made;               /* +0x118  particles asked of the class since the last reset */
     uint32_t flags;              /* +0x11C  STREAM_... */
     float    share;              /* +0x120 */
-    uint8_t  unknown_0x124[0x0C];
+    uint32_t unknown_0x124[2];
+    uint8_t  stopped_0x12C;      /* +0x12C  both set when the particles are taken away at once */
+    uint8_t  stopped_0x12D;      /* +0x12D  cleared again when particles are made */
+    uint8_t  unknown_0x12E[2];
     int32_t  source_number;      /* +0x130  which of the emitter's places comes next */
 } EffectStream;
+_Static_assert(offsetof(EffectStream, node) == 0x020, "EffectStream layout");
 _Static_assert(offsetof(EffectStream, node_flags) == 0x04C, "EffectStream layout");
+_Static_assert(offsetof(EffectStream, orientation) == 0x060, "EffectStream layout");
 _Static_assert(offsetof(EffectStream, world) == 0x070, "EffectStream layout");
+_Static_assert(offsetof(EffectStream, unknown_0x0FC) == 0x0FC, "EffectStream layout");
 _Static_assert(offsetof(EffectStream, pushing) == 0x110, "EffectStream layout");
+_Static_assert(offsetof(EffectStream, made) == 0x118, "EffectStream layout");
 _Static_assert(offsetof(EffectStream, share) == 0x120, "EffectStream layout");
+_Static_assert(offsetof(EffectStream, stopped_0x12D) == 0x12D, "EffectStream layout");
 _Static_assert(offsetof(EffectStream, source_number) == 0x130, "EffectStream layout");
 
 /* Something that changes the particles' velocities (0x001173B0 makes the two classes there are). */
@@ -1409,4 +1424,1117 @@ int emitters_writes_quad_particles_make(GuestRange *out, int max)
     if (cloud->last >= 0)
         numbers.in[cloud->last] = 1;
     return particle_number_ranges(out, max, n, &numbers, pool->particles, sizeof(LiveParticle));
+}
+
+/* 0x000943E0: post a record at once for each name of a list that names a definition, placed at a source object,
+ * and free the list, which comes by value. A name of 0 ends it: the list is emptied first then. The time
+ * posted is the definition's whole period, as if it had just run out. */
+#define FN_FIND_DEF_VA    0x000954D0u        /* thiscall (name) -> EmitterDef, or 0 */
+#define FN_NAMES_ERASE_VA 0x00011C50u        /* thiscall (first, last) */
+#define FN_NAMES_FREE_VA  0x0006B710u        /* cdecl (block) */
+typedef struct { uint32_t count, capacity, names; } EmitterNames;                    /* +0x08  uint32_t[] */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t place_vtable;       /* +0x18  an interface: its slot 0 gives the address of a position */
+    uint8_t  unknown_0x1C[8];
+    int32_t  id;                 /* +0x24 */
+} EmitterSource;
+_Static_assert(offsetof(EmitterSource, place_vtable) == SOURCE_PLACE, "EmitterSource layout");
+_Static_assert(offsetof(EmitterSource, id) == SOURCE_ID, "EmitterSource layout");
+
+static void emitter_post_now(uint32_t source, uint32_t def, uint32_t record_va)
+{
+    const uint32_t place_va = source + (uint32_t)offsetof(EmitterSource, place_vtable);
+    EmitterRecord *r = GUEST(EmitterRecord, record_va);
+    const int32_t id = GUEST(const EmitterSource, source)->id;
+    const float period = GUEST(const EmitterDef, def)->period;
+    const uint32_t position = guest_thiscall(GUEST_U32(GUEST(const EmitterSource, source)->place_vtable), place_va, 0, NULL);
+    r->def = def;
+    memcpy(r->position, GUEST(const float, position), sizeof r->position);
+    r->elapsed = period;
+    r->source_id = id;
+    guest_thiscall(FN_QUEUE_POST_VA, GUEST_U32(EVENT_QUEUE_VA), 1, &record_va);
+}
+
+static void emitter_names_post(uint32_t source, uint32_t list_va, uint32_t record_va)
+{
+    const EmitterNames *list = GUEST(const EmitterNames, list_va);
+    const uint32_t names[2] = { list->names, list->names + list->count * (uint32_t)sizeof(uint32_t) };
+    for (uint32_t at = names[0]; at != names[1]; at += (uint32_t)sizeof(uint32_t)) {
+        const uint32_t name = GUEST_U32(at);
+        if (!name) {
+            guest_thiscall(FN_NAMES_ERASE_VA, list_va, 2, names);
+            break;
+        }
+        const uint32_t def = guest_thiscall(FN_FIND_DEF_VA, name, 0, NULL);
+        if (def)
+            emitter_post_now(source, def, record_va);
+    }
+    guest_thiscall(FN_NAMES_FREE_VA, 0, 1, &list->names);
+}
+
+/* thiscall (count, capacity, block), ret 0xC; the record is the last of 0x28 bytes of locals, above four saved
+ * registers. After the walk the original also closes an empty gap in the list, which does nothing. No caller reads a
+ * result. Every record posted is an allocation: emitters_writes_decline. */
+void emitters_glue_names_post(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x38u;
+    emitter_names_post(g_ecx, entry + 4u, entry - 0x18u);
+    g_esp = entry;
+    guest_return(12);
+}
+int emitters_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x00094270: post a record of one definition, when there is one: emitter_post_now again, as the game has it
+ * on its own (0x00094210, no readable version yet). */
+#define FN_POST_NOW_VA 0x00094210u           /* ecx = definition, edx = source */
+
+static void emitter_post_now_if_any(uint32_t def)
+{
+    if (def)
+        guest_thiscall(FN_POST_NOW_VA, def, 0, NULL);
+}
+
+/* fastcall-like: the definition in ecx, the source in edx, which goes on as it is; a tail jump; its caller reads no
+ * result. emitters_writes_decline. */
+void emitters_glue_post_now_if_any(void)
+{
+    emitter_post_now_if_any(g_ecx);
+    guest_return(0);
+}
+
+
+/* ---- new solid ones */
+
+#define TURN_BETWEEN_VA 0x000D5B00u              /* registers: out, from; (to, part of the way) */
+
+/* What the definition of a solid particle holds where a square's has its swaying. */
+typedef struct {
+    uint8_t      unknown_0x000[0x128];
+    ParticleTurn turn_from, turn_to;             /* +0x128  a new particle's turn is between these */
+    ParticleTurn turning_from, turning_to;       /* +0x148  and so is how it goes on turning */
+} SolidDef;
+_Static_assert(offsetof(SolidDef, turn_from) == 0x128, "SolidDef layout");
+_Static_assert(offsetof(SolidDef, turning_to) == 0x158, "SolidDef layout");
+
+typedef struct {
+    uint8_t      unknown_0x00[0x2C];
+    ParticleVec3 aimed;          /* +0x2C  as the angles give it */
+    ParticleVec3 direction;      /* +0x38  in the world */
+} SolidMakeFrame;
+_Static_assert(sizeof(SolidMakeFrame) == 0x44, "SolidMakeFrame layout");
+
+/* Which way it goes: a random direction about the definition's, turned with its source unless the
+ * definition says it is the world's (for squares the stream says so). */
+static void solid_particle_aim(const EffectStream *stream, uint32_t source_va, uint32_t frame_va)
+{
+    const EffectDef *def = GUEST(const EffectDef, stream->def);
+    SolidMakeFrame *f = GUEST(SolidMakeFrame, frame_va);
+    const uint32_t aimed_va = EFFECT_LOCAL(SolidMakeFrame, frame_va, aimed);
+    const uint32_t source_turn = source_va + (uint32_t)offsetof(Particle, turn);
+    uint32_t polar[3];
+
+    polar[0] = effect_float_bits(angle_within(def->yaw, def->yaw_spread));
+    polar[1] = effect_float_bits(angle_within(def->pitch, def->pitch_spread));
+    polar[2] = effect_float_bits(1.0f);
+    guest_thiscall(DIRECTION_VECTOR_VA, aimed_va, 3, polar);
+    if (def->flags & PARTICLES_IN_WORLD)
+        f->direction = f->aimed;
+    else
+        guest_call(ROTATE_BY_TURN_VA, EFFECT_LOCAL(SolidMakeFrame, frame_va, direction), aimed_va, 1, &source_turn);
+}
+
+/* How it looks: one random number says how far its turn and its turning are between the definition's
+ * two, and serves its scale. Its turn is then turned with its source. It does not glow yet. */
+static void solid_look_start(uint32_t look_va, uint32_t def_va, uint32_t source_va, float chance)
+{
+    SolidLook *look = GUEST(SolidLook, look_va);
+    const uint32_t part = effect_float_bits(chance), source_turn = source_va + (uint32_t)offsetof(Particle, turn);
+    const uint32_t turn[2] = { def_va + (uint32_t)offsetof(SolidDef, turn_to), part };
+    const uint32_t turning[2] = { def_va + (uint32_t)offsetof(SolidDef, turning_to), part };
+
+    guest_call(TURN_BETWEEN_VA, look_va, def_va + (uint32_t)offsetof(SolidDef, turn_from), 2, turn);
+    guest_call(TURN_PRODUCT_VA, look_va, look_va, 1, &source_turn);
+    guest_call(TURN_BETWEEN_VA, look_va + (uint32_t)offsetof(SolidLook, turning),
+               def_va + (uint32_t)offsetof(SolidDef, turning_from), 2, turning);
+    look->glow = *GUEST(const ParticleVec3, EFFECT_ZERO_VEC3_VA);
+    look->scale = effect_spread(chance, &GUEST(const EffectDef, def_va)->scale);
+}
+
+/* 0x0011E590 (slot +0x14 of the vtable 0x00236724): make up to `wanted` solid particles, one from
+ * each of the emitter's places in turn. The number to make is counted off as a float (kept); an
+ * emitter without places is not looked out for (kept). Returns what the original leaves in the
+ * wanted number's place: the number, or the definition once a particle was made. */
+static uint32_t solid_particles_make(uint32_t stream_va, uint32_t wanted, uint32_t particle_owner, uint32_t frame_va)
+{
+    EffectStream *stream = GUEST(EffectStream, stream_va);
+    const uint32_t def_va = stream->def;
+    const EffectPool *pool = GUEST(const EffectPool, GUEST_U32(SOLID_PARTICLES_GLOBAL_VA));
+    const int32_t count = (int32_t)guest_thiscall(STREAM_COUNT_VA, stream_va, 1, &wanted);
+    const float to_make = (float)count;
+    uint32_t left = (uint32_t)count;
+
+    if (count == 0)
+        return left;
+    ParticleEmitter *emitter = GUEST(ParticleEmitter, stream->emitter);
+    const int32_t sources = emitter->count;
+    quad_source_find(stream, emitter);
+    for (float made = 0.0f; made < to_make; made = (float)x87_add(made, 1.0)) {
+        const int32_t number = effect_particle_take(stream->cloud, particle_owner);
+        if (number == -1)
+            break;
+        const uint32_t particle_va = pool->particles + (uint32_t)number * (uint32_t)sizeof(LiveParticle);
+        const uint32_t look_va = pool->looks + (uint32_t)number * (uint32_t)sizeof(SolidLook);
+        solid_particle_aim(stream, emitter->current, frame_va);
+        const float chance = (float)particle_random();
+        quad_particle_send(stream, particle_va, emitter->current, EFFECT_LOCAL(SolidMakeFrame, frame_va, direction));
+        solid_look_start(look_va, def_va, emitter->current, chance);
+        quad_source_next(stream, emitter, sources);
+        left = stream->def;
+    }
+    return left;
+}
+
+/* thiscall (wanted, owner); ret 8; no result. The first argument's place is used as scratch. */
+void emitters_glue_solid_particles_make(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(SolidMakeFrame);
+    const uint32_t wanted = guest_arg(0), owner = guest_arg(1);
+    uint32_t left;
+    g_esp = frame;
+    left = solid_particles_make(g_ecx, wanted, owner, frame);
+    g_esp = entry;
+    GUEST_U32(entry + 4u) = left;
+    guest_return(8);
+}
+
+/* As for the squares: the first `wanted` free particles with their looks, the links of the one after
+ * them and of the cloud's last one, the generator, and the places in the lists. */
+int emitters_writes_solid_particles_make(GuestRange *out, int max)
+{
+    const EffectStream *stream = GUEST(const EffectStream, g_ecx);
+    const EffectCloud *cloud = GUEST(const EffectCloud, stream->cloud);
+    const EffectPool *pool = GUEST(const EffectPool, cloud->pool);
+    ParticleNumbers numbers = { { 0 } };
+    int16_t number = pool->free;
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(EffectStream, share),
+                        (uint32_t)(sizeof(EffectStream) - offsetof(EffectStream, share)));
+    n = add_write_range(out, max, n, stream->emitter + (uint32_t)offsetof(ParticleEmitter, current), sizeof(uint32_t));
+    n = add_write_range(out, max, n, stream->cloud + (uint32_t)offsetof(EffectCloud, first), 8);
+    n = add_write_range(out, max, n, cloud->pool + (uint32_t)offsetof(EffectPool, free_count), 2 * sizeof(int16_t));
+    n = add_write_range(out, max, n, PARTICLE_RNG_VA, sizeof(uint32_t));
+    particle_list_numbers(pool, &number, (int32_t)guest_arg(0), &numbers);
+    n = particle_number_ranges(out, max, n, &numbers, pool->looks, sizeof(SolidLook));
+    if (number >= 0)
+        numbers.in[number] = 1;
+    if (cloud->last >= 0)
+        numbers.in[cloud->last] = 1;
+    return particle_number_ranges(out, max, n, &numbers, pool->particles, sizeof(LiveParticle));
+}
+
+/* ---- starting and stopping a stream */
+
+#define EFFECT_NODE_PLACE_VA       0x000E2AB0u   /* thiscall (): into the cells of the world it touches */
+#define EFFECT_NODE_TAKE_OUT_VA    0x000E2800u   /* thiscall (): out of them again */
+#define EFFECT_CLOUD_EMPTY_VA      0x000E7B80u   /* thiscall (): all its particles back to the pool */
+enum { EFFECT_NODE_HIDDEN = 0x20 };
+enum {
+    STREAM_KINDS = 7,                            /* three bits, one of which says how it runs */
+    STREAM_REPLACES_LAST = 0x1000,               /* a full cloud gives up particles for new ones */
+    STREAM_TAKE_AWAY = 0x40000000,               /* the particles go at once */
+};
+#define STREAM_ENDED 0x80000000u
+
+typedef struct {
+    uint32_t unknown_0x00[3];
+    uint32_t reset;              /* +0x0C  () */
+    uint32_t unknown_0x10;
+    uint32_t make;               /* +0x14  (wanted, owner) */
+} EffectStreamClass;
+_Static_assert(offsetof(EffectStreamClass, reset) == 0x0C, "EffectStreamClass layout");
+_Static_assert(offsetof(EffectStreamClass, make) == 0x14, "EffectStreamClass layout");
+
+static uint32_t effect_node_va(uint32_t stream_va) { return stream_va + (uint32_t)offsetof(EffectStream, node); }
+
+/* The stream shows again: neither ended nor hidden, and its node back in the world. */
+static void effect_stream_show(uint32_t stream_va)
+{
+    EffectStream *stream = GUEST(EffectStream, stream_va);
+    stream->flags &= ~STREAM_ENDED;
+    stream->node_flags &= ~(uint32_t)EFFECT_NODE_HIDDEN;
+    guest_thiscall(EFFECT_NODE_PLACE_VA, effect_node_va(stream_va), 0, NULL);
+}
+
+static void effect_stream_reset(uint32_t stream_va)
+{
+    guest_thiscall(GUEST(const EffectStreamClass, GUEST(const EffectStream, stream_va)->vtable)->reset, stream_va, 0, NULL);
+}
+
+/* Give back the particle at the end of the cloud's list, `over` times. */
+static void effect_cloud_drop_last(const EffectStream *stream, int32_t over)
+{
+    for (; over > 0; over--) {
+        const uint32_t cloud_va = stream->cloud;
+        effect_particle_end(cloud_va, GUEST(const EffectCloud, cloud_va)->last);
+    }
+}
+
+/* 0x0011F040: have a stream make particles, `wanted` of them but no more than its definition allows
+ * at a time. When the cloud has not the room, the last ones make way if the stream is of that sort;
+ * otherwise there are as many as fit, and with no room at all nothing is made. */
+static void effect_stream_make(uint32_t stream_va, int32_t wanted, uint32_t owner)
+{
+    EffectStream *stream = GUEST(EffectStream, stream_va);
+    stream->stopped_0x12D = 0;
+    effect_stream_show(stream_va);
+
+    const int32_t most = GUEST(const EffectDef, stream->def)->count;
+    const int32_t room = most - GUEST(const EffectCloud, stream->cloud)->alive;
+    if (wanted > most)
+        wanted = most;
+    if (wanted > room) {
+        if (stream->flags & STREAM_REPLACES_LAST) {
+            effect_cloud_drop_last(stream, wanted - room);
+        } else {
+            if (room <= 0)
+                return;
+            wanted = room;
+        }
+    }
+    const uint32_t arguments[2] = { (uint32_t)wanted, owner };
+    stream->made += wanted;
+    guest_thiscall(GUEST(const EffectStreamClass, stream->vtable)->make, stream_va, 2, arguments);
+}
+
+/* thiscall (wanted, owner); ret 8; no caller reads a result. The class's own routine makes them:
+ * emitters_writes_decline. */
+void emitters_glue_effect_stream_make(void)
+{
+    const uint32_t entry = g_esp, owner = guest_arg(1);
+    const int32_t wanted = (int32_t)guest_arg(0);
+    g_esp = entry - 12u;
+    effect_stream_make(g_ecx, wanted, owner);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x0011F3F0: set or clear flags of a stream. Setting one of the three kinds replaces the kind it had,
+ * starts it again and shows it; STREAM_TAKE_AWAY starts it again, gives all its particles back and
+ * hides it. A kind is never cleared: asked for that, nothing happens at all. */
+static void effect_stream_flags_set(uint32_t stream_va, uint32_t flags, bool on)
+{
+    EffectStream *stream = GUEST(EffectStream, stream_va);
+    if (!on) {
+        if (flags & STREAM_KINDS)
+            return;
+        stream->flags &= ~flags;
+        if (flags & STREAM_TAKE_AWAY)
+            effect_stream_reset(stream_va);
+        return;
+    }
+    if (flags & STREAM_KINDS)
+        stream->flags &= ~(uint32_t)STREAM_KINDS;
+    stream->flags |= flags;
+    if (flags & STREAM_KINDS) {
+        effect_stream_reset(stream_va);
+        effect_stream_show(stream_va);
+    }
+    if (flags & STREAM_TAKE_AWAY) {
+        effect_stream_reset(stream_va);
+        const uint32_t cloud_va = stream->cloud;
+        stream->stopped_0x12D = 1;
+        stream->stopped_0x12C = 1;
+        guest_thiscall(EFFECT_CLOUD_EMPTY_VA, cloud_va, 0, NULL);
+        stream->node_flags |= EFFECT_NODE_HIDDEN;
+        guest_thiscall(EFFECT_NODE_TAKE_OUT_VA, effect_node_va(stream_va), 0, NULL);
+    }
+}
+
+/* thiscall (flags, on: a byte); ret 8; no caller reads a result. The node goes into and out of lists
+ * of any length: emitters_writes_decline. */
+void emitters_glue_effect_stream_flags_set(void)
+{
+    const uint32_t entry = g_esp, flags = guest_arg(0);
+    const bool on = (guest_arg(1) & 0xFFu) != 0;
+    g_esp = entry - 4u;
+    effect_stream_flags_set(g_ecx, flags, on);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x0011EDC0: the start of a stream's life: no emitter, cloud or description, a node that hangs from
+ * nothing and is not turned. The classes built on this one finish the job. The last field, which
+ * emitter's place comes next, is left as it was (kept). */
+#define EFFECT_STREAM_CLASS_VA    0x00236E24u
+#define EFFECT_NODE_CONSTRUCT_VA  0x000E2300u  /* thiscall () */
+#define EFFECT_NODE_UPDATE_VA     0x000E2630u  /* thiscall (): its place in the world, and its children's */
+#define EFFECT_NODE_MARK_UP_VA    0x000E27D0u  /* thiscall (marks): it and what it hangs from */
+#define EFFECT_NOT_TURNED_VA      0x002509CCu  /* a quaternion, set at start-up */
+#define EFFECT_GAME_WORLD_VA      0x00286768u
+enum { EFFECT_NODE_MARK = 2, EFFECT_NODE_FLAG_0x10000 = 0x10000 };
+typedef struct { uint8_t unknown_0x0000[0x3050]; uint32_t subject; } EffectGameWorld;   /* +0x3050  a word: WorldSubject * */
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t scene; } WorldSubject;      /* +0x28 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t value_0x18; } SubjectScene;       /* +0x18 */
+_Static_assert(offsetof(EffectGameWorld, subject) == 0x3050, "EffectGameWorld layout");
+_Static_assert(offsetof(WorldSubject, scene) == 0x28, "WorldSubject layout");
+_Static_assert(offsetof(SubjectScene, value_0x18) == 0x18, "SubjectScene layout");
+
+static void effect_stream_construct(uint32_t stream_va)
+{
+    EffectStream *s = GUEST(EffectStream, stream_va);
+    const uint32_t node = effect_node_va(stream_va), mark = EFFECT_NODE_MARK;
+    s->vtable = EFFECT_STREAM_CLASS_VA;
+    s->emitter = s->cloud = s->def = 0;
+    guest_thiscall(EFFECT_NODE_CONSTRUCT_VA, node, 0, NULL);
+    s->pushing = s->unknown_0x114 = 0;
+    s->made = 0;
+    s->share = 1.0f;
+    s->unknown_0x124[0] = s->unknown_0x124[1] = 0;
+    s->stopped_0x12C = s->stopped_0x12D = 0;
+    guest_thiscall(EFFECT_NODE_UPDATE_VA, node, 0, NULL);
+    memcpy(s->orientation, GUEST(const uint32_t, EFFECT_NOT_TURNED_VA), sizeof s->orientation);
+    guest_thiscall(EFFECT_NODE_MARK_UP_VA, node, 1, &mark);
+    s->node_flags |= EFFECT_NODE_FLAG_0x10000;
+    const uint32_t subject = GUEST(const EffectGameWorld, GUEST_U32(EFFECT_GAME_WORLD_VA))->subject;
+    s->unknown_0x0FC = GUEST(const SubjectScene, GUEST(const WorldSubject, GUEST_U32(subject))->scene)->value_0x18;
+}
+
+/* thiscall, no arguments; three saved registers; the result is the stream */
+void emitters_glue_effect_stream_construct(void)
+{
+    const uint32_t entry = g_esp, stream = g_ecx;
+    g_esp = entry - 12u;
+    effect_stream_construct(stream);
+    g_esp = entry;
+    g_eax = stream;
+    guest_return(0);
+}
+
+/* the object: its node has no parent, children or attachments yet, so the node's routines stay in it */
+int emitters_writes_effect_stream_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, (uint32_t)offsetof(EffectStream, source_number));
+}
+
+
+/* 0x0011F220: how many particles a stream owes for the time gone by, and the making of them. Its definition gives
+ * so many in a period (a random part shorter each time); the part of a particle left over waits for the next
+ * step. */
+#define STREAM_MAKE_VA           0x0011F040u  /* thiscall (wanted, stream) */
+#define STREAM_PERIOD_LEAST_VA   0x00236E18u  /* 1e-6f */
+enum { STREAM_MAKES_WHEN_FULL = 0x1000 };     /* the last ones make way for the new */
+enum { STREAM_COUNT_IS_FOR_ALL = 0x20000 };   /* the number is for the whole emitter, not for each of its places */
+typedef struct { uint8_t unknown_0x000[0xDC]; EffectSpread period; } StreamPeriodDef;        /* +0x0DC  seconds */
+typedef struct { uint8_t unknown_0x000[0x114]; float owed; } StreamOwing;                    /* +0x114  particles */
+_Static_assert(offsetof(StreamPeriodDef, period) == 0xDC, "StreamPeriodDef layout");
+_Static_assert(offsetof(StreamOwing, owed) == 0x114, "StreamOwing layout");
+
+/* A period of next to nothing owes one lot a step, whatever the time and the number of places (kept). */
+static float stream_owed_after(const EffectStream *stream, float owed, int32_t count, double period, float seconds)
+{
+    if (period <= *GUEST(const float, STREAM_PERIOD_LEAST_VA))
+        return (float)x87_add(count, owed);
+    if (!(stream->flags & STREAM_COUNT_IS_FOR_ALL))
+        count = (int32_t)((uint32_t)GUEST(const ParticleEmitter, stream->emitter)->count * (uint32_t)count);
+    return (float)x87_add(x87_mul(x87_div(count, period), seconds), owed);
+}
+
+/* `*slot`: the step's seconds; the number to make takes its place */
+static void effect_stream_step(uint32_t stream_va, uint32_t *slot)
+{
+    const EffectStream *stream = GUEST(const EffectStream, stream_va);
+    StreamOwing *owing = GUEST(StreamOwing, stream_va);
+    const EffectSpread *spread = &GUEST(const StreamPeriodDef, stream->def)->period;
+    const double period = x87_mul(x87_sub(1.0, x87_mul(particle_random(), spread->spread)), spread->value);
+    const int32_t count = GUEST(const EffectDef, stream->def)->count;
+    const int32_t room = (int32_t)((uint32_t)count - (uint32_t)(int32_t)GUEST(const EffectCloud, stream->cloud)->alive);
+    float seconds;
+    uint32_t owed_bits;
+
+    memcpy(&seconds, slot, sizeof seconds);
+    owing->owed = stream_owed_after(stream, owing->owed, count, period, seconds);
+    if (owing->owed < 1.0f)
+        return;
+    memcpy(&owed_bits, &owing->owed, sizeof owed_bits);
+    *slot = guest_thiscall(CHOP_VA, owed_bits, 1, &owed_bits);
+    if (room > 0 || (stream->flags & STREAM_MAKES_WHEN_FULL)) {
+        const uint32_t args[2] = { *slot, stream_va };
+        owing->owed = (float)x87_sub(owing->owed, (int32_t)*slot);
+        guest_thiscall(STREAM_MAKE_VA, stream_va, 2, args);
+    }
+}
+
+/* thiscall (seconds), ret 4; a local and three saved registers; no caller reads a result. The making calls the
+ * stream's class: emitters_writes_decline. */
+void emitters_glue_effect_stream_step(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x10u;
+    effect_stream_step(g_ecx, GUEST(uint32_t, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0011F310: take away the particles one owner had made, or with no owner all there are. */
+#define EFFECT_POOL_END_OWNED_VA 0x0011F1C0u /* thiscall (owner, &first, &last, &alive) */
+static void effect_stream_end_owned(uint32_t stream_va, uint32_t owner)
+{
+    const uint32_t cloud_va = GUEST(const EffectStream, stream_va)->cloud;
+    if (!owner) {
+        guest_thiscall(EFFECT_CLOUD_EMPTY_VA, cloud_va, 0, NULL);
+        return;
+    }
+    const uint32_t args[4] = { owner, cloud_va + (uint32_t)offsetof(EffectCloud, first),
+                               cloud_va + (uint32_t)offsetof(EffectCloud, last),
+                               cloud_va + (uint32_t)offsetof(EffectCloud, alive) };
+    guest_thiscall(EFFECT_POOL_END_OWNED_VA, GUEST(const EffectCloud, cloud_va)->pool, 4, args);
+}
+
+/* thiscall (owner), ret 4; nothing saved; the caller reads no result. The particles go back into the pool's lists:
+ * emitters_writes_decline. */
+void emitters_glue_effect_stream_end_owned(void)
+{
+    const uint32_t entry = g_esp;
+    effect_stream_end_owned(g_ecx, guest_arg(0));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0011F4C0: a stream's step. It makes the particles that are due and moves those there are; when it is to make no more
+ * and the last one is gone, it is hidden and out of the world. */
+#define STREAM_STEP_MAKE_VA 0x0011F220u      /* thiscall (seconds): effect_stream_step above */
+#define STREAM_NO_TIME_VA   0x00225C20u      /* 0.0f */
+/* The three kinds (STREAM_KINDS): to make none; to make them always; to make as many as the definition counts, once. */
+enum { STREAM_MAKES_NONE = 1, STREAM_MAKES_ALWAYS = 2, STREAM_MAKES_ONCE = 4 };
+typedef struct { uint32_t unknown_0x00[6], move; } StreamMoveClass;                          /* +0x18  (seconds) */
+typedef struct { uint8_t unknown_0x000[0x124]; float saved_rate, saved; } StreamSaving;      /* +0x124 */
+_Static_assert(offsetof(StreamMoveClass, move) == 0x18, "StreamMoveClass layout");
+_Static_assert(offsetof(StreamSaving, saved) == 0x128, "StreamSaving layout");
+
+static void effect_stream_make_due(uint32_t stream_va, uint32_t flags, float seconds, uint32_t seconds_bits)
+{
+    EffectStream *stream = GUEST(EffectStream, stream_va);
+    if (!(flags & STREAM_MAKES_ALWAYS) && (stream->stopped_0x12C || !(flags & STREAM_MAKES_ONCE)))
+        return;
+    if ((flags & STREAM_MAKES_ONCE) && stream->made >= GUEST(const EffectDef, stream->def)->count)
+        stream->stopped_0x12C = 1;
+    else if (seconds > *GUEST(const float, STREAM_NO_TIME_VA))
+        guest_thiscall(STREAM_STEP_MAKE_VA, stream_va, 1, &seconds_bits);
+}
+
+static void effect_stream_advance(uint32_t stream_va, float seconds, uint32_t seconds_bits)
+{
+    EffectStream *stream = GUEST(EffectStream, stream_va);
+    StreamSaving *saving = GUEST(StreamSaving, stream_va);
+    const uint32_t flags = stream->flags;
+    if ((flags & STREAM_TAKE_AWAY) || stream->stopped_0x12D)
+        return;
+    saving->saved = (float)x87_add(x87_mul(x87_mul(saving->saved_rate, stream->share), seconds), saving->saved);
+    effect_stream_make_due(stream_va, flags, seconds, seconds_bits);
+    guest_thiscall(GUEST(const StreamMoveClass, stream->vtable)->move, stream_va, 1, &seconds_bits);
+    if (!(stream->flags & STREAM_MAKES_NONE) && !stream->stopped_0x12C)
+        return;
+    if (GUEST(const EffectCloud, stream->cloud)->alive != 0)
+        return;
+    stream->stopped_0x12D = 1;
+    stream->node_flags |= EFFECT_NODE_HIDDEN;
+    guest_thiscall(EFFECT_NODE_TAKE_OUT_VA, effect_node_va(stream_va), 0, NULL);
+}
+
+/* thiscall (seconds), ret 4; one saved register, and a second while the particles are made and moved; no caller reads a
+ * result. The stream's class moves the particles: emitters_writes_decline. */
+void emitters_glue_effect_stream_advance(void)
+{
+    const uint32_t entry = g_esp, seconds_bits = guest_arg(0);
+    float seconds;
+    memcpy(&seconds, &seconds_bits, sizeof seconds);
+    g_esp = entry - 8u;
+    effect_stream_advance(g_ecx, seconds, seconds_bits);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The emitter whose particles come out of a model's bones (vtable 0x00236E58): it has a bone for each. */
+#define BONE_EMITTER_VTABLE 0x00236E58u
+#define EMITTER_MAKE_VA     0x0011D260u      /* thiscall (): the constructor of all emitters */
+#define EMITTER_RESET_VA    0x0011CCD0u      /* thiscall (): sets the byte at +0x40 */
+typedef struct {
+    ParticleEmitter emitter;
+    uint8_t  reset;              /* +0x40 */
+    uint8_t  unknown_0x41[3];
+    uint32_t model;              /* +0x44  BoneModel *, or 0 */
+} BoneEmitter;
+typedef struct { uint8_t unknown_0x00[0x4C]; uint32_t bones; } BoneModel;                     /* +0x4C  ModelBone[] */
+typedef struct { uint8_t unknown_0x00[0x80]; ParticleVec3 place; uint8_t unknown_0x8C[0x64]; } ModelBone;  /* +0x80 */
+_Static_assert(sizeof(ParticleEmitter) == 0x40, "ParticleEmitter size");
+_Static_assert(offsetof(BoneEmitter, model) == 0x44, "BoneEmitter layout");
+_Static_assert(sizeof(BoneEmitter) == 0x48, "BoneEmitter size: the bones' numbers follow");
+_Static_assert(offsetof(BoneModel, bones) == 0x4C, "BoneModel layout");
+_Static_assert(sizeof(ModelBone) == 0xF0, "ModelBone size");
+
+/* 0x00120120: make one, with no model yet. */
+static uint32_t bone_emitter_construct(uint32_t emitter_va)
+{
+    guest_thiscall(EMITTER_MAKE_VA, emitter_va, 0, NULL);
+    GUEST(ParticleEmitter, emitter_va)->vtable = BONE_EMITTER_VTABLE;
+    GUEST(BoneEmitter, emitter_va)->model = 0;
+    return emitter_va;
+}
+
+/* thiscall, plain ret; eax = the object; one saved register */
+void emitters_glue_bone_emitter_construct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = bone_emitter_construct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int emitters_writes_bone_emitter_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(BoneEmitter));
+}
+
+/* 0x00120180 (slot +0x0C): let go of the model, and what every emitter does here. */
+static void bone_emitter_reset(uint32_t emitter_va)
+{
+    GUEST(BoneEmitter, emitter_va)->model = 0;
+    guest_thiscall(EMITTER_RESET_VA, emitter_va, 0, NULL);
+}
+
+/* thiscall, no arguments; ends in a jump to 0x0011CCD0 (plain ret); the caller reads no result */
+void emitters_glue_bone_emitter_reset(void)
+{
+    bone_emitter_reset(g_ecx);
+    guest_return(0);
+}
+
+int emitters_writes_bone_emitter_reset(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(BoneEmitter, reset),
+                           (uint32_t)(sizeof(BoneEmitter) - offsetof(BoneEmitter, reset)));
+}
+
+/* 0x001201C0 (slot +0x14): put each particle at its bone, taken through the owner's place and turn unless the shape
+ * is in the world, and give it the owner's turn. Particles past the emitter's count stay as they are, and the
+ * walk's place is left on the first of them. */
+static void bone_emitter_place(uint32_t emitter_va, uint32_t bone_place_va)
+{
+    ParticleEmitter *e = GUEST(ParticleEmitter, emitter_va);
+    const BoneEmitter *with_bones = GUEST(const BoneEmitter, emitter_va);
+    const int32_t *bone_of = GUEST(const int32_t, emitter_va + (uint32_t)sizeof(BoneEmitter));
+
+    if (!e->count || !with_bones->model)
+        return;
+    const ParticleShape *shape = GUEST(const ParticleShape, e->shape);
+    e->current = e->first;
+    for (int32_t i = 0; e->current && i < e->count; i++) {
+        const uint32_t particle_va = e->current;
+        const uint32_t place_va = particle_va + (uint32_t)offsetof(Particle, place);
+        const uint32_t bones = GUEST(const BoneModel, with_bones->model)->bones;
+        *GUEST(ParticleVec3, bone_place_va) = GUEST(const ModelBone, bones)[bone_of[i]].place;
+        if (shape->flags & PARTICLES_IN_WORLD) {
+            GUEST(Particle, particle_va)->place = *GUEST(const ParticleVec3, bone_place_va);
+        } else {
+            const uint32_t owner_turn = e->owner + (uint32_t)offsetof(ParticleOwner, turn);
+            guest_call(ROTATE_BY_TURN_VA, place_va, bone_place_va, 1, &owner_turn);
+            const uint32_t owner_place = e->owner + (uint32_t)offsetof(ParticleOwner, place);
+            guest_call(PARTICLE_VEC3_ADD_VA, place_va, place_va, 1, &owner_place);
+        }
+        GUEST(Particle, particle_va)->turn = GUEST(const ParticleOwner, e->owner)->turn;
+        e->current = GUEST(const Particle, e->current)->next;
+    }
+}
+
+/* thiscall, no arguments, plain ret; no caller of the slot reads a result. 0x14 bytes of locals, the bone's place the
+ * last twelve of them, and four saved registers. */
+void emitters_glue_bone_emitter_place(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x24u;
+    bone_emitter_place(g_ecx, entry - 0x0Cu);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The walk's place, and the place and turn of as many particles as the emitter counts. */
+int emitters_writes_bone_emitter_place(GuestRange *out, int max)
+{
+    const ParticleEmitter *e = GUEST(const ParticleEmitter, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ParticleEmitter, current), sizeof(uint32_t));
+    if (!e->count || !GUEST(const BoneEmitter, g_ecx)->model)
+        return n;
+    uint32_t particle = e->first;
+    for (int32_t i = 0; particle && i < e->count && n >= 0; i++, particle = GUEST(const Particle, particle)->next)
+        n = add_write_range(out, max, n, particle + (uint32_t)offsetof(Particle, place),
+                            (uint32_t)(sizeof(ParticleVec3) + sizeof(ParticleTurn)));
+    return n;
+}
+
+/* ---- an effect as it plays: its definition, the place it takes on the model, and its emitters ("parts",
+ * SteppedEffect in objects.c), with a track of events that set flags in the streams of a part */
+#define EFFECT_VEC3_LENGTH_SQ_VA 0x000D4EA0u /* registers: v; result on the x87 */
+#define EFFECT_BOX_COPY_VA       0x000D6B90u /* thiscall (from): placement_copy */
+#define EFFECT_BOX_MAKE_VA       0x000D7430u /* thiscall (turn, middle, size) -> the box: oriented_box_set */
+#define EFFECT_SPHERE_GROW_VA    0x000D7330u /* thiscall (sphere) */
+#define EFFECT_NO_TURN_VA        0x002509CCu /* the turn that turns nothing */
+#define EFFECT_EVENTS_FIND_VA    0x001A3570u /* thiscall on the track (from, to, events out, count) */
+#define EFFECT_PART_FRAME_END_VA 0x0011D060u /* thiscall (): effect_parts_update */
+#define EFFECT_STREAM_SET_FLAGS_VA 0x0011F3F0u /* thiscall (mask, on): effect_stream_flags_set */
+#define EFFECT_NO_MARKER         0x8F651465u /* the name of the place an effect without markers takes */
+enum { EFFECT_EVENTS_MOST = 64, EFFECT_LOOPS = 2 };
+#define EFFECT_IS_OVER           0x80000000u /* in both kinds of flags */
+
+typedef struct { float row[3][4], half_size[3]; } EffectBox;
+typedef struct {
+    uint32_t  name;              /* +0x00 */
+    uint16_t  unknown_0x04, unknown_0x06;
+    EffectBox box;               /* +0x08 */
+} EffectMarker;
+_Static_assert(sizeof(EffectMarker) == 0x44, "EffectMarker size");
+typedef struct { uint32_t markers; int32_t count; } EffectMarkers;                         /* EffectMarker[] */
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t events, event_count;        /* +0x14  the track */
+    float    length;             /* +0x1C  seconds */
+    uint32_t unknown_0x20;
+    uint32_t markers;            /* +0x24  EffectMarkers *, or 0 */
+} PlayedEffectDef;
+_Static_assert(offsetof(PlayedEffectDef, length) == 0x1C, "PlayedEffectDef layout");
+_Static_assert(offsetof(PlayedEffectDef, markers) == 0x24, "PlayedEffectDef layout");
+typedef struct { int32_t part; uint32_t unknown_0x04[2], mask; } EffectEvent;              /* part: negative for all; +0x0C */
+typedef struct {
+    uint8_t      unknown_0x000[0x10];
+    uint32_t     def;            /* +0x010  PlayedEffectDef *, of what plays */
+    uint32_t     placed_by;      /* +0x014  the one whose markers it took its place from */
+    uint8_t      unknown_0x018[0x58];
+    EffectMarker marker;         /* +0x070 */
+    EffectSphere bounds;         /* +0x0B4  round the parts that are not done */
+    uint32_t     unknown_0x0C4;
+    int32_t      part_count;     /* +0x0C8 */
+    uint32_t     unknown_0x0CC;
+    uint32_t     parts;          /* +0x0D0  PlayedPart *[] */
+    uint8_t      unknown_0x0D4[0x34];
+    float        time;           /* +0x108  seconds */
+    uint32_t     flags;          /* +0x10C  EFFECT_LOOPS, EFFECT_IS_OVER */
+    uint32_t     parts_changed;  /* +0x110  bit 0: finish their last frame first */
+} PlayedEffect;
+_Static_assert(offsetof(PlayedEffect, marker) == 0x70, "PlayedEffect layout");
+_Static_assert(offsetof(PlayedEffect, bounds) == 0xB4, "PlayedEffect layout");
+_Static_assert(offsetof(PlayedEffect, parts) == 0xD0, "PlayedEffect layout");
+_Static_assert(offsetof(PlayedEffect, time) == 0x108, "PlayedEffect layout");
+typedef struct {
+    uint32_t     vtable;         /* +0x00  PlayedPartClass * */
+    uint8_t      unknown_0x04[8];
+    EffectSphere bounds;         /* +0x0C */
+    uint32_t     streams, walking;       /* +0x1C  PlayedStreamLink * */
+    uint8_t      unknown_0x24[0x1C];
+    uint8_t      put_off;        /* +0x40  start at the end of this frame */
+} PlayedPart;
+_Static_assert(offsetof(PlayedPart, streams) == 0x1C, "PlayedPart layout");
+_Static_assert(offsetof(PlayedPart, put_off) == 0x40, "PlayedPart layout");
+typedef struct { uint32_t stream, next; } PlayedStreamLink;
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t step;               /* +0x10  (seconds) -> al: it still shows something */
+    uint32_t unknown_0x14;
+    uint32_t set_flags;          /* +0x18  (mask, on) */
+} PlayedPartClass;
+_Static_assert(offsetof(PlayedPartClass, set_flags) == 0x18, "PlayedPartClass layout");
+
+/* 0x0011AEC0: give an effect its place on the model from a definition's markers: the one asked for by number,
+ * or with none of that number the largest; without markers a box of 1 about the origin. All its parts start
+ * again at the end of the frame. */
+typedef struct { uint32_t offset; float largest; } LargestMarkerScratch;                   /* the arguments, used again */
+
+/* The largest by the square of its half size. None larger than nothing: the one before the first (kept). */
+static uint32_t effect_marker_largest(const EffectMarkers *markers, LargestMarkerScratch *scratch)
+{
+    int32_t largest = -1;
+    scratch->largest = 0.0f;
+    if (markers->count > 0)
+        scratch->offset = 0;
+    for (int32_t i = 0; i < markers->count; i++) {
+        const uint32_t marker = markers->markers + scratch->offset;
+        guest_thiscall(EFFECT_VEC3_LENGTH_SQ_VA, marker + (uint32_t)offsetof(EffectMarker, box.half_size), 0, NULL);
+        const double size = guest_pop_st0();
+        if (size > scratch->largest) {
+            scratch->largest = (float)size;
+            largest = i;
+        }
+        scratch->offset += (uint32_t)sizeof(EffectMarker);
+    }
+    return markers->markers + (uint32_t)largest * (uint32_t)sizeof(EffectMarker);
+}
+
+/* the marker's address, or 0 when the definition has none */
+static uint32_t effect_marker_choose(uint32_t def, int32_t number, LargestMarkerScratch *scratch)
+{
+    const uint32_t markers_va = def ? GUEST(const PlayedEffectDef, def)->markers : 0;
+    if (!markers_va)
+        return 0;
+    const EffectMarkers *markers = GUEST(const EffectMarkers, markers_va);
+    if (number >= 0 && number < markers->count)
+        return markers->markers + (uint32_t)number * (uint32_t)sizeof(EffectMarker);
+    return markers->count ? effect_marker_largest(markers, scratch) : 0;
+}
+
+/* the original's locals */
+typedef struct { ParticleVec3 size; EffectBox box; } UnitBoxFrame;
+_Static_assert(sizeof(UnitBoxFrame) == 0x48, "UnitBoxFrame size");
+
+static uint32_t effect_unit_box(uint32_t frame_va)
+{
+    const uint32_t args[3] = { EFFECT_NO_TURN_VA, EFFECT_ZERO_VEC3_VA, frame_va };
+    GUEST(UnitBoxFrame, frame_va)->size = (ParticleVec3){ 1.0f, 1.0f, 1.0f };
+    return guest_thiscall(EFFECT_BOX_MAKE_VA, frame_va + (uint32_t)offsetof(UnitBoxFrame, box), 3, args);
+}
+
+static void played_effect_take_place(uint32_t effect_va, uint32_t def, int32_t number, LargestMarkerScratch *scratch, uint32_t frame_va)
+{
+    PlayedEffect *effect = GUEST(PlayedEffect, effect_va);
+    uint32_t box;
+    effect->placed_by = def;
+    const uint32_t marker_va = effect_marker_choose(def, number, scratch);
+    if (marker_va) {
+        const EffectMarker *marker = GUEST(const EffectMarker, marker_va);
+        effect->marker.name = marker->name;
+        effect->marker.unknown_0x04 = marker->unknown_0x04;
+        effect->marker.unknown_0x06 = marker->unknown_0x06;
+        box = marker_va + (uint32_t)offsetof(EffectMarker, box);
+    } else {
+        effect->marker.name = EFFECT_NO_MARKER;
+        effect->marker.unknown_0x04 = 0;
+        effect->marker.unknown_0x06 = 0xFFFFu;
+        box = effect_unit_box(frame_va);
+    }
+    guest_thiscall(EFFECT_BOX_COPY_VA, effect_va + (uint32_t)offsetof(PlayedEffect, marker.box), 1, &box);
+    for (int32_t i = 0; i < effect->part_count; i++)
+        GUEST(PlayedPart, GUEST(const uint32_t, effect->parts)[i])->put_off = 1;
+}
+
+/* thiscall (definition, the marker's number); ret 8; 0x48 bytes of locals and three saved registers; no caller
+ * reads a result */
+void emitters_glue_played_effect_take_place(void)
+{
+    const uint32_t entry = g_esp, def = guest_arg(0), number = guest_arg(1);
+    g_esp = entry - 0x54u;
+    played_effect_take_place(g_ecx, def, (int32_t)number, GUEST(LargestMarkerScratch, entry + 4u),
+                             entry - (uint32_t)sizeof(UnitBoxFrame));
+    g_esp = entry;
+    guest_return(8);
+}
+
+int emitters_writes_played_effect_take_place(GuestRange *out, int max)
+{
+    const PlayedEffect *effect = GUEST(const PlayedEffect, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlayedEffect, placed_by), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlayedEffect, marker), sizeof(EffectMarker));
+    n = add_write_range(out, max, n, g_esp + 4u, sizeof(LargestMarkerScratch));
+    for (int32_t i = 0; i < effect->part_count; i++)
+        n = add_write_range(out, max, n, GUEST(const uint32_t, effect->parts)[i] + (uint32_t)offsetof(PlayedPart, put_off), sizeof(uint8_t));
+    return n;
+}
+
+/* 0x0011B090: an effect goes on by a step in time: the events passed set flags in the streams of their parts;
+ * each part steps, and those that still show something are what the bounds go round. When none does and the
+ * definition's time is up, the effect is over. */
+typedef struct {
+    uint32_t events[EFFECT_EVENTS_MOST];     /* EffectEvent *[] */
+    uint8_t  unknown_0x100[0x18];
+    int32_t  count;              /* +0x118 */
+    uint8_t  unknown_0x11C[0x0C];
+} PlayedEffectFrame;
+_Static_assert(sizeof(PlayedEffectFrame) == 0x128, "PlayedEffectFrame size");
+
+static uint32_t played_part_va(const PlayedEffect *effect, int32_t index) { return GUEST(const uint32_t, effect->parts)[index]; }
+
+static void played_part_event(PlayedPart *part, const EffectEvent *event)
+{
+    for (part->walking = part->streams; part->walking; part->walking = GUEST(const PlayedStreamLink, part->walking)->next) {
+        const uint32_t stream = GUEST(const PlayedStreamLink, part->walking)->stream, args[2] = { event->mask, 1 };
+        if (stream)
+            guest_thiscall(EFFECT_STREAM_SET_FLAGS_VA, stream, 2, args);
+    }
+}
+
+static void played_effect_events(const PlayedEffect *effect, float to, uint32_t frame_va)
+{
+    PlayedEffectFrame *frame = GUEST(PlayedEffectFrame, frame_va);
+    uint32_t args[4] = { 0, 0, frame_va, frame_va + (uint32_t)offsetof(PlayedEffectFrame, count) };
+    memcpy(&args[0], &effect->time, sizeof(float));
+    memcpy(&args[1], &to, sizeof(float));
+    frame->count = 0;
+    guest_thiscall(EFFECT_EVENTS_FIND_VA, effect->def + (uint32_t)offsetof(PlayedEffectDef, events), 4, args);
+    for (int32_t i = 0; i < frame->count; i++) {
+        const EffectEvent *event = GUEST(const EffectEvent, frame->events[i]);
+        if (event->part >= 0) {
+            if (event->part < effect->part_count)
+                played_part_event(GUEST(PlayedPart, played_part_va(effect, event->part)), event);
+            continue;
+        }
+        for (int32_t part = 0; part < effect->part_count; part++)
+            played_part_event(GUEST(PlayedPart, played_part_va(effect, part)), event);
+    }
+}
+
+/* returns whether any part still shows something */
+static bool played_effect_parts_step(uint32_t effect_va, uint32_t dt_bits)
+{
+    PlayedEffect *effect = GUEST(PlayedEffect, effect_va);
+    bool any = false;
+    for (int32_t i = 0; i < effect->part_count; i++) {
+        const uint32_t part_va = played_part_va(effect, i), sphere = part_va + (uint32_t)offsetof(PlayedPart, bounds);
+        const PlayedPart *part = GUEST(const PlayedPart, part_va);
+        if (!(guest_thiscall(GUEST(const PlayedPartClass, part->vtable)->step, part_va, 1, &dt_bits) & 0xFFu))
+            continue;
+        if (any)
+            guest_thiscall(EFFECT_SPHERE_GROW_VA, effect_va + (uint32_t)offsetof(PlayedEffect, bounds), 1, &sphere);
+        else
+            effect->bounds = part->bounds;
+        any = true;
+    }
+    return any;
+}
+
+static void played_effect_end(PlayedEffect *effect)
+{
+    static const uint32_t k_over[2] = { EFFECT_IS_OVER, 1 };
+    effect->flags |= EFFECT_IS_OVER;
+    effect->time = 0.0f;
+    for (int32_t i = 0; i < effect->part_count; i++) {
+        const uint32_t part = played_part_va(effect, i);
+        guest_thiscall(GUEST(const PlayedPartClass, GUEST_U32(part))->set_flags, part, 2, k_over);
+    }
+}
+
+static void played_effect_step(uint32_t effect_va, float seconds, uint32_t frame_va)
+{
+    PlayedEffect *effect = GUEST(PlayedEffect, effect_va);
+    uint32_t dt_bits;
+    if (effect->flags & EFFECT_IS_OVER)
+        return;
+    if (effect->parts_changed & 1u) {
+        for (int32_t i = 0; i < effect->part_count; i++)
+            guest_thiscall(EFFECT_PART_FRAME_END_VA, played_part_va(effect, i), 0, NULL);
+        effect->parts_changed = 0;
+    }
+    float time = (float)x87_add(seconds, effect->time);
+    const PlayedEffectDef *def = GUEST(const PlayedEffectDef, effect->def);
+    if (def->event_count) {
+        if (time > def->length && (effect->flags & EFFECT_LOOPS))
+            time = (float)x87_sub(time, def->length);
+        played_effect_events(effect, time, frame_va);
+    }
+    effect->time = time;
+    memcpy(&dt_bits, &seconds, sizeof dt_bits);
+    if (!played_effect_parts_step(effect_va, dt_bits) && effect->time >= GUEST(const PlayedEffectDef, effect->def)->length)
+        played_effect_end(effect);
+}
+
+/* thiscall (seconds); ret 4; a frame pointer, 0x18 bytes of locals, three saved registers and, once there are
+ * events to look for, 0x100 bytes for them; no caller reads a result. Parts and streams run their own code:
+ * emitters_writes_decline. */
+void emitters_glue_played_effect_step(void)
+{
+    const uint32_t entry = g_esp;
+    const float seconds = *GUEST(const float, entry + 4u);
+    g_esp = entry - (uint32_t)sizeof(PlayedEffectFrame);
+    played_effect_step(g_ecx, seconds, g_esp);
+    g_esp = entry;
+    guest_return(4);
+}
+
+
+/* 0x001202D0 (slot +0x20): find the bones of the owner's model that particles come out of, 32 at most, and put a
+ * particle at each. The shape may name bones: those it names, or all but those. */
+#define BONE_FIND_VA        0x000E17E0u      /* thiscall (name) -> the bone's number, or -1 */
+#define BYTES_COPY_VA       0x000D5200u      /* registers: to, from; (bytes) */
+#define TITLE_ASK_ABOUT_VA  0x000E5850u      /* thiscall (): asks the title object about it */
+#define STACK_TAKE_VA       0x00139D50u      /* eax = bytes: the C runtime moves the stack down by them */
+enum { BONE_EMITTER_BONES = 0x20 };
+typedef struct {
+    uint8_t  unknown_0x00[0x4C];
+    int32_t  most;               /* +0x4C  bones at most */
+    uint32_t named;              /* +0x50  BoneNames *, or 0: the model's first bones */
+    uint8_t  only_named;         /* +0x54  0: all but the named */
+} BoneShape;
+typedef struct { int32_t count; uint32_t name[1]; } BoneNames;                                /* as many as `count` */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t holder; } BoneOwner;                    /* +0x14  or 0 */
+typedef struct { uint32_t resource; uint8_t unknown_0x04[0x24]; uint32_t model; } BoneModelHolder;   /* +0x28 */
+typedef struct { uint8_t unknown_0x00[0x48]; uint16_t bone_count; } BoneModelCount;           /* +0x48 */
+typedef struct { uint32_t unknown_0x00, name; } ModelBoneName;                                /* +0x04 */
+_Static_assert(offsetof(BoneShape, only_named) == 0x54, "BoneShape layout");
+_Static_assert(offsetof(BoneOwner, holder) == 0x14, "BoneOwner layout");
+_Static_assert(offsetof(BoneModelHolder, model) == 0x28, "BoneModelHolder layout");
+_Static_assert(offsetof(BoneModelCount, bone_count) == 0x48, "BoneModelCount layout");
+
+static void bones_take_named(uint32_t emitter_va, const BoneShape *shape, const BoneNames *names, int32_t *found)
+{
+    ParticleEmitter *e = GUEST(ParticleEmitter, emitter_va);
+    for (int32_t i = 0; i < names->count && e->count < shape->most; i++) {
+        const uint32_t name = names->name[i];
+        const int32_t bone = (int32_t)guest_thiscall(BONE_FIND_VA, GUEST(const BoneEmitter, emitter_va)->model, 1, &name);
+        if (bone >= 0)
+            found[e->count++] = bone;
+    }
+}
+
+static bool bone_is_named(const BoneNames *names, uint32_t name)
+{
+    for (int32_t i = 0; i < names->count; i++)
+        if (names->name[i] == name)
+            return true;
+    return false;
+}
+
+static void bones_take_others(uint32_t emitter_va, const BoneShape *shape, const BoneNames *names, int32_t *found)
+{
+    ParticleEmitter *e = GUEST(ParticleEmitter, emitter_va);
+    const uint32_t model = GUEST(const BoneEmitter, emitter_va)->model;
+    const ModelBone *bones = GUEST(const ModelBone, GUEST(const BoneModel, model)->bones);
+    for (int32_t i = 0; i < GUEST(const BoneModelCount, model)->bone_count && e->count < shape->most; i++)
+        if (!bone_is_named(names, ((const ModelBoneName *)&bones[i])->name))
+            found[e->count++] = i;
+}
+
+static void bones_take_first(ParticleEmitter *e, const BoneShape *shape, int32_t bone_count, int32_t *found)
+{
+    e->count = bone_count <= shape->most ? bone_count : shape->most;
+    for (int32_t i = 0; i < e->count; i++)
+        found[i] = i;
+}
+
+/* `found_va`: room for as many numbers as the model has bones */
+static void bones_find(uint32_t emitter_va, int32_t bone_count, uint32_t found_va)
+{
+    ParticleEmitter *e = GUEST(ParticleEmitter, emitter_va);
+    const uint32_t shape_va = e->shape, holder = GUEST(const BoneOwner, e->owner)->holder;
+    const BoneShape *shape = GUEST(const BoneShape, shape_va);
+    int32_t *found = GUEST(int32_t, found_va);
+    if (!shape->named)
+        bones_take_first(e, shape, bone_count, found);
+    else if (shape->only_named)
+        bones_take_named(emitter_va, shape, GUEST(const BoneNames, shape->named), found);
+    else
+        bones_take_others(emitter_va, shape, GUEST(const BoneNames, shape->named), found);
+    if (e->count > BONE_EMITTER_BONES)
+        e->count = BONE_EMITTER_BONES;
+    if (e->count) {
+        const uint32_t bytes = (uint32_t)e->count * (uint32_t)sizeof(int32_t);
+        guest_call(BYTES_COPY_VA, emitter_va + (uint32_t)sizeof(BoneEmitter), found_va, 1, &bytes);
+        return;
+    }
+    guest_thiscall(TITLE_ASK_ABOUT_VA, GUEST(const BoneModelHolder, holder)->resource, 0, NULL);
+    guest_thiscall(TITLE_ASK_ABOUT_VA, shape_va, 0, NULL);
+}
+
+/* The owner's model as it is now; how many bones it has, 0 when it has none yet. */
+static int32_t bone_emitter_model_take(uint32_t emitter_va)
+{
+    ParticleEmitter *e = GUEST(ParticleEmitter, emitter_va);
+    e->count = 0;
+    const uint32_t holder = GUEST(const BoneOwner, e->owner)->holder;
+    const uint32_t model = holder ? GUEST(const BoneModelHolder, holder)->model : 0;
+    GUEST(BoneEmitter, emitter_va)->model = model;
+    return model ? GUEST(const BoneModelCount, model)->bone_count : 0;
+}
+
+/* thiscall, no arguments, plain ret; no result. A frame of 0x14 bytes and three saved registers, and below them the
+ * numbers found, which 0x00139D50 makes room for. The finding of a bone and the placing go through others' code:
+ * emitters_writes_decline. */
+void emitters_glue_bone_emitter_start(void)
+{
+    const uint32_t entry = g_esp, emitter_va = g_ecx;
+    g_esp = entry - 0x24u;
+    const int32_t bone_count = bone_emitter_model_take(emitter_va);
+    if (bone_count) {
+        const uint32_t room = (uint32_t)bone_count * (uint32_t)sizeof(int32_t);
+        g_eax = room;
+        guest_thiscall(STACK_TAKE_VA, emitter_va, 0, NULL);
+        g_esp = entry - 0x24u - room;
+        bones_find(emitter_va, bone_count, g_esp);
+    }
+    guest_thiscall(GUEST(const EffectStreamClass, GUEST(const ParticleEmitter, emitter_va)->vtable)->make, emitter_va, 0, NULL);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00121D70: everything on the list that has moved gets its new cells in the grid: by the sphere round it, which for a
+ * thing with a group is the group's, taken into the world by the group's matrix. */
+#define GRID_CELLS_SET_VA    0x0019F540u     /* thiscall (sphere *, thing, the thing's entry) */
+#define GROUP_MATRIX_VA      0x0011A920u     /* thiscall () -> the matrix, made again if need be */
+#define SPHERE_INTO_WORLD_VA 0x00093310u     /* registers: out, sphere; (matrix) */
+#define UNIT_RADIUS_VA       0x00236720u     /* 1.0f */
+enum { GRID_THING_MOVED = 0x40 };
+typedef struct {
+    uint8_t      unknown_0x00[0x10];
+    uint8_t      entry[0x58];    /* +0x10  what the grid keeps of it; how long it is is not known */
+    ParticleVec3 place;          /* +0x68 */
+    uint8_t      unknown_0x74[0x2C];
+    uint32_t     group;          /* +0xA0  GridThingGroup *, or 0 */
+    uint32_t     unknown_0xA4;
+    uint32_t     flags;          /* +0xA8  GRID_THING_... */
+} GridThing;
+typedef struct { uint8_t unknown_0x00[0xB4]; EffectSphere bounds; } GridThingGroup;           /* +0xB4 */
+typedef struct { uint32_t next, previous, thing; } GridThingNode;
+typedef struct {
+    uint8_t      unknown_0x00[0x10];
+    uint32_t     grid;           /* +0x10 */
+    uint8_t      unknown_0x14[8];
+    uint32_t     things;         /* +0x1C  a ring of GridThingNode, this being its head */
+} GridThingList;
+typedef struct { EffectSphere own, group; } GridSphereFrame;         /* in the original's frame */
+_Static_assert(offsetof(GridThing, place) == 0x68, "GridThing layout");
+_Static_assert(offsetof(GridThing, group) == 0xA0, "GridThing layout");
+_Static_assert(offsetof(GridThing, flags) == 0xA8, "GridThing layout");
+_Static_assert(offsetof(GridThingList, things) == 0x1C, "GridThingList layout");
+
+/* The sphere round a thing: in which of the frame's two it is. */
+static uint32_t grid_thing_sphere(const GridThing *thing, uint32_t frame_va)
+{
+    if (thing->group) {
+        const uint32_t out = frame_va + (uint32_t)offsetof(GridSphereFrame, group);
+        const uint32_t bounds = thing->group + (uint32_t)offsetof(GridThingGroup, bounds);
+        const uint32_t matrix = guest_thiscall(GROUP_MATRIX_VA, thing->group, 0, NULL);
+        guest_call(SPHERE_INTO_WORLD_VA, out, bounds, 1, &matrix);
+        return out;
+    }
+    EffectSphere *own = &GUEST(GridSphereFrame, frame_va)->own;
+    own->x = thing->place.x;
+    own->y = thing->place.y;
+    own->z = thing->place.z;
+    own->radius = *GUEST(const float, UNIT_RADIUS_VA);
+    return frame_va + (uint32_t)offsetof(GridSphereFrame, own);
+}
+
+static void grid_things_moved(uint32_t list_va, uint32_t frame_va)
+{
+    const GridThingList *list = GUEST(const GridThingList, list_va);
+    const uint32_t head = list_va + (uint32_t)offsetof(GridThingList, things);
+    for (uint32_t node = list->things; node != head; node = GUEST(const GridThingNode, node)->next) {
+        const uint32_t thing_va = GUEST(const GridThingNode, node)->thing;
+        GridThing *thing = GUEST(GridThing, thing_va);
+        if (!(thing->flags & GRID_THING_MOVED))
+            continue;
+        const uint32_t args[3] = { grid_thing_sphere(thing, frame_va), thing_va,
+                                   thing_va + (uint32_t)offsetof(GridThing, entry) };
+        guest_thiscall(GRID_CELLS_SET_VA, list->grid, 3, args);
+        thing->flags &= ~(uint32_t)GRID_THING_MOVED;
+    }
+}
+
+/* thiscall, no arguments, plain ret; two spheres and four saved registers; the caller reads no result. The things go into
+ * and out of the grid's lists: emitters_writes_decline. */
+void emitters_glue_grid_things_moved(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x30u;
+    grid_things_moved(g_ecx, entry - (uint32_t)sizeof(GridSphereFrame));
+    g_esp = entry;
+    guest_return(0);
 }

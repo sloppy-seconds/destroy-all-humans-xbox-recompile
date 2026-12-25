@@ -2624,6 +2624,17 @@ void leaves_glue_clear_34_37(void)
 
 int leaves_writes_ecx_34_4(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx + 0x34u, 4); }
 
+/* 0x00097BF0: set the flag clear_34_37 clears at +0x37. Slot +0x58 of the abilities' vtables; its callers
+ * (0x0009EF32, 0x0009F107, 0x0009F12C, 0x0009F164) read no result. */
+static void set_flag_37(Flags34 *o, uint8_t value) { o->flag_0x37 = value; }
+
+/* thiscall (a byte); ret 4 */
+void leaves_glue_set_flag_37(void)
+{
+    set_flag_37(GUEST(Flags34, g_ecx), (uint8_t)guest_arg(0));
+    guest_return(4);
+}
+
 /* 0x000BB6E0: set the vector at +0xE0. */
 typedef struct { uint8_t unknown_0x00[0xE0]; uint32_t vector[4]; } VectorE0;      /* +0xE0 */
 _Static_assert(offsetof(VectorE0, vector) == 0xE0, "VectorE0 layout");

@@ -1283,6 +1283,12 @@ void small_glue_is_message_136380(void) { glue_is_one_of(k_ids_136380, 3); }
 static const uint32_t k_ids_136c90[] = { 0xD12703CDu, 0x7E1FE4E4u, 0xFFEE9E41u };
 void small_glue_is_message_136c90(void) { glue_is_one_of(k_ids_136c90, 3); }
 
+/* 0x00133B20 and 0x00135970 (first slot of the ragdoll class 0x00237C18 and of 0x00237FA8): theirs. */
+static const uint32_t k_ids_133b20[] = { 0x17B5D8B5u, 0xD603748Bu, 0x1CCAFDCCu, 0x3F36394Cu };
+static const uint32_t k_ids_135970[] = { 0xA3E0CBC0u, 0x3F36394Cu };
+void small_glue_is_message_133b20(void) { glue_is_one_of(k_ids_133b20, 4); }
+void small_glue_is_message_135970(void) { glue_is_one_of(k_ids_135970, 2); }
+
 /* ---------------------------------------------------------------- collision filters */
 
 /* 0x00135EA0: should two collision filters interact? Each filter word has
@@ -1754,6 +1760,48 @@ void small_glue_linked_float_43410(void)
     guest_return_st0(r);
 }
 
+/* 0x00042630, 0x00042640: two more slots of that part's vtable (0x002292C0: +0x14 and +0x20): the address of
+ * something at +0x34, and a float: the one at +0x54, or 16 for an owner of the class C1562CFC. */
+#define PART_CLASS_C1562CFC   0xC1562CFCu
+#define PART_FLOAT_C1562CFC_VA 0x0022918Cu    /* 16.0f */
+typedef struct {
+    uint8_t unknown_0x00[0x34];
+    uint8_t at_34[0x20];         /* +0x34 */
+    float   value;               /* +0x54 */
+} Part2292C0;
+typedef struct { uint32_t unknown_0x00; uint32_t class_id; } ClassRecord2292C0;               /* +0x04 */
+_Static_assert(offsetof(Part2292C0, at_34) == 0x34, "Part2292C0 layout");
+_Static_assert(offsetof(Part2292C0, value) == 0x54, "Part2292C0 layout");
+
+static uint32_t part_address_34(uint32_t part) { return part + (uint32_t)offsetof(Part2292C0, at_34); }
+
+static float part_float_54(const Part2292C0 *part, const BeforePart94 *before)
+{
+    const Link43410 *link = GUEST(const Link43410, before->source);
+    if (GUEST(const ClassRecord2292C0, link->holder)->class_id == PART_CLASS_C1562CFC)
+        return *GUEST(const float, PART_FLOAT_C1562CFC_VA);
+    return part->value;
+}
+
+void small_glue_part_address_34(void) { g_eax = part_address_34(g_ecx); guest_return(0); }
+
+/* thiscall, plain ret, ST0 */
+void small_glue_part_float_54(void)
+{
+    double r = part_float_54(GUEST(const Part2292C0, g_ecx), GUEST(const BeforePart94, g_ecx - (uint32_t)sizeof(BeforePart94)));
+    guest_return(0);
+    guest_return_st0(r);
+}
+
+/* 0x00052050: the float at +0x2A0 of a mover (slot +0x38 of the vtable 0x00229C48), use unknown. */
+typedef struct { uint8_t unknown_0x00[0x2A0]; float value; } MoverFloat2A0;
+_Static_assert(offsetof(MoverFloat2A0, value) == 0x2A0, "MoverFloat2A0 layout");
+
+static float mover_float_2a0(const MoverFloat2A0 *o) { return o->value; }
+
+void small_glue_mover_float_2a0(void)
+{ double r = mover_float_2a0(GUEST(const MoverFloat2A0, g_ecx)); guest_return(0); guest_return_st0(r); }
+
 /* 0x0008C190: is bit 3 of the flags word (+0x198) of the object's type record (+0x1C)
  * clear? What the bit marks: not yet known. */
 typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t type_record; } HasTypeRecord1C;    /* +0x1C */
@@ -2173,6 +2221,84 @@ void small_glue_true_2args(void)
     /* the answer is in al; the rest of eax is the caller's */
     g_eax = (g_eax & ~0xFFu) | always_true();
     guest_return(8);
+}
+
+/* 0x0010D490: a virtual method of one argument that says yes; it fills the slots of 33 vtables. */
+static bool always_true_of_one(void) { return true; }
+
+/* thiscall, one argument not read; ret 4. No direct callers, so all of eax counts: al is the answer,
+ * the rest is the caller's. */
+void small_glue_true_1arg_10d490(void)
+{
+    g_eax = (g_eax & ~0xFFu) | always_true_of_one();
+    guest_return(4);
+}
+
+/* 0x00106270: when the animated instance of a prop (the prop's +0x28) has something at its own +0x28, set
+ * bit 0x10 among its dirty bits. Returns the instance. */
+#define INSTANCE_DIRTY_10 0x10u
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t instance; } InstanceOwner28;
+typedef struct {
+    uint8_t  unknown_0x00[0x28];
+    uint32_t unknown_0x28;       /* +0x28  a pointer or a number: only tested */
+    uint8_t  unknown_0x2C[0x20];
+    uint32_t dirty;              /* +0x4C */
+} DirtyInstance28;
+_Static_assert(offsetof(InstanceOwner28, instance) == 0x28, "InstanceOwner28 layout");
+_Static_assert(offsetof(DirtyInstance28, unknown_0x28) == 0x28, "DirtyInstance28 layout");
+_Static_assert(offsetof(DirtyInstance28, dirty) == 0x4C, "DirtyInstance28 layout");
+
+static uint32_t instance_mark_dirty_10(const InstanceOwner28 *owner)
+{
+    DirtyInstance28 *instance = GUEST(DirtyInstance28, owner->instance);
+    if (instance->unknown_0x28)
+        instance->dirty |= INSTANCE_DIRTY_10;
+    return owner->instance;
+}
+
+/* thiscall, no arguments; plain ret; eax is left holding the instance (the callers do not read it) */
+void small_glue_instance_mark_dirty_10(void)
+{
+    g_eax = instance_mark_dirty_10(GUEST(const InstanceOwner28, g_ecx));
+    guest_return(0);
+}
+
+int small_writes_instance_mark_dirty_10(GuestRange *out, int max)
+{
+    const uint32_t instance = GUEST(const InstanceOwner28, g_ecx)->instance;
+    return add_write_range(out, max, 0, instance + (uint32_t)offsetof(DirtyInstance28, dirty), sizeof(uint32_t));
+}
+
+/* 0x000FC330: set an object's fraction at +0x154, clamped to 0 .. 1, and with `at_once` the one at +0x150
+ * as well (what it is now and what it goes to, it seems). */
+typedef struct {
+    uint8_t unknown_0x000[0x150];
+    float   now;                 /* +0x150 */
+    float   wanted;              /* +0x154 */
+} FractionOwner150;
+_Static_assert(offsetof(FractionOwner150, now) == 0x150, "FractionOwner150 layout");
+
+static void wanted_fraction_set(FractionOwner150 *o, float fraction, bool at_once)
+{
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    float clamped = 0.0f;                /* not a number gives 0 */
+    if (fraction > 0.0f)
+        clamped = fraction > one ? one : fraction;
+    o->wanted = clamped;
+    if (at_once)
+        o->now = clamped;
+}
+
+/* thiscall (float, bool in the low byte); ret 8; the callers read no result */
+void small_glue_wanted_fraction_set(void)
+{
+    wanted_fraction_set(GUEST(FractionOwner150, g_ecx), *GUEST(const float, g_esp + 4u), (guest_arg(1) & 0xFFu) != 0);
+    guest_return(8);
+}
+
+int small_writes_wanted_fraction_set(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(FractionOwner150, now), 2 * sizeof(float));
 }
 
 /* 0x000FF100: the object's first dword (a pointer or handle it holds; not yet understood). */
@@ -2816,6 +2942,54 @@ void small_glue_forward_to_empty_method(void)
     guest_return(0);
 }
 
+/* 0x0005A530, 0x0005A540: two methods of the class at 0x0005A4F0 (slots +0x0C and +0x10 of what follows that
+ * routine in its vtable) that hand the question on to the sound manager's slots +0x20 and +0x24. In this
+ * game's one class of sound manager (vtable 0x00232FD8) the first does nothing and the second says yes. */
+#define SOUND_MANAGER_GLOBAL_VA 0x0024B87Cu
+#define ALWAYS_YES_METHOD_VA    0x0011D550u
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t slot_0x20, slot_0x24; } ForwardedSoundVtable;
+_Static_assert(offsetof(ForwardedSoundVtable, slot_0x24) == 0x24, "ForwardedSoundVtable layout");
+
+static const ForwardedSoundVtable *sound_manager_vtable(void)
+{
+    return GUEST(const ForwardedSoundVtable, GUEST_U32(GUEST_U32(SOUND_MANAGER_GLOBAL_VA)));
+}
+
+static uint32_t forward_to_sounds_20(void)
+{
+    return guest_thiscall(sound_manager_vtable()->slot_0x20, GUEST_U32(SOUND_MANAGER_GLOBAL_VA), 0, NULL);
+}
+
+static uint32_t forward_to_sounds_24(void)
+{
+    return guest_thiscall(sound_manager_vtable()->slot_0x24, GUEST_U32(SOUND_MANAGER_GLOBAL_VA), 0, NULL);
+}
+
+/* No arguments, ecx not read; the call is a tail jump to a method with a plain ret. What reads the
+ * result is not known (vtable methods), so all of it is kept: the manager's vtable is in the result
+ * register at the jump. */
+void small_glue_forward_to_sounds_20(void)
+{
+    g_eax = GUEST_U32(GUEST_U32(SOUND_MANAGER_GLOBAL_VA));
+    g_eax = forward_to_sounds_20();
+    guest_return(0);
+}
+
+void small_glue_forward_to_sounds_24(void)
+{
+    g_eax = GUEST_U32(GUEST_U32(SOUND_MANAGER_GLOBAL_VA));
+    g_eax = forward_to_sounds_24();
+    guest_return(0);
+}
+
+/* nothing, with the two methods named above; no other was found */
+int small_writes_forward_to_sounds(GuestRange *out, int max)
+{
+    const ForwardedSoundVtable *methods = sound_manager_vtable();
+    (void)out; (void)max;
+    return methods->slot_0x20 == EMPTY_METHOD_VA && methods->slot_0x24 == ALWAYS_YES_METHOD_VA ? 0 : -1;
+}
+
 /* 0x0007D430: a tail jump to 0x00128B20 (child_24_has_8: does the object at +0x24 have a
  * word at +8), whose result it returns. */
 #define CHILD_24_HAS_8_VA 0x00128B20u
@@ -2848,6 +3022,120 @@ void small_glue_owner_of_sub_bc(void)
     g_eax = owner_of_sub_bc(g_ecx);
     guest_return(0);
 }
+
+/* Small methods of a character and of the parts embedded in it. */
+
+/* 0x00012050: slot +0x74 of a body-owner interface (vtable 0x00226648 and eight others): has it nothing at
+ * +0x14? */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t held; } HeldAt14;
+_Static_assert(offsetof(HeldAt14, held) == 0x14, "HeldAt14 layout");
+
+static bool holds_nothing_at_14(const HeldAt14 *o) { return o->held == 0; }
+
+void small_glue_holds_nothing_at_14(void) { g_eax = holds_nothing_at_14(GUEST(const HeldAt14, g_ecx)); guest_return(0); }
+
+/* 0x000435D0: the body-owner interface of an object (at +0xC0), or 0 for no object. 0x000122D0: the same,
+ * asked of the sub-object at +0xBC: step back to the object first. */
+#define BODY_INTERFACE_OF_VA 0x000435D0u
+typedef struct { uint8_t unknown_0x00[0xC0]; uint8_t body_interface[1]; } HasBodyInterface;
+_Static_assert(offsetof(HasBodyInterface, body_interface) == 0xC0, "HasBodyInterface layout");
+
+static uint32_t body_interface_of(uint32_t object)
+{
+    return object ? object + (uint32_t)offsetof(HasBodyInterface, body_interface) : 0;
+}
+
+static uint32_t body_interface_of_owner(uint32_t sub_object)
+{
+    return guest_thiscall(BODY_INTERFACE_OF_VA, sub_object - (uint32_t)offsetof(HasSubObjectBC, sub_object), 0, NULL);
+}
+
+void small_glue_body_interface_of(void)       { g_eax = body_interface_of(g_ecx); guest_return(0); }
+/* a tail jump */
+void small_glue_body_interface_of_owner(void) { g_eax = body_interface_of_owner(g_ecx); guest_return(0); }
+
+/* 0x00016F00: the byte at +0xC5 of a pedestrian (slot of the vtable 0x00226CB0), use unknown. */
+typedef struct { uint8_t unknown_0x00[0xC5]; uint8_t byte_c5; } HasByteC5;
+_Static_assert(offsetof(HasByteC5, byte_c5) == 0xC5, "HasByteC5 layout");
+
+static uint8_t pedestrian_byte_c5(const HasByteC5 *o) { return o->byte_c5; }
+
+/* only the low byte is set; no static caller says how much of it is read, so the rest is the caller's */
+void small_glue_pedestrian_byte_c5(void)
+{
+    g_eax = (g_eax & ~0xFFu) | pedestrian_byte_c5(GUEST(const HasByteC5, g_ecx));
+    guest_return(0);
+}
+
+/* 0x00016F10: may a character's marked state (+0x3D4) be used: is it on, and the number that goes with it
+ * (+0x3CC) set, that is not negative? What the two are for is not known. */
+typedef struct {
+    uint8_t unknown_0x000[0x3CC];
+    int32_t number;              /* +0x3CC  negative: none */
+    uint8_t unknown_0x3D0[4];
+    uint8_t on;                  /* +0x3D4 */
+} MarkedCharacter;
+_Static_assert(offsetof(MarkedCharacter, number) == 0x3CC, "MarkedCharacter layout");
+_Static_assert(offsetof(MarkedCharacter, on) == 0x3D4, "MarkedCharacter layout");
+
+static bool character_mark_is_set(const MarkedCharacter *c) { return c->on && c->number >= 0; }
+
+void small_glue_character_mark_is_set(void) { g_eax = character_mark_is_set(GUEST(const MarkedCharacter, g_ecx)); guest_return(0); }
+
+/* 0x000174F0: what a pedestrian calls itself (its vtable 0x00226CB0, slot +0x44): the address of the
+ * string "pedestrian". */
+#define PEDESTRIAN_STRING_VA 0x00226D7Cu
+
+static uint32_t pedestrian_class_string(void) { return PEDESTRIAN_STRING_VA; }
+
+void small_glue_pedestrian_class_string(void) { g_eax = pedestrian_class_string(); guest_return(0); }
+
+/* 0x00018A30: has a character a choice of clips for this kind of moment? Asked of the table at +0x230
+ * (0x0001AD30, which picks one at random on the way: the generator moves on). */
+#define CLIP_CHOICE_EXISTS_VA 0x0001AD30u   /* thiscall (kind) -> 0 or 1 */
+#define CLIP_CHOICE_RNG_VA    0x00278A58u   /* the generator 0x0001AAD0 draws from */
+typedef struct { uint8_t unknown_0x00[0x230]; uint8_t clip_choices[1]; } HasClipChoices;
+_Static_assert(offsetof(HasClipChoices, clip_choices) == 0x230, "HasClipChoices layout");
+
+static uint32_t character_has_clip_choice(uint32_t character, uint32_t kind)
+{
+    return guest_thiscall(CLIP_CHOICE_EXISTS_VA, character + (uint32_t)offsetof(HasClipChoices, clip_choices), 1, &kind);
+}
+
+/* thiscall, one argument, popped by the target of a tail jump: ret 4 */
+void small_glue_character_has_clip_choice(void)
+{
+    g_eax = character_has_clip_choice(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int small_writes_character_has_clip_choice(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, CLIP_CHOICE_RNG_VA, sizeof(uint32_t));
+}
+
+/* 0x00013630: is the object a reference names still the one behind its handle? If not, forget both. */
+typedef struct {
+    uint32_t expected;           /* +0x00  what the handle's first word was */
+    uint32_t handle;             /* +0x04  0: none */
+} CheckedReference;
+_Static_assert(sizeof(CheckedReference) == 8, "CheckedReference layout");
+
+static bool checked_reference_holds(CheckedReference *ref)
+{
+    if (!ref->handle)
+        return false;
+    if (*GUEST(const uint32_t, ref->handle) == ref->expected)
+        return true;
+    ref->expected = 0;
+    ref->handle = 0;
+    return false;
+}
+
+/* every caller reads the low byte only */
+void small_glue_checked_reference_holds(void) { g_eax = checked_reference_holds(GUEST(CheckedReference, g_ecx)); guest_return(0); }
+
+int small_writes_checked_reference_holds(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(CheckedReference)); }
 
 /* 0x0003FE00: the word at +8 of the object. */
 typedef struct { uint32_t unknown_0x00[2]; uint32_t field_0x08; } HasField08Word;
@@ -4131,6 +4419,30 @@ static void ready_scale_reset(ReadyScale28 *o)
     o->scale = 1.0f;
 }
 
+/* More of the same, all reached through vtables only: 0x000B8500, 0x000B85E0 (the runtime class records of the
+ * two shapes built at 0x000B8000 and 0x000B8380), and a class' type number, 0x000C7820. */
+void small_glue_addr_270a14(void) { g_eax = 0x00270A14u; guest_return(0); }   /* 0x000B8500 */
+void small_glue_addr_270a3c(void) { g_eax = 0x00270A3Cu; guest_return(0); }   /* 0x000B85E0 */
+void small_glue_const_11(void)    { g_eax = 0x0B; guest_return(0); }          /* 0x000C7820 */
+
+/* 0x000C72E0: a constructor with nothing of its own: the base's (0x0004F510, which does nothing). */
+#define EMPTY_BASE_CONSTRUCT_VA 0x0004F510u
+static uint32_t empty_class_construct(uint32_t self)
+{
+    guest_thiscall(EMPTY_BASE_CONSTRUCT_VA, self, 0, NULL);
+    return self;
+}
+
+/* thiscall; plain ret; one saved register; the object */
+void small_glue_empty_class_construct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = empty_class_construct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
 void small_glue_ready_scale_reset(void) { ready_scale_reset(GUEST(ReadyScale28, g_ecx)); guest_return(0); }
 
 int small_writes_ready_scale(GuestRange *out, int max)
@@ -4891,6 +5203,23 @@ int small_writes_init_cos_a(GuestRange *out, int max)
 int small_writes_init_cos_b(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, 0x00286FC0u, 4u);
+}
+
+/* 0x00121800 (slot +0x20 of the effect-part vtables 0x00236F18, 0x00236F48 and 0x00236F78): run the
+ * part's own method at +0x14: nothing in the first class, placing its particles in the other two. */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t place_particles; } EffectPartVtable;       /* +0x14  () */
+_Static_assert(offsetof(EffectPartVtable, place_particles) == 0x14, "EffectPartVtable layout");
+
+static void effect_part_place(uint32_t part)
+{
+    guest_thiscall(GUEST(const EffectPartVtable, GUEST_U32(part))->place_particles, part, 0, NULL);
+}
+
+/* thiscall; a tail jump into the method, which takes no argument; no result */
+void small_glue_effect_part_place(void)
+{
+    effect_part_place(g_ecx);
+    guest_return(0);
 }
 
 /* 0x00135A50 / 0x00135A60: tail-forward to the setter at 0x12C550 /
@@ -5898,6 +6227,37 @@ static uint32_t body_attribute_2(uint32_t body_va)
 
 void small_glue_body_attribute_2(void) { g_eax = body_attribute_2(g_ecx); guest_return(0); }
 
+/* 0x0007D3C0 (slot +0x40 of the same 15 vtables): set that attribute, with the body's own method
+ * (0x0012AD60 in every class): checked with DAH_READABLE=trace. */
+typedef struct { uint8_t unknown_0x00[0x38]; uint32_t attribute_set; } BodyAttributeVtable;   /* +0x38: (value, index) */
+_Static_assert(offsetof(BodyAttributeVtable, attribute_set) == 0x38, "BodyAttributeVtable layout");
+
+static void body_attribute_2_set(uint32_t body_va, uint32_t value)
+{
+    const uint32_t arguments[2] = { value, BODY_ATTRIBUTE_2 };
+    const uint32_t vtable = GUEST(const PhysicsBodyHead, body_va)->vtable;
+    guest_thiscall(GUEST(const BodyAttributeVtable, vtable)->attribute_set, body_va, 2, arguments);
+}
+
+void small_glue_body_attribute_2_set(void) { body_attribute_2_set(g_ecx, guest_arg(0)); guest_return(4); }
+
+/* 0x0007D420 (slot +0x4C of one body class's vtable, 0x0022C7A0): put the body into the physics world or take it out
+ * (0x00128F50, not readable yet: its first argument says which, it does not read the second). */
+#define BODY_SET_ACTIVE_VA 0x00128F50u
+
+static void body_set_active(uint32_t body_va, uint32_t active, uint32_t unread)
+{
+    const uint32_t arguments[2] = { active, unread };
+    guest_thiscall(BODY_SET_ACTIVE_VA, body_va, 2, arguments);
+}
+
+/* a tail jump whose target pops the two arguments: ret 8; no result */
+void small_glue_body_set_active(void)
+{
+    body_set_active(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
 /* 0x0012C3E0: a body's position (slot +0x1C of the vtable 0x002377C8): that of its physics
  * object, less a fixed offset turned with the body when it has one. */
 #define VEC3_TURN_VA 0x000D5D30u   /* registers: out, vector; (quaternion) */
@@ -6073,6 +6433,46 @@ int small_writes_body_pair_orientation(GuestRange *out, int max)
     if (!body_orientation_is_known(pair->body) || (pair->second && !body_orientation_is_known(pair->second)))
         return -1;
     return add_write_range(out, max, 0, guest_arg(0), sizeof(float) * 4);
+}
+
+/* 0x00135650 (slot +0x54 of 0x00237FA8, a thing of one body): the same of its body. */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t body; } OneBodyThing;           /* +0x18 */
+_Static_assert(offsetof(OneBodyThing, body) == 0x18, "OneBodyThing layout");
+
+static void one_body_orientation(const OneBodyThing *thing, uint32_t out)
+{
+    guest_thiscall(wrapped_body_vtable(thing->body)->orientation, thing->body, 1, &out);
+}
+
+/* a tail jump: (out), ret 4; no caller of the slot reads a result */
+void small_glue_one_body_orientation(void)
+{
+    one_body_orientation(GUEST(const OneBodyThing, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+int small_writes_one_body_orientation(GuestRange *out, int max)
+{
+    if (!body_orientation_is_known(GUEST(const OneBodyThing, g_ecx)->body))
+        return -1;
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(float) * 4);
+}
+
+/* 0x0012B810 (slot +0x94 of the character proxy 0x002376E8): a vector that this class always gives as zero. */
+#define PROXY_ZERO_VECTOR_VA 0x00278BECu         /* three floats */
+
+static void proxy_zero_vector(uint32_t *out)
+{
+    memcpy(out, GUEST(const uint32_t, PROXY_ZERO_VECTOR_VA), 3 * sizeof(uint32_t));
+}
+
+/* thiscall (out); ret 4; eax = out */
+void small_glue_proxy_zero_vector(void)
+{
+    const uint32_t out = guest_arg(0);
+    proxy_zero_vector(GUEST(uint32_t, out));
+    g_eax = out;
+    guest_return(4);
 }
 
 /* 0x001327F0 (slot +0x1C of six of the body classes): the body's position: its motion's when it
@@ -6571,4 +6971,1068 @@ void small_glue_class_member_at(void)
     g_eax = class_member_at(GUEST(const ClassDescription, g_ecx), (int32_t)index);
     g_esp = entry;
     guest_return(4);
+}
+
+/* 0x000B9280, 0x000B92A0: the two functions a class description may have for its objects, found through its table at
+ * +0x10: the first answers something about an object (0 without the function), the other does something to it. */
+typedef struct { uint32_t answer, unknown_0x04, act; } ClassObjectFunctions;         /* cdecl (object), or 0 */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t functions; } ClassWithFunctions;       /* or 0 */
+_Static_assert(offsetof(ClassWithFunctions, functions) == 0x10, "ClassWithFunctions layout");
+_Static_assert(offsetof(ClassObjectFunctions, act) == 8, "ClassObjectFunctions layout");
+
+static uint32_t class_object_answer(const ClassWithFunctions *c, uint32_t object)
+{
+    const uint32_t function = c->functions ? GUEST(const ClassObjectFunctions, c->functions)->answer : 0;
+    return function ? guest_thiscall(function, object, 1, &object) : 0;
+}
+
+static void class_object_act(const ClassWithFunctions *c, uint32_t object)
+{
+    const uint32_t function = c->functions ? GUEST(const ClassObjectFunctions, c->functions)->act : 0;
+    if (function)
+        guest_thiscall(function, object, 1, &object);
+}
+
+/* Both: thiscall (object), ret 4. The function is whatever the class has: small_writes_decline. */
+void small_glue_class_object_answer(void)
+{
+    g_eax = class_object_answer(GUEST(const ClassWithFunctions, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* no caller reads a result */
+void small_glue_class_object_act(void)
+{
+    class_object_act(GUEST(const ClassWithFunctions, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+
+/* ---- the title object's and the blocks' small methods ---- */
+
+/* 0x000D9B10: construct the object in the storage at [0x00250B00] (globals.c reads its flags and byte
+ * setting), if there is any. */
+#define STORAGE_250B00_VA    0x00250B00u
+#define CONSTRUCT_233910_VA  0x000D9A90u     /* thiscall (); not readable yet */
+
+static void object_250b00_create(void)
+{
+    const uint32_t storage = GUEST_U32(STORAGE_250B00_VA);
+    if (storage)
+        guest_thiscall(CONSTRUCT_233910_VA, storage, 0, NULL);
+}
+
+/* no arguments; plain ret (a tail jump); its one caller (0x000D8430) uses no result. It joins a list and
+ * signals an event of the system's: small_writes_decline. */
+void small_glue_object_250b00_create(void)
+{
+    object_250b00_create();
+    guest_return(0);
+}
+
+/* 0x000D9C20: the console's language, a number from 1 (English when the setting makes no sense). */
+#define CONSOLE_LANGUAGE_VA  0x00142E8Cu     /* the Xbox library's XGetLanguage */
+
+static uint32_t console_language(void) { return guest_call(CONSOLE_LANGUAGE_VA, 0, 0, 0, NULL); }
+
+void small_glue_console_language(void)       /* no arguments; plain ret (a tail jump) */
+{
+    g_eax = console_language();
+    guest_return(0);
+}
+
+/* The title's own object, which the holder at [0x00250B6C] has at +0x24 (vtable 0x0022B510, on top of
+ * 0x00233B18 and 0x00233A40); resources.h knows it as the ResourceManager. */
+#define TITLE_OBJECT_GET_VA  0x000DAAF0u     /* () */
+#define TITLE_ANSWERS_NO_VA  0x000E19B0u     /* the method +0x24 of all three classes: 0 */
+typedef struct {
+    uint8_t  unknown_0x00[0x24];
+    uint32_t ask;                /* +0x24  (what) */
+    uint8_t  unknown_0x28[0x08];
+    uint32_t stage_begin;        /* +0x30  (stage: a CRC, 0) */
+    uint8_t  unknown_0x34[0x0C];
+    uint32_t run;                /* +0x40  (); 0x000DB610 */
+} TitleMethods;
+_Static_assert(offsetof(TitleMethods, stage_begin) == 0x30, "TitleMethods layout");
+_Static_assert(offsetof(TitleMethods, run) == 0x40, "TitleMethods layout");
+
+static const TitleMethods *title_methods(uint32_t title_va) { return GUEST(const TitleMethods, GUEST_U32(title_va)); }
+
+/* 0x000DAAE0: run the title. Its method starts everything up and then loops for ever: this does not
+ * return in the game. */
+static void title_run(void)
+{
+    const uint32_t title = GUEST(const Global250B6C, GUEST_U32(GLOBAL_250B6C_VA))->field_0x24;
+    guest_thiscall(title_methods(title)->run, title, 0, NULL);
+}
+
+/* no arguments; plain ret (a tail jump; its caller 0x0006B790 pushes none); no result.
+ * small_writes_decline. */
+void small_glue_title_run(void)
+{
+    title_run();
+    guest_return(0);
+}
+
+/* 0x000E5850: ask the title object about what an object keeps at +0x04. The game's answers 0 to
+ * everything. */
+typedef struct { uint32_t unknown_0x00, subject; } AskedAbout;                             /* +0x04 */
+
+static uint32_t title_ask_about(const AskedAbout *object)
+{
+    const uint32_t title = guest_call(TITLE_OBJECT_GET_VA, 0, 0, 0, NULL);
+    return guest_thiscall(title_methods(title)->ask, title, 1, &object->subject);
+}
+
+/* thiscall; plain ret; one saved register; the result is the method's (0x0010A3E0 uses it) */
+void small_glue_title_ask_about(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = title_ask_about(GUEST(const AskedAbout, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The game's method stores nothing; another would be declined. */
+int small_writes_title_ask_about(GuestRange *out, int max)
+{
+    const uint32_t title = GUEST(const Global250B6C, GUEST_U32(GLOBAL_250B6C_VA))->field_0x24;
+    (void)out; (void)max;
+    return title_methods(title)->ask == TITLE_ANSWERS_NO_VA ? 0 : -1;
+}
+
+/* 0x000DAB80 (slot +0x2C of the title object's vtables): destroy and free the object kept at +0x18. */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t owned; } OwnerAt18;                  /* +0x18 */
+typedef struct { uint32_t destroy; } OwnedAt18Class;                                      /* +0x00  (flags) */
+
+static void owned_at_18_delete(OwnerAt18 *owner)
+{
+    const uint32_t owned = owner->owned, destroy_and_free = 1;
+    if (owned)
+        guest_thiscall(GUEST(const OwnedAt18Class, GUEST_U32(owned))->destroy, owned, 1, &destroy_and_free);
+    owner->owned = 0;
+}
+
+/* thiscall; plain ret; one saved register; no result. A destructor of another class:
+ * small_writes_decline. */
+void small_glue_owned_at_18_delete(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    owned_at_18_delete(GUEST(OwnerAt18, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000DB150: the first resources are loaded: the title begins the stage with this name (a CRC; the word
+ * is not known). 0x000DB5E0 stores this routine's address in the title object at +0x20. */
+#define STAGE_AFTER_FIRST_LOAD 0x6AE1B56Au
+
+static uint32_t title_first_loaded(uint32_t title_va)
+{
+    static const uint32_t arguments[2] = { STAGE_AFTER_FIRST_LOAD, 0 };
+    return guest_thiscall(title_methods(title_va)->stage_begin, title_va, 2, arguments);
+}
+
+/* thiscall; plain ret; it is called through that pointer, so the method's result is handed on. small_writes_decline. */
+void small_glue_title_first_loaded(void)
+{
+    g_eax = title_first_loaded(g_ecx);
+    guest_return(0);
+}
+
+/* 0x000DDC70: take back a block that was asked for: if it is in the second of its states, its user is told
+ * to let go; the request forgets the user, and it is counted. */
+#define REQUEST_RECORD_VA 0x000DB8C0u        /* thiscall (request) */
+enum { REQUEST_STATE_BITS = 0x3E, REQUEST_STATE_IN_USE = 0x02 };
+typedef struct { uint8_t unknown_0x00[0x12]; uint8_t state; } RequestRecord;               /* +0x12 */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t user; } BlockRequest;                /* +0x14 */
+typedef struct { uint32_t unknown_0x00, let_go; } BlockUserClass;                          /* +0x04  () */
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t system;             /* +0x1C  RecordSystem * */
+    uint8_t  unknown_0x20[0x0C];
+    uint32_t taken_back;         /* +0x2C */
+} BlockRequests;
+_Static_assert(offsetof(BlockRequests, taken_back) == 0x2C, "BlockRequests layout");
+
+static void block_request_take_back(BlockRequests *requests, uint32_t request_va)
+{
+    BlockRequest *request = GUEST(BlockRequest, request_va);
+    const uint32_t record = guest_thiscall(REQUEST_RECORD_VA, requests->system, 1, &request_va);
+
+    if ((GUEST(const RequestRecord, record)->state & REQUEST_STATE_BITS) == REQUEST_STATE_IN_USE && request->user)
+        guest_thiscall(GUEST(const BlockUserClass, GUEST_U32(request->user))->let_go, request->user, 0, NULL);
+    request->user = 0;
+    requests->taken_back++;
+}
+
+/* thiscall (request); ret 4; two saved registers; its one caller (0x0019FDF0) uses no result. The user is
+ * told through its own method: small_writes_decline. */
+void small_glue_block_request_take_back(void)
+{
+    const uint32_t entry = g_esp, request = guest_arg(0);
+    g_esp = entry - 8u;
+    block_request_take_back(GUEST(BlockRequests, g_ecx), request);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000DCD40: a file the block loader asked for is open (a method of the loader's second base, at +0x04).
+ * A number without the high bit is a file of a list: its handle is kept there. The others go by the
+ * loader's stage: 2, 6 and 11 each have a routine for the whole loader; at 15 the handle is kept too and
+ * the stage becomes 14. At any other stage nothing is done. */
+#define LOADER_OPENED_2_VA   0x000DBFC0u     /* all: thiscall on the loader, the same four arguments */
+#define LOADER_OPENED_6_VA   0x000DC910u
+#define LOADER_OPENED_11_VA  0x000DCA40u     /* none readable yet */
+enum { LOADER_FILE_SPECIAL = 0x8000000, LOADER_FILE_NUMBER = 0x7FFFFFF };
+enum { LOADER_STAGE_2 = 2, LOADER_STAGE_6 = 6, LOADER_STAGE_11 = 11, LOADER_STAGE_14 = 14, LOADER_STAGE_15 = 15 };
+typedef struct {
+    uint32_t vtable, second_vtable;
+    uint8_t  unknown_0x08[8];
+    uint32_t stage;              /* +0x10 */
+    uint8_t  unknown_0x14[0xB94];
+    uint32_t file[1];            /* +0xBA8  the handles; how many is not known */
+} BlockLoader;
+_Static_assert(offsetof(BlockLoader, second_vtable) == 0x04, "BlockLoader layout");
+_Static_assert(offsetof(BlockLoader, file) == 0xBA8, "BlockLoader layout");
+typedef struct { uint32_t unknown_0x00, handle, unknown_0x08, number; } OpenedFile;       /* the arguments */
+
+static uint32_t loader_from_second_base(uint32_t base_va) { return base_va - (uint32_t)offsetof(BlockLoader, second_vtable); }
+
+static void loader_file_opened(uint32_t loader_va, const OpenedFile *opened)
+{
+    BlockLoader *loader = GUEST(BlockLoader, loader_va);
+    const uint32_t arguments[4] = { opened->unknown_0x00, opened->handle, opened->unknown_0x08, opened->number };
+
+    if (!(opened->number & LOADER_FILE_SPECIAL)) {
+        loader->file[opened->number] = opened->handle;
+        return;
+    }
+    switch (loader->stage) {
+    case LOADER_STAGE_2:  guest_thiscall(LOADER_OPENED_2_VA, loader_va, 4, arguments); break;
+    case LOADER_STAGE_6:  guest_thiscall(LOADER_OPENED_6_VA, loader_va, 4, arguments); break;
+    case LOADER_STAGE_11: guest_thiscall(LOADER_OPENED_11_VA, loader_va, 4, arguments); break;
+    case LOADER_STAGE_15:
+        loader->file[opened->number & LOADER_FILE_NUMBER] = opened->handle;
+        loader->stage = LOADER_STAGE_14;
+        break;
+    default: break;
+    }
+}
+
+/* thiscall on the second base (?, handle, ?, number); ret 16, a tail jump for three stages; the original
+ * stores the number back in its slot unchanged. A callback of the file system: no result. */
+void small_glue_loader_file_opened(void)
+{
+    loader_file_opened(loader_from_second_base(g_ecx), GUEST(const OpenedFile, g_esp + 4u));
+    guest_return(16);
+}
+
+/* The stage on every path, and the handle's place; the three other routines start reads: declined. */
+int small_writes_loader_file_opened(GuestRange *out, int max)
+{
+    const uint32_t loader_va = loader_from_second_base(g_ecx), number = guest_arg(3);
+    const uint32_t stage = GUEST(const BlockLoader, loader_va)->stage;
+    const bool special = (number & LOADER_FILE_SPECIAL) != 0;
+
+    if (special && (stage == LOADER_STAGE_2 || stage == LOADER_STAGE_6 || stage == LOADER_STAGE_11))
+        return -1;
+    const int n = add_write_range(out, max, 0, loader_va + (uint32_t)offsetof(BlockLoader, stage), sizeof(uint32_t));
+    if (special && stage != LOADER_STAGE_15)
+        return n;
+    return add_write_range(out, max, n, loader_va + (uint32_t)offsetof(BlockLoader, file)
+                           + (special ? number & LOADER_FILE_NUMBER : number) * (uint32_t)sizeof(uint32_t), sizeof(uint32_t));
+}
+
+/* ---- the scripts' "graphics" library: functions that answer nothing ---- */
+
+#define GRAPHICS_GLOBAL_VA      0x00250E60u  /* -> the graphics object */
+#define SCRIPT_VALUE_IS_NIL_VA  0x00139490u  /* thiscall on the script's state (index); al */
+typedef struct {
+    uint8_t  unknown_0x00[0x50];
+    uint32_t release_front_buffer;           /* +0x50  () */
+    uint32_t unknown_0x54;
+    uint32_t disable_back_buffer;            /* +0x58  () */
+} GraphicsMethods;
+_Static_assert(offsetof(GraphicsMethods, disable_back_buffer) == 0x58, "GraphicsMethods layout");
+typedef struct { uint8_t unknown_0x00[0xD8]; uint8_t clears_colour; } GraphicsObject;      /* +0xD8 */
+
+/* 0x000E4470: graphics.ReleaseFrontBuffer() */
+static uint32_t script_release_front_buffer(void)
+{
+    const uint32_t graphics = GUEST_U32(GRAPHICS_GLOBAL_VA);
+    guest_thiscall(GUEST(const GraphicsMethods, GUEST_U32(graphics))->release_front_buffer, graphics, 0, NULL);
+    return 0;
+}
+
+/* 0x000E4490: graphics.DisableBackBuffer() */
+static uint32_t script_disable_back_buffer(void)
+{
+    const uint32_t graphics = GUEST_U32(GRAPHICS_GLOBAL_VA);
+    guest_thiscall(GUEST(const GraphicsMethods, GUEST_U32(graphics))->disable_back_buffer, graphics, 0, NULL);
+    return 0;
+}
+
+/* 0x000E44A0: graphics.ClearColorBuffer(on): a switch of the graphics object, off for nil */
+static uint32_t script_clear_color_buffer(uint32_t script)
+{
+    const uint32_t first = 1;
+    const bool nil = (guest_thiscall(SCRIPT_VALUE_IS_NIL_VA, script, 1, &first) & 0xFFu) != 0;
+    GUEST(GraphicsObject, GUEST_U32(GRAPHICS_GLOBAL_VA))->clears_colour = !nil;
+    return 0;
+}
+
+/* all three: the script's state in ecx; plain ret; the result is how many values go back to the script.
+ * The first two reach the graphics library: small_writes_decline. */
+void small_glue_script_release_front_buffer(void) { g_eax = script_release_front_buffer(); guest_return(0); }
+void small_glue_script_disable_back_buffer(void) { g_eax = script_disable_back_buffer(); guest_return(0); }
+void small_glue_script_clear_color_buffer(void) { g_eax = script_clear_color_buffer(g_ecx); guest_return(0); }
+
+int small_writes_script_clear_color_buffer(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, GUEST_U32(GRAPHICS_GLOBAL_VA) + (uint32_t)offsetof(GraphicsObject, clears_colour), 1);
+}
+
+
+/* 0x000B94D0 (from 0x00187380): the places of all pointers to other objects inside an object, by the
+ * description of its class: the members of that kind (some hold several in a row) and the arrays of them. */
+extern __thread uint32_t g_fs_base;
+#define CLASS_POINTER_MEMBERS_VA    0x000B93D0u   /* thiscall (what sorts them, list *): numbers of the members */
+#define CLASS_MEMBER_COUNT_VA       0x000BA020u   /* thiscall (): MemberPlace.count */
+#define POINTER_LIST_RESERVE_VA     0x000B9F30u   /* cdecl (list, capacity, element size) */
+#define POINTER_LIST_DOUBLE_VA      0x000B9FA0u   /* cdecl (list, element size) */
+#define POINTER_LIST_MANAGER_VA     0x00270A80u   /* -> the memory manager */
+#define POINTER_LIST_TAG            0x12u
+#define POINTER_LIST_NOT_OWN        0x80000000u
+#define CLASS_POINTERS_HANDLER_VA   0x001AB028u
+enum { MEMBER_IS_POINTER = 0x12, MEMBER_IS_ARRAY = 0x13 };
+typedef struct { uint32_t block; int32_t count; uint32_t capacity; } PointerList;
+typedef struct { uint32_t block; int32_t count; } MemberArray;
+typedef struct {
+    uint32_t unknown_0x00[2];
+    uint16_t kind;               /* +0x08 */
+    int16_t  count;              /* +0x0A */
+    uint16_t unknown_0x0C;
+    uint16_t offset;             /* +0x0E  in the object */
+} MemberPlace;                   /* a ClassMember */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t release; } PointerListManagerVtable;  /* +0x14  (block, bytes, tag) */
+_Static_assert(sizeof(MemberPlace) == sizeof(ClassMember), "MemberPlace size");
+_Static_assert(offsetof(MemberPlace, offset) == 0x0E, "MemberPlace layout");
+_Static_assert(offsetof(PointerListManagerVtable, release) == 0x14, "PointerListManagerVtable layout");
+
+static void pointer_places_append_row(uint32_t list_va, uint32_t first, int32_t count)
+{
+    PointerList *list = GUEST(PointerList, list_va);
+    const int32_t needed = (int32_t)((uint32_t)list->count + (uint32_t)count);
+    const int32_t capacity = (int32_t)(list->capacity & ~POINTER_LIST_NOT_OWN), twice = (int32_t)((uint32_t)capacity * 2u);
+    if (capacity < needed) {
+        const uint32_t args[3] = { list_va, (uint32_t)(needed < twice ? twice : needed), (uint32_t)sizeof(uint32_t) };
+        guest_call(POINTER_LIST_RESERVE_VA, 0, 0, 3, args);
+    }
+    for (int32_t i = 0; i < count; i++)
+        GUEST(uint32_t, list->block)[list->count++] = first + (uint32_t)i * (uint32_t)sizeof(uint32_t);
+}
+
+static void pointer_places_append_array(uint32_t list_va, const MemberArray *array)
+{
+    PointerList *list = GUEST(PointerList, list_va);
+    for (int32_t i = 0; i < array->count; i++) {
+        const uint32_t place = array->block + (uint32_t)i * (uint32_t)sizeof(uint32_t);
+        if (list->count == (int32_t)(list->capacity & ~POINTER_LIST_NOT_OWN)) {
+            const uint32_t args[2] = { list_va, (uint32_t)sizeof(uint32_t) };
+            guest_call(POINTER_LIST_DOUBLE_VA, 0, 0, 2, args);
+        }
+        GUEST(uint32_t, list->block)[list->count] = place;
+        list->count++;
+    }
+}
+
+static void member_append_pointers(uint32_t member_va, uint32_t object, uint32_t list_va)
+{
+    const MemberPlace *member = GUEST(const MemberPlace, member_va);
+    if (member->kind == MEMBER_IS_POINTER) {
+        const bool counted = guest_thiscall(CLASS_MEMBER_COUNT_VA, member_va, 0, NULL) != 0;
+        const uint32_t count = counted ? guest_thiscall(CLASS_MEMBER_COUNT_VA, member_va, 0, NULL) : 1;
+        pointer_places_append_row(list_va, object + member->offset, (int32_t)count);
+    } else if (member->kind == MEMBER_IS_ARRAY) {
+        pointer_places_append_array(list_va, GUEST(const MemberArray, object + member->offset));
+    }
+}
+
+/* `numbers_va`: room for the list of the members' numbers, `sorter_va` for a byte that is not looked at. */
+static void class_find_pointers(uint32_t class_va, uint32_t object, uint32_t list_va, uint32_t numbers_va, uint32_t sorter_va)
+{
+    PointerList *numbers = GUEST(PointerList, numbers_va);
+    const uint32_t wanted[2] = { sorter_va, numbers_va };
+    *numbers = (PointerList){ 0, 0, POINTER_LIST_NOT_OWN };
+    guest_thiscall(CLASS_POINTER_MEMBERS_VA, class_va, 2, wanted);
+    for (int32_t i = 0; i < numbers->count; i++) {
+        const uint32_t number = GUEST(const uint32_t, numbers->block)[i];
+        member_append_pointers(guest_thiscall(class_description_vtable(class_va)->member_at, class_va, 1, &number), object, list_va);
+    }
+    if (numbers->capacity & POINTER_LIST_NOT_OWN)
+        return;
+    const uint32_t args[3] = { numbers->block, numbers->capacity * (uint32_t)sizeof(uint32_t), POINTER_LIST_TAG };
+    const uint32_t manager = GUEST_U32(POINTER_LIST_MANAGER_VA);
+    guest_thiscall(GUEST(const PointerListManagerVtable, GUEST_U32(manager))->release, manager, 3, args);
+}
+
+/* thiscall (object, list *); ret 8; the caller reads no result. The frame: an exception record, the list of
+ * numbers, three more words, up to four saved registers. The lists grow and are freed through the memory
+ * manager: small_writes_decline. */
+void small_glue_class_find_pointers(void)
+{
+    const uint32_t entry = g_esp, object = guest_arg(0), list = guest_arg(1), chain = GUEST_U32(g_fs_base);
+    GUEST_U32(entry - 0x04u) = 0;
+    GUEST_U32(entry - 0x08u) = CLASS_POINTERS_HANDLER_VA;
+    GUEST_U32(entry - 0x0Cu) = chain;
+    GUEST_U32(g_fs_base) = entry - 0x0Cu;
+    g_esp = entry - 0x34u;
+    class_find_pointers(g_ecx, object, list, entry - 0x18u, entry - 0x21u);
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    guest_return(8);
+}
+
+
+/* 0x0011C760 (slot +0x0C of the class with the vtable 0x00236AB8): what the class under it has there, 0x0010D870,
+ * unchanged: note the world's time at +0x10 and tell the object it is about. */
+#define BASE_START_NOTED_VA 0x0010D870u      /* thiscall () */
+
+/* thiscall, no arguments; the original is a jump. What 0x0010D870 returns is handed on, whoever may read it: the
+ * slot's callers are not known. It calls other objects: small_writes_decline. */
+void small_glue_start_noted_as_base(void)
+{
+    g_eax = guest_thiscall(BASE_START_NOTED_VA, g_ecx, 0, NULL);
+    guest_return(0);
+}
+
+
+/* ---- the console's region, as the game uses it ---- */
+#define CONSOLE_REGION_VA    0x00142E32u     /* the Xbox library's XGetGameRegion, () */
+enum { REGION_AMERICA = 1, REGION_JAPAN = 2, REGION_ELSEWHERE = 4 };
+#define DATE_YEAR_FIRST_VA   0x002337ACu     /* "%Y/%m/%d" */
+#define DATE_DAY_FIRST_VA    0x002337B8u     /* "%d/%m/%Y" */
+#define DATE_MONTH_FIRST_VA  0x002337C4u     /* "%m/%d/%Y" */
+
+/* 0x000D8400: how a date is written in the console's region: a format for the runtime's strftime. */
+static uint32_t region_date_format(void)
+{
+    switch (guest_call(CONSOLE_REGION_VA, 0, 0, 0, NULL)) {
+    case REGION_JAPAN:     return DATE_YEAR_FIRST_VA;
+    case REGION_ELSEWHERE: return DATE_DAY_FIRST_VA;
+    default:               return DATE_MONTH_FIRST_VA;
+    }
+}
+
+/* 0x000D9C30: the region as the scripts are told it: 0 Japan, 1 America, 2 any other. */
+static uint32_t region_for_scripts(void)
+{
+    switch (guest_call(CONSOLE_REGION_VA, 0, 0, 0, NULL)) {
+    case REGION_AMERICA: return 1;
+    case REGION_JAPAN:   return 0;
+    default:             return 2;
+    }
+}
+
+/* both: no arguments; plain ret; the setting is read into the library's own frame: small_writes_none */
+void small_glue_region_date_format(void) { g_eax = region_date_format(); guest_return(0); }
+void small_glue_region_for_scripts(void) { g_eax = region_for_scripts(); guest_return(0); }
+
+/* 0x000D80B0: how many bytes of memory can still be had in one piece: feel for it by taking and giving back
+ * pieces, each twice the last, until one is refused; then go on from the largest that was given. */
+#define MEMORY_TAKE_VA       0x000B4383u     /* stdcall (bytes, highest address, alignment, protection) -> address or 0 */
+#define MEMORY_GIVE_BACK_VA  0x000B43F3u     /* stdcall (address) */
+enum { PAGE_BYTES_4K = 0x1000, MEMORY_READ_WRITE = 4 };
+
+static bool memory_piece_can_be_had(uint32_t bytes)
+{
+    const uint32_t arguments[4] = { bytes, 0xFFFFFFFFu, PAGE_BYTES_4K, MEMORY_READ_WRITE };
+    const uint32_t piece = guest_thiscall(MEMORY_TAKE_VA, 0, 4, arguments);
+    if (piece)
+        guest_thiscall(MEMORY_GIVE_BACK_VA, 0, 1, &piece);
+    return piece != 0;
+}
+
+static uint32_t memory_largest_piece(void)
+{
+    uint32_t known = 0, more;
+    for (;;) {
+        for (more = 2; memory_piece_can_be_had(known + more); more *= 2)
+            ;
+        more /= 2;
+        if (more <= 1)
+            return known + more;
+        known += more;
+    }
+}
+
+/* no arguments; plain ret; two saved registers. The system's page tables: small_writes_decline. */
+void small_glue_memory_largest_piece(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = memory_largest_piece();
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ---- a file on the disc or the hard disk (class 0x00233980) ----
+ *
+ * All five are thiscall on the file and end in the Xbox library's file routines, which reach the system:
+ * small_writes_decline. */
+#define FILE_READ_VA         0x000B1205u     /* stdcall (handle, to, bytes, bytes read out, 0) -> succeeded? */
+#define FILE_SEEK_VA         0x000B144Cu     /* stdcall (handle, distance, 0, from where) -> position or -1 */
+#define FILE_SIZE_VA         0x000B1673u     /* stdcall (handle, 0) */
+#define FILE_CREATE_VA       0x000B200Cu     /* stdcall (path, access, sharing, 0, disposition, attributes, 0) */
+#define FILE_CLOSE_HANDLE_VA 0x000B1FEEu     /* stdcall (handle) */
+#define FILE_PATH_VA         0x000DA9A0u     /* registers: name, path out */
+#define FILE_READ_FAILED_VA  0x000C7E80u     /* thiscall (bytes asked for); does nothing in the shipped game */
+#define FILE_FAILED          0xFFFFFFFFu
+enum {
+    FILE_READS = 0x01, FILE_WRITES = 0x02, FILE_KEEPS_OLD = 0x04, FILE_STARTS_EMPTY = 0x08,
+    FILE_MAY_FAIL = 0x40, FILE_WHOLE_SECTORS = 0x80
+};
+#define ACCESS_READ          0x80000000u
+#define ACCESS_WRITE         0x40000000u
+#define UNBUFFERED           0x20000000u
+enum { CREATE_EMPTY = 2, OPEN_THERE = 3, OPEN_OR_CREATE = 4, SHARE_READING = 1, FILE_BLOCK_BYTES = 0x1000 };
+enum { FILE_PATH_BYTES = 0x104 };
+
+typedef struct {
+    uint32_t vtable;
+    uint32_t handle;             /* +0x04  0: not open */
+    uint32_t flags;              /* +0x08  FILE_... */
+} DiscFile;
+_Static_assert(offsetof(DiscFile, flags) == 0x08, "DiscFile layout");
+
+/* 0x000D9FA0: read from the file's place on: as many bytes as asked for, or whole blocks for a file opened
+ * without the system's buffer. A read that failed is reported, unless the file's flags allow for it.
+ * Returns how many bytes came. */
+static uint32_t disc_file_read(uint32_t self, uint32_t to, uint32_t bytes, uint32_t count_va)
+{
+    const DiscFile *file = GUEST(const DiscFile, self);
+    const uint32_t wanted = file->flags & FILE_WHOLE_SECTORS
+        ? (bytes + FILE_BLOCK_BYTES - 1u) & ~(FILE_BLOCK_BYTES - 1u) : bytes;
+    const uint32_t arguments[5] = { file->handle, to, wanted, count_va, 0 };
+    if (guest_thiscall(FILE_READ_VA, 0, 5, arguments) == 0 && !(file->flags & FILE_MAY_FAIL)
+        && GUEST_U32(count_va) != bytes && GUEST_U32(count_va) != wanted)
+        guest_thiscall(FILE_READ_FAILED_VA, self, 1, &bytes);
+    return GUEST_U32(count_va);
+}
+
+/* (to, bytes); ret 8; three saved registers; the count is written over the second argument */
+void small_glue_disc_file_read(void)
+{
+    const uint32_t entry = g_esp, to = guest_arg(0), bytes = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    g_eax = disc_file_read(g_ecx, to, bytes, entry + 8u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x000DA000: go to a place in the file (from: 0 its start, 1 where it is, 2 its end). Did it work? */
+static bool disc_file_seek(const DiscFile *file, uint32_t distance, uint32_t from)
+{
+    const uint32_t arguments[4] = { file->handle, distance, 0, from };
+    return guest_thiscall(FILE_SEEK_VA, 0, 4, arguments) != FILE_FAILED;
+}
+
+/* (distance, from); ret 8; al */
+void small_glue_disc_file_seek(void)
+{
+    const bool worked = disc_file_seek(GUEST(const DiscFile, g_ecx), guest_arg(0), guest_arg(1));
+    g_eax = (g_eax & ~0xFFu) | worked;
+    guest_return(8);
+}
+
+/* 0x000DA020: the file's size in bytes; -1 when that fails. */
+static uint32_t disc_file_size(const DiscFile *file)
+{
+    const uint32_t arguments[2] = { file->handle, 0 };
+    return guest_thiscall(FILE_SIZE_VA, 0, 2, arguments);
+}
+
+/* plain ret */
+void small_glue_disc_file_size(void)
+{
+    g_eax = disc_file_size(GUEST(const DiscFile, g_ecx));
+    guest_return(0);
+}
+
+static uint32_t disc_file_access(uint32_t flags)
+{
+    if (flags & FILE_KEEPS_OLD)
+        return ACCESS_READ | ACCESS_WRITE;
+    return (flags & FILE_READS ? ACCESS_READ : 0) | (flags & FILE_WRITES ? ACCESS_WRITE : 0);
+}
+
+static uint32_t disc_file_disposition(uint32_t flags)
+{
+    if (flags & FILE_STARTS_EMPTY)
+        return CREATE_EMPTY;
+    return flags & FILE_KEEPS_OLD ? OPEN_OR_CREATE : OPEN_THERE;
+}
+
+/* 0x000DA030: open a file by name, for what the flags say. Did it work? */
+static bool disc_file_open(DiscFile *file, uint32_t name, uint32_t flags, uint32_t path_va)
+{
+    file->flags = flags;
+    *GUEST(char, path_va) = 0;
+    guest_call(FILE_PATH_VA, name, path_va, 0, NULL);
+    const uint32_t arguments[7] = { path_va, disc_file_access(flags), SHARE_READING, 0, disc_file_disposition(flags),
+                                    flags & FILE_WHOLE_SECTORS ? UNBUFFERED : 0, 0 };
+    const uint32_t handle = guest_thiscall(FILE_CREATE_VA, 0, 7, arguments);
+    file->handle = handle == FILE_FAILED ? 0 : handle;
+    return handle != FILE_FAILED;
+}
+
+/* (name, flags); ret 8; al; the path is a local above four saved registers */
+void small_glue_disc_file_open(void)
+{
+    const uint32_t entry = g_esp, name = guest_arg(0), flags = guest_arg(1), path = entry - FILE_PATH_BYTES;
+    g_esp = path - 0x10u;
+    const bool opened = disc_file_open(GUEST(DiscFile, g_ecx), name, flags, path);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | opened;
+    guest_return(8);
+}
+
+/* 0x000DA0F0: close the file, if it is open. Always true. */
+static bool disc_file_close(DiscFile *file)
+{
+    const uint32_t handle = file->handle;
+    if (handle)
+        guest_thiscall(FILE_CLOSE_HANDLE_VA, 0, 1, &handle);
+    file->handle = 0;
+    return true;
+}
+
+/* plain ret; al; one saved register */
+void small_glue_disc_file_close(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    const bool closed = disc_file_close(GUEST(DiscFile, g_ecx));
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | closed;
+    guest_return(0);
+}
+
+/* ---- an event other threads wait for: one word, the system's handle ---- */
+#define EVENT_CREATE_VA      0x000B40E2u     /* stdcall (0, stays set?, set?, name) -> handle or 0 */
+#define EVENT_WAIT_VA        0x000B42F1u     /* stdcall (handle, milliseconds) */
+#define WAIT_FOR_EVER        0xFFFFFFFFu
+#define WAIT_RAN_OUT         0x102u
+
+/* 0x000DA8D0: make the event: not set, and one waiter's passing clears it. Did it work? */
+static bool thread_event_create(uint32_t self)
+{
+    static const uint32_t arguments[4] = { 0, 0, 0, 0 };
+    const uint32_t handle = guest_thiscall(EVENT_CREATE_VA, 0, 4, arguments);
+    GUEST_U32(self) = handle;
+    return handle != 0;
+}
+
+/* thiscall; plain ret; al; one saved register. The system makes it: small_writes_decline. */
+void small_glue_thread_event_create(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    const bool made = thread_event_create(g_ecx);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | made;
+    guest_return(0);
+}
+
+/* 0x000DA920: wait for the event, so many milliseconds at most, or for ever when negative. False when the
+ * time ran out. */
+static bool thread_event_wait(uint32_t self, int32_t milliseconds)
+{
+    const uint32_t arguments[2] = { GUEST_U32(self), milliseconds < 0 ? WAIT_FOR_EVER : (uint32_t)milliseconds };
+    return guest_thiscall(EVENT_WAIT_VA, 0, 2, arguments) != WAIT_RAN_OUT;
+}
+
+/* thiscall (milliseconds); ret 4; al. Other threads run meanwhile: small_writes_decline. */
+void small_glue_thread_event_wait(void)
+{
+    const bool set = thread_event_wait(g_ecx, (int32_t)guest_arg(0));
+    g_eax = (g_eax & ~0xFFu) | set;
+    guest_return(4);
+}
+
+
+/* ---- what the graphics libraries of the scripts answer, and how all of them are set up ----
+ *
+ * Lua 4.0, through the title's own small layer: each routine below is a thiscall on the script's state. */
+#define SCRIPT_PUSH_STRING_VA    0x00139130u  /* (text) */
+#define SCRIPT_TABLE_NEW_VA      0x001391D0u  /* () */
+#define SCRIPT_POP_ONE_VA        0x001392C0u  /* () */
+#define SCRIPT_POP_VA            0x001392D0u  /* (count) */
+#define SCRIPT_REGISTER_VA       0x001392F0u  /* (library, name, function, a value it is given or 0) */
+#define SCRIPT_REGISTER_ALL_VA   0x001393B0u  /* (library, ScriptFunction[], how many) */
+#define SCRIPT_INTEGER_VA        0x001394F0u  /* (index) */
+#define SCRIPT_FLOAT_VA          0x00139510u  /* (index), the result on the x87 */
+#define SCRIPT_VALUE_ID_VA       0x00139580u  /* (index): the name checksum a registered value is */
+#define SCRIPT_TABLE_SET_VA      0x001395F0u  /* (name, function): in the table on top */
+#define SCRIPT_STATE_NEW_VA      0x00139690u  /* registers: how deep its stack may be */
+#define SCRIPT_TABLE_NAME_VA     0x00139880u  /* (library's name): the table on top is known by it */
+
+typedef struct { uint32_t name, function; } ScriptEntry;     /* name: its text's address */
+
+/* The two settings of the picture the scripts ask for. */
+typedef struct {
+    uint8_t  unknown_0x000[0x1F4];
+    uint32_t screen_ratio;       /* +0x1F4 */
+    uint8_t  unknown_0x1F8[0x40];
+    uint32_t video_standard;     /* +0x238  0, 1: PAL; anything else: NTSC */
+} ScreenSettings;
+_Static_assert(offsetof(ScreenSettings, screen_ratio) == 0x1F4, "ScreenSettings layout");
+_Static_assert(offsetof(ScreenSettings, video_standard) == 0x238, "ScreenSettings layout");
+enum { SCREEN_RATIOS = 3 };
+
+/* 0x000E3980: graphics.GetScreenRatio(). An unknown ratio answers whatever is on top of the script's stack
+ * (kept). */
+static uint32_t script_get_screen_ratio(uint32_t script)
+{
+    static const uint32_t names[SCREEN_RATIOS] = { 0x00234350u, 0x0023435Cu, 0x00234368u };   /* "STANDARD", "WIDESCREEN", "ANAMORPHIC" */
+    const uint32_t ratio = GUEST(const ScreenSettings, GUEST_U32(GRAPHICS_GLOBAL_VA))->screen_ratio;
+    if (ratio < SCREEN_RATIOS)
+        guest_thiscall(SCRIPT_PUSH_STRING_VA, script, 1, &names[ratio]);
+    return 1;
+}
+
+/* 0x000E3AF0: graphics.GetVideoMode() */
+static uint32_t script_get_video_mode(uint32_t script)
+{
+    static const uint32_t pal = 0x00234390u, ntsc = 0x00234394u;                              /* "PAL", "NTSC" */
+    const uint32_t standard = GUEST(const ScreenSettings, GUEST_U32(GRAPHICS_GLOBAL_VA))->video_standard;
+    guest_thiscall(SCRIPT_PUSH_STRING_VA, script, 1, standard <= 1 ? &pal : &ntsc);
+    return 1;
+}
+
+typedef struct {
+    uint8_t  unknown_0x00[0x20];
+    uint32_t set_frame;          /* +0x20  (int): 0x000E0510 */
+    uint8_t  unknown_0x24[0x3C];
+    uint32_t set_gamma_ramp;     /* +0x60  (float, float, float) */
+} PictureMethods;
+_Static_assert(offsetof(PictureMethods, set_frame) == 0x20, "PictureMethods layout");
+_Static_assert(offsetof(PictureMethods, set_gamma_ramp) == 0x60, "PictureMethods layout");
+
+/* 0x000E3BE0: graphics.SetFrame(refreshes a picture is shown for) */
+static uint32_t script_set_frame(uint32_t script)
+{
+    static const uint32_t first = 1;
+    const PictureMethods *methods = GUEST(const PictureMethods, GUEST_U32(GUEST_U32(GRAPHICS_GLOBAL_VA)));
+    const uint32_t refreshes = guest_thiscall(SCRIPT_INTEGER_VA, script, 1, &first);
+    guest_thiscall(methods->set_frame, GUEST_U32(GRAPHICS_GLOBAL_VA), 1, &refreshes);
+    return 0;
+}
+
+/* 0x000E3C00: graphics.SetGammaRamp(three numbers), taken from the last to the first */
+static uint32_t script_set_gamma_ramp(uint32_t script)
+{
+    const PictureMethods *methods = GUEST(const PictureMethods, GUEST_U32(GUEST_U32(GRAPHICS_GLOBAL_VA)));
+    uint32_t ramp[3];
+    for (uint32_t index = 3; index > 0; index--) {
+        guest_thiscall(SCRIPT_FLOAT_VA, script, 1, &index);
+        const float value = (float)guest_pop_st0();
+        memcpy(&ramp[index - 1], &value, sizeof value);
+    }
+    guest_thiscall(methods->set_gamma_ramp, GUEST_U32(GRAPHICS_GLOBAL_VA), 3, ramp);
+    return 0;
+}
+
+/* These four: the script's state in ecx; plain ret; the result is how many values go back to the script. The
+ * first two put a string in the script's world, the last two change the picture: small_writes_decline. */
+void small_glue_script_get_screen_ratio(void) { g_eax = script_get_screen_ratio(g_ecx); guest_return(0); }
+void small_glue_script_get_video_mode(void) { g_eax = script_get_video_mode(g_ecx); guest_return(0); }
+
+/* one saved register */
+void small_glue_script_set_frame(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = script_set_frame(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* two saved registers */
+void small_glue_script_set_gamma_ramp(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = script_set_gamma_ramp(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000DDC10: every function of the "driver" library: the checksum of its name was registered with it, and
+ * the resource manager's method +0x54 (0x000DAEC0, 0x000DABD0) does what the name says. */
+#define SCRIPT_MANAGER_VA 0x000DAAF0u        /* () -> the resource manager */
+typedef struct { uint8_t unknown_0x00[0x54]; uint32_t script_call; } DriverMethods;        /* +0x54  (name, script) */
+_Static_assert(offsetof(DriverMethods, script_call) == 0x54, "DriverMethods layout");
+
+static uint32_t script_driver_call(uint32_t script)
+{
+    static const uint32_t last = 0xFFFFFFFFu, one = 1;
+    const uint32_t name = guest_thiscall(SCRIPT_VALUE_ID_VA, script, 1, &last);
+    guest_thiscall(SCRIPT_POP_VA, script, 1, &one);
+    const uint32_t manager = guest_thiscall(SCRIPT_MANAGER_VA, 0, 0, NULL), args[2] = { name, script };
+    return guest_thiscall(GUEST(const DriverMethods, GUEST_U32(manager))->script_call, manager, 2, args);
+}
+
+/* as those above, with two saved registers; small_writes_decline */
+void small_glue_script_driver_call(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = script_driver_call(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+#define DRIVER_LIBRARY_NAME_VA 0x00233A28u   /* "driver" */
+typedef struct { uint32_t name, function, value; } ScriptFunction;
+
+/* `functions_va`: a ScriptFunction[] of the image. */
+static void script_register_all(uint32_t script, uint32_t library, uint32_t functions_va, uint32_t count)
+{
+    const uint32_t args[3] = { library, functions_va, count };
+    guest_thiscall(SCRIPT_REGISTER_ALL_VA, script, 3, args);
+}
+
+/* 0x000DCF00: the "driver" functions of the resource manager. */
+#define DRIVER_FUNCTIONS_VA    0x00233BF8u
+static void script_register_driver(uint32_t script)
+{
+    script_register_all(script, DRIVER_LIBRARY_NAME_VA, DRIVER_FUNCTIONS_VA, 28);
+}
+
+/* 0x000DDA00: nine more, and one other function (0x000DF0C0). */
+#define DRIVER_MORE_VA         0x00233F00u
+#define SCRIPT_REGISTER_ONE_VA 0x000DF0C0u
+static void script_register_driver_more(uint32_t script)
+{
+    script_register_all(script, DRIVER_LIBRARY_NAME_VA, DRIVER_MORE_VA, 9);
+    guest_thiscall(SCRIPT_REGISTER_ONE_VA, script, 0, NULL);
+}
+
+/* A library made as a new table: its name, and its functions one by one. */
+static void script_library_make(uint32_t script, uint32_t library, const ScriptEntry *entry, unsigned count)
+{
+    guest_thiscall(SCRIPT_TABLE_NEW_VA, script, 0, NULL);
+    guest_thiscall(SCRIPT_TABLE_NAME_VA, script, 1, &library);
+    for (unsigned i = 0; i < count; i++) {
+        const uint32_t args[2] = { entry[i].name, entry[i].function };
+        guest_thiscall(SCRIPT_TABLE_SET_VA, script, 2, args);
+    }
+    guest_thiscall(SCRIPT_POP_ONE_VA, script, 0, NULL);
+}
+
+/* One function put in a library that may be there already. */
+static void script_register_plain(uint32_t script, uint32_t library, ScriptEntry entry)
+{
+    const uint32_t args[4] = { library, entry.name, entry.function, 0 };
+    guest_thiscall(SCRIPT_REGISTER_VA, script, 4, args);
+}
+
+/* 0x000E3E20: the library "graphics.fog". */
+static void script_register_fog(uint32_t script)
+{
+    static const ScriptEntry entry[] = {
+        { 0x0022AD80u, 0x000E3C90u },        /* Save */
+        { 0x002343C0u, 0x000E3CB0u },        /* SetColor */
+        { 0x002343B4u, 0x000E3D00u },        /* SetRange */
+        { 0x002343A8u, 0x000E3D70u },        /* SetRotation */
+        { 0x002343A0u, 0x000E3E00u },        /* Restore */
+    };
+    script_library_make(script, 0x002343CCu, entry, sizeof entry / sizeof entry[0]);
+}
+
+/* 0x000E4320: the library "graphics.light". */
+static void script_register_light(uint32_t script)
+{
+    static const ScriptEntry entry[] = {
+        { 0x00234478u, 0x000E3EA0u },        /* SaveDynamic */
+        { 0x00234468u, 0x000E3EE0u },        /* SetColorDynamic */
+        { 0x00234454u, 0x000E3FA0u },        /* SetAmbientDynamic */
+        { 0x00234440u, 0x000E4060u },        /* SetDirectionDynamic */
+        { 0x00234430u, 0x000E4200u },        /* RestoreDynamic */
+        { 0x00234424u, 0x000E3EC0u },        /* SaveStatic */
+        { 0x00234414u, 0x000E3F40u },        /* SetColorStatic */
+        { 0x00234400u, 0x000E4000u },        /* SetAmbientStatic */
+        { 0x002343ECu, 0x000E4130u },        /* SetDirectionStatic */
+        { 0x002343DCu, 0x000E4290u },        /* RestoreStatic */
+    };
+    script_library_make(script, 0x00234484u, entry, sizeof entry / sizeof entry[0]);
+}
+
+/* 0x000E44C0: five functions of "graphics" to do with its buffers. */
+static void script_register_buffers(uint32_t script)
+{
+    static const ScriptEntry entry[] = {
+        { 0x00234514u, 0x000E4450u },        /* KeepFrontBuffer */
+        { 0x002344F4u, 0x000E4470u },        /* ReleaseFrontBuffer */
+        { 0x002344E0u, 0x000E4480u },        /* EnableBackBuffer */
+        { 0x002344CCu, 0x000E4490u },        /* DisableBackBuffer */
+        { 0x002344B8u, 0x000E44A0u },        /* ClearColorBuffer */
+    };
+    for (unsigned i = 0; i < sizeof entry / sizeof entry[0]; i++)
+        script_register_plain(script, 0x00234508u, entry[i]);
+}
+
+/* 0x000E4B30: the library "debug", in the script given or, for 0, in a new one of its own; the state is kept
+ * at 0x0027DEF4 and read back from there each time. */
+#define DEBUG_SWITCHES_VA   0x0027DEF8u
+#define DEBUG_SCRIPT_VA     0x0027DEF4u
+#define DEBUG_SWITCH_SCRIPT 0x200u
+#define SCRIPT_MESSAGES_VA  0x00138D40u      /* registers: the two routines that show a script's messages */
+#define DEBUG_MESSAGE_1_VA  0x000E4970u
+#define DEBUG_MESSAGE_2_VA  0x000E49E0u
+enum { DEBUG_SCRIPT_STACK = 0x400 };
+
+static void script_register_debug(uint32_t script)
+{
+    static const ScriptEntry entry[] = {
+        { 0x002346D0u, 0x000E4A00u },        /* DrawBox */
+        { 0x002346BCu, 0x000E49F0u },        /* DrawSphere */
+        { 0x002346B0u, 0x000E4A10u },        /* ScreenShot */
+        { 0x002346A0u, 0x000E4A30u },        /* ScreenShotHiRes */
+        { 0x00234694u, 0x000E4A50u },        /* DrawLight */
+        { 0x00234688u, 0x000E4A60u },        /* DrawCamera */
+        { 0x0023467Cu, 0x000E4A70u },        /* RenderInfo */
+        { 0x00234674u, 0x000E4AC0u },        /* Skel */
+        { 0x0023466Cu, 0x000E4AD0u },        /* Sead */
+        { 0x00234660u, 0x000E4A80u },        /* Interface */
+        { 0x00234654u, 0x000E4A90u },        /* WaitRetrace */
+        { 0x00234648u, 0x000E4AE0u },        /* DebugString */
+        { 0x00234644u, 0x000E4AF0u },        /* Lod */
+        { 0x0023463Cu, 0x000E4B00u },        /* Strip */
+        { 0x00234638u, 0x000E4B10u },        /* Dma */
+        { 0x00234628u, 0x000E4B20u },        /* AsyncTexture */
+        { 0x00234618u, 0x000E4B20u },        /* DebugVertexLit: the same routine */
+    };
+    GUEST_U32(DEBUG_SWITCHES_VA) |= DEBUG_SWITCH_SCRIPT;
+    if (!script) {
+        guest_call(SCRIPT_MESSAGES_VA, DEBUG_MESSAGE_1_VA, DEBUG_MESSAGE_2_VA, 0, NULL);
+        script = guest_thiscall(SCRIPT_STATE_NEW_VA, DEBUG_SCRIPT_STACK, 0, NULL);
+    }
+    GUEST_U32(DEBUG_SCRIPT_VA) = script;
+    for (unsigned i = 0; i < sizeof entry / sizeof entry[0]; i++)
+        script_register_plain(GUEST_U32(DEBUG_SCRIPT_VA), 0x002346C8u, entry[i]);
+}
+
+/* All six: the script's state in ecx; plain ret (two of them by a tail jump); one saved register at most; the
+ * callers read no result. They fill tables of the script's world: small_writes_decline. */
+void small_glue_script_register_driver(void) { script_register_driver(g_ecx); guest_return(0); }
+void small_glue_script_register_debug(void) { script_register_debug(g_ecx); guest_return(0); }
+
+void small_glue_script_register_driver_more(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    script_register_driver_more(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void small_glue_script_register_fog(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    script_register_fog(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void small_glue_script_register_light(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    script_register_light(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void small_glue_script_register_buffers(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    script_register_buffers(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+
+/* 0x000D8340: write the date of a time (seconds) the way the console's region does. Returns how many
+ * characters there are, 0 when they do not fit. */
+#define DATE_FORMAT_VA       0x000D8400u     /* () -> the region's format */
+#define RUNTIME_LOCALTIME_VA 0x0013C308u     /* cdecl (address of the time, 64 bits) -> its parts */
+#define RUNTIME_STRFTIME_VA  0x0013C2EDu     /* cdecl (to, size, format, parts) */
+
+static uint32_t date_write(uint32_t to, uint32_t size, uint32_t seconds, uint32_t time_va)
+{
+    const uint32_t format = guest_call(DATE_FORMAT_VA, 0, 0, 0, NULL);
+    GUEST(uint32_t, time_va)[0] = seconds;
+    GUEST(uint32_t, time_va)[1] = 0;
+    const uint32_t parts = guest_call(RUNTIME_LOCALTIME_VA, 0, 0, 1, &time_va);
+    const uint32_t arguments[4] = { to, size, format, parts };
+    return guest_call(RUNTIME_STRFTIME_VA, 0, 0, 4, arguments);
+}
+
+/* the seconds in ecx, where to in edx, (size); ret 4; the time is a local above three saved registers. The
+ * runtime keeps the parts and the time zone in its own memory: small_writes_decline. */
+void small_glue_date_write(void)
+{
+    const uint32_t entry = g_esp, size = guest_arg(0);
+    g_esp = entry - 0x14u;
+    g_eax = date_write(g_edx, size, g_ecx, entry - 8u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000DA950: construct such an event. Whether the system gave one is not looked at. Returns the event. */
+#define THREAD_EVENT_MAKE_VA 0x000DA8D0u     /* thiscall () */
+static uint32_t thread_event_construct(uint32_t self)
+{
+    guest_thiscall(THREAD_EVENT_MAKE_VA, self, 0, NULL);
+    return self;
+}
+
+/* thiscall; plain ret; one saved register; the system makes it: small_writes_decline */
+void small_glue_thread_event_construct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = thread_event_construct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000DABB0 (slot +0x30 of the vtable 0x00233A40, stage_begin above; the classes on top of it call it
+ * too): as a stage begins, the first of them has its time noted. */
+#define STAGE_START_UP     0x2854550Bu           /* a CRC; the word is not known */
+#define STAGE_CLOCK_VA     0x000D83E0u           /* () -> milliseconds */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t started_at; } TitleStartTime;           /* +0x08 */
+
+static void title_note_start(uint32_t title_va, uint32_t stage)
+{
+    if (stage == STAGE_START_UP)
+        GUEST(TitleStartTime, title_va)->started_at = guest_call(STAGE_CLOCK_VA, 0, 0, 0, NULL);
+}
+
+/* thiscall (stage, a second word that is not read); ret 8; one saved register; 0x000DAE30 reads no result
+ * (it is left as it was on the other path). The clock goes on between two runs: small_writes_decline. */
+void small_glue_title_note_start(void)
+{
+    const uint32_t entry = g_esp, stage = guest_arg(0);
+    g_esp = entry - 4u;
+    title_note_start(g_ecx, stage);
+    g_esp = entry;
+    guest_return(8);
 }

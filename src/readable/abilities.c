@@ -404,6 +404,63 @@ void abilities_glue_as_stick_mover(void)
     guest_return(0);
 }
 
+/* 0x00018BD0, 0x00018BF0, 0x0004DC90: the same cast to three more classes: the one a psychokinetic hold can
+ * act on (883240FC), the one whose type holds the rate of its gauge (00679937, see 0x0009D2D0), and an ability
+ * during which the camera is not pulled (71C8DF8F). */
+#define KIND_ABILITY_71C8DF8F 0x71C8DF8Fu
+#define KIND_WITH_GAUGE_RATE  0x00679937u
+
+static uint32_t as_kind_883240fc(uint32_t object) { return object_as_kind(object, PK_KIND_883240FC); }
+static uint32_t as_kind_00679937(uint32_t object) { return object_as_kind(object, KIND_WITH_GAUGE_RATE); }
+static uint32_t as_kind_71c8df8f(uint32_t object) { return object_as_kind(object, KIND_ABILITY_71C8DF8F); }
+
+/* thiscall, plain ret, one saved register, all three */
+void abilities_glue_as_kind_883240fc(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = as_kind_883240fc(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void abilities_glue_as_kind_00679937(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = as_kind_00679937(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void abilities_glue_as_kind_71c8df8f(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = as_kind_71c8df8f(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00019D40: hand an argument to slot +0x28 of a character's present state (0x000112E0). In all 59 state
+ * classes that method is empty (0x000C7E80). */
+#define CHARACTER_STATE_VA 0x000112E0u   /* thiscall () -> state */
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t unused_0x28; } CharacterStateVtable28;
+_Static_assert(offsetof(CharacterStateVtable28, unused_0x28) == 0x28, "CharacterStateVtable28 layout");
+
+static uint32_t character_state_pass_28(uint32_t character, uint32_t value)
+{
+    const uint32_t state = guest_thiscall(CHARACTER_STATE_VA, character, 0, NULL);
+    return guest_thiscall(GUEST(const CharacterStateVtable28, GUEST_U32(state))->unused_0x28, state, 1, &value);
+}
+
+/* thiscall, one argument, popped by the target of a tail jump: ret 4; what is left in eax is the state */
+void abilities_glue_character_state_pass_28(void)
+{
+    g_eax = character_state_pass_28(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
 /* 0x00061A90: the cast of as_rigid_body (the class check is the first virtual method) to a class
  * of the HUD, 92102CE7: the marker the HUD puts on the current target (0x00061B20). */
 #define KIND_TARGET_RETICLE 0x92102CE7u

@@ -2036,3 +2036,231 @@ void animation_glue_blend_tracks_make(void)
     g_esp = entry;
     guest_return(0x14);
 }
+
+/* 0x0001A730: how fast the root of the clip on a channel moves now: the clip's position track (+0x24)
+ * asked for its speed at the channel's time (0x000CD440), or zero where it has none. */
+#define POSITION_TRACK_SPEED_VA 0x000CD440u  /* thiscall on the track: (seconds, out): vec3_track_speed */
+typedef struct { uint8_t unknown_0x00[0x24]; KeyTrack root; } RootedClip;                  /* +0x24 */
+typedef struct { float x; uint32_t y, z; } SpeedCopy;                      /* y and z are copied as bits */
+_Static_assert(offsetof(RootedClip, root) == 0x24, "RootedClip layout");
+
+static void channel_root_speed(uint32_t animator_va, uint32_t out, uint32_t channel_number, uint32_t local)
+{
+    const ClipChannel *channel = &GUEST(const Animator, animator_va)->channels[channel_number];
+    SpeedCopy *speed = GUEST(SpeedCopy, local), *to = GUEST(SpeedCopy, out);
+    uint32_t arguments[2] = { 0, local };
+    memcpy(&arguments[0], &channel->time, sizeof arguments[0]);
+    *speed = (SpeedCopy){ 0.0f, 0, 0 };
+    guest_thiscall(POSITION_TRACK_SPEED_VA, channel->clip + (uint32_t)offsetof(RootedClip, root), 2, arguments);
+    to->x = x87_float_copy(speed->x);
+    to->y = speed->y;
+    to->z = speed->z;
+}
+
+/* thiscall (out, channel number), ret 8; the vector is the frame; the one caller reads no result */
+void animation_glue_channel_root_speed(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0), channel = guest_arg(1);
+    g_esp = entry - (uint32_t)sizeof(SpeedCopy);
+    channel_root_speed(g_ecx, out, channel, entry - (uint32_t)sizeof(SpeedCopy));
+    g_esp = entry;
+    guest_return(8);
+}
+
+int animation_writes_channel_root_speed(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(SpeedCopy));
+}
+
+
+/* ---- 0x000FA080, 0x000FA100: put away what a thing plays, and take it up again ----
+ *
+ * Four channels: what each plays and where it is are kept beside the thing, and the channel is given no
+ * clip (0.1 to blend out). Taking it up looks each clip up by name among those of the thing's kind and
+ * sets the channel to the time kept. A channel that played nothing stays as it is. */
+#define KEPT_CLIP_START_VA     0x000CC780u   /* thiscall (clip, name, channel, blend, position) */
+#define KEPT_CLIP_KIND_VA      0x000CE640u   /* thiscall (key): the kind's number, or -1 */
+#define KEPT_CLIP_FIND_VA      0x000CE830u   /* thiscall (number, name): the clip, or 0 */
+#define KEPT_CLIP_BLEND_BITS   0x3DCCCCCDu   /* 0.1f */
+enum { KEPT_CHANNELS = 4 };
+typedef struct {
+    uint32_t clip;               /* +0x00 */
+    uint32_t name;               /* +0x04 */
+    uint8_t  unknown_0x08[8];
+    uint32_t time;               /* +0x10  a float, moved as bits */
+    uint8_t  unknown_0x14[0x5C];
+} KeptChannel;
+_Static_assert(offsetof(KeptChannel, time) == 0x10, "KeptChannel layout");
+_Static_assert(sizeof(KeptChannel) == 0x70, "KeptChannel size");
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t instance;           /* +0x0C  KeptInstance * */
+    uint8_t  unknown_0x10[0x1C];
+    uint32_t animator;           /* +0x2C  KeptChannel[4] at its start, or 0 */
+    struct { uint32_t name, time; } kept[KEPT_CHANNELS];     /* +0x30 */
+} ClipKeeper;
+_Static_assert(offsetof(ClipKeeper, animator) == 0x2C, "ClipKeeper layout");
+_Static_assert(offsetof(ClipKeeper, kept) == 0x30, "ClipKeeper layout");
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t kind; } KeptInstance;              /* +0x18 */
+
+static void clip_keeper_put_away(ClipKeeper *keeper)
+{
+    if (!keeper->animator)
+        return;
+    for (uint32_t i = 0; i < KEPT_CHANNELS; i++) {
+        const KeptChannel *channel = &GUEST(const KeptChannel, keeper->animator)[i];
+        const uint32_t nothing[5] = { 0, 0, i, KEPT_CLIP_BLEND_BITS, 0 };
+        if (channel->clip) {
+            keeper->kept[i].name = channel->name;
+            keeper->kept[i].time = channel->time;
+        } else {
+            keeper->kept[i].name = 0;
+            keeper->kept[i].time = GUEST_U32(GAME_FLOAT_1_VA);
+        }
+        guest_thiscall(KEPT_CLIP_START_VA, keeper->animator, 5, nothing);
+    }
+}
+
+static void clip_keeper_take_up(const ClipKeeper *keeper)
+{
+    if (!keeper->animator)
+        return;
+    for (uint32_t i = 0; i < KEPT_CHANNELS; i++) {
+        if (!keeper->kept[i].name)
+            continue;
+        const uint32_t key = GUEST(const KindRecord, GUEST(const KeptInstance, keeper->instance)->kind)->key;
+        const uint32_t number = guest_thiscall(KEPT_CLIP_KIND_VA, GUEST_U32(ANIM_TABLE_PTR_VA), 1, &key);
+        const uint32_t wanted[2] = { number, keeper->kept[i].name };
+        const uint32_t clip = guest_thiscall(KEPT_CLIP_FIND_VA, GUEST_U32(ANIM_TABLE_PTR_VA), 2, wanted);
+        if (!clip)
+            continue;
+        const uint32_t start[5] = { clip, keeper->kept[i].name, i, 0, 0 };
+        guest_thiscall(KEPT_CLIP_START_VA, keeper->animator, 5, start);
+        GUEST(KeptChannel, keeper->animator)[i].time = keeper->kept[i].time;
+    }
+}
+
+/* both: thiscall, no arguments; plain ret; no result; four saved registers. Starting a clip writes in
+ * too many places to list: animation_writes_decline. */
+void animation_glue_clip_keeper_put_away(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    clip_keeper_put_away(GUEST(ClipKeeper, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+void animation_glue_clip_keeper_take_up(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    clip_keeper_take_up(GUEST(const ClipKeeper, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+int animation_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x000FA2E0: the callback a thing with clips gives its animator (0x000FAF48): what happens in a clip is
+ * passed to the listener's slot +0x14. */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t clip_event; } ClipListenerClass;    /* +0x14  (event) */
+_Static_assert(offsetof(ClipListenerClass, clip_event) == 0x14, "ClipListenerClass layout");
+
+static void clip_event_pass(uint32_t event, uint32_t listener)
+{
+    guest_thiscall(GUEST(const ClipListenerClass, GUEST_U32(listener))->clip_event, listener, 1, &event);
+}
+
+/* registers: the event, the listener; plain ret; the animator reads no result. The listener does as it
+ * likes: animation_writes_decline. */
+void animation_glue_clip_event_pass(void)
+{
+    clip_event_pass(g_ecx, g_edx);
+    guest_return(0);
+}
+
+
+/* 0x0001A920: the same speed in the world: turned about the vertical by the way the owner faces, plus a quarter
+ * turn. A clip with something at +0x20 uses the heading kept for it, any other asks the owner. Where the
+ * channel plays nothing with a root track, the zero vector. */
+#define CHANNEL_ROOT_SPEED_VA     0x0001A730u  /* thiscall on the animator: (out, channel number) */
+#define TURN_FROM_AXIS_ANGLE_VA   0x000D55D0u  /* registers: out, axis; (angle) */
+#define SPEED_TURN_VA             0x000D5D30u  /* registers: out, v; (quaternion) */
+#define QUARTER_TURN_VA           0x00244D2Cu
+typedef struct {
+    uint32_t owner;
+    uint8_t  unknown_0x04[8];
+    uint32_t model;              /* +0x0C */
+    uint8_t  unknown_0x10[0x30];
+    float    heading;            /* +0x40 */
+} ClipWalker;
+typedef struct { uint8_t unknown_0x00[8]; uint32_t animator; } WalkerModel;                /* +0x08 */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t heading; } WalkerOwnerVtable;           /* +0x08: () -> float */
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t keeps_heading; } HeadedClip;         /* +0x20 */
+typedef struct { SpeedCopy speed; float axis[3], turn[4]; } WorldSpeedFrame;
+_Static_assert(offsetof(ClipWalker, heading) == 0x40, "ClipWalker layout");
+_Static_assert(offsetof(HeadedClip, keeps_heading) == 0x20, "HeadedClip layout");
+_Static_assert(sizeof(WorldSpeedFrame) == 0x28, "WorldSpeedFrame size");
+
+static uint32_t walker_clip(const ClipWalker *walker, uint32_t channel)
+{
+    const uint32_t animator = GUEST(const WalkerModel, walker->model)->animator;
+    return animator ? GUEST(const ClipChannel, animator)[channel].clip : 0;
+}
+
+static double walker_heading(const ClipWalker *walker, uint32_t clip)
+{
+    if (clip && GUEST(const HeadedClip, clip)->keeps_heading)
+        return walker->heading;
+    guest_thiscall(GUEST(const WalkerOwnerVtable, GUEST_U32(walker->owner))->heading, walker->owner, 0, NULL);
+    return guest_pop_st0();
+}
+
+static void channel_world_speed(uint32_t walker_va, uint32_t out, uint32_t channel, uint32_t frame_va)
+{
+    const ClipWalker *walker = GUEST(const ClipWalker, walker_va);
+    WorldSpeedFrame *frame = GUEST(WorldSpeedFrame, frame_va);
+    const uint32_t axis = frame_va + (uint32_t)offsetof(WorldSpeedFrame, axis);
+    const uint32_t turn = frame_va + (uint32_t)offsetof(WorldSpeedFrame, turn);
+    const uint32_t arguments[2] = { frame_va, channel }, clip = walker_clip(walker, channel);
+    const SpeedCopy *from = GUEST(const SpeedCopy, VEC3_ZERO_VA);
+    uint32_t angle_bits;
+
+    if (clip && GUEST(const RootedClip, clip)->root.count) {
+        guest_thiscall(CHANNEL_ROOT_SPEED_VA, GUEST(const WalkerModel, walker->model)->animator, 2, arguments);
+        const float angle = (float)x87_add(*GUEST(const float, QUARTER_TURN_VA), walker_heading(walker, walker_clip(walker, channel)));
+        memcpy(&angle_bits, &angle, sizeof angle_bits);
+        frame->axis[0] = 0.0f;
+        frame->axis[1] = 0.0f;
+        frame->axis[2] = 1.0f;
+        guest_call(TURN_FROM_AXIS_ANGLE_VA, turn, axis, 1, &angle_bits);
+        guest_call(SPEED_TURN_VA, frame_va, frame_va, 1, &turn);
+        from = &frame->speed;
+    }
+    SpeedCopy *to = GUEST(SpeedCopy, out);
+    to->x = x87_float_copy(from->x);
+    to->y = from->y;
+    to->z = from->z;
+}
+
+/* thiscall (out, channel number), ret 8; the speed, the axis and the turn, and two saved registers; the one
+ * caller reads no result */
+void animation_glue_channel_world_speed(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0), channel = guest_arg(1);
+    const uint32_t frame = entry - (uint32_t)sizeof(WorldSpeedFrame);
+    g_esp = frame - 8u;
+    channel_world_speed(g_ecx, out, channel, frame);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* The vector. -1 when the owner is asked: its method is not known here. */
+int animation_writes_channel_world_speed(GuestRange *out, int max)
+{
+    const uint32_t clip = walker_clip(GUEST(const ClipWalker, g_ecx), guest_arg(1));
+    if (clip && GUEST(const RootedClip, clip)->root.count && !GUEST(const HeadedClip, clip)->keeps_heading)
+        return -1;
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(SpeedCopy));
+}

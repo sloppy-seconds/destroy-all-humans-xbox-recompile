@@ -2249,6 +2249,141 @@ int classes_writes_class_23408c_create(GuestRange *out, int max)
     return memory_alloc_16_object_writes(out, max, 0, (uint32_t)sizeof(Class2348F0));
 }
 
+/* 0x000E7930, 0x000F5AA0 (slots of the vtables whose words are at 0x002340AC and 0x00234BAC): a new object of
+ * the class with the vtable at 0x00234F9C, which the constructor (0x000E7CF0) gives eight entries of 24 bytes:
+ * from a kind of maker, with what the maker's object says at +0xC0. The two differ in the first argument, a
+ * global each. */
+#define CLASS_234F9C_CONSTRUCT_VA 0x000E7CF0u    /* thiscall (word, byte) -> the object; not readable yet */
+#define SHARED_WORD_283738_VA 0x00283738u
+#define SHARED_WORD_285910_VA 0x00285910u
+enum { CLASS_234F9C_BYTES = 0xA0, CLASS_234F9C_ENTRIES_BYTES = 8 * 24 };
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t made_from; } Class234F9CMaker;                   /* +0x20 */
+typedef struct { uint8_t unknown_0x00[0xC0]; uint32_t word_0xC0; } Class234F9CSource;                  /* +0xC0 */
+_Static_assert(offsetof(Class234F9CMaker, made_from) == 0x20, "Class234F9CMaker layout");
+_Static_assert(offsetof(Class234F9CSource, word_0xC0) == 0xC0, "Class234F9CSource layout");
+
+static uint32_t class_234f9c_create(uint32_t maker_va, uint32_t shared_word_va)
+{
+    const uint32_t object = object_allocate(maker_va, CLASS_234F9C_BYTES);
+    if (!object)
+        return 0;
+    const uint32_t source = GUEST(const Class234F9CMaker, maker_va)->made_from;
+    const uint32_t arguments[2] = { GUEST_U32(shared_word_va), GUEST(const Class234F9CSource, source)->word_0xC0 };
+    return guest_thiscall(CLASS_234F9C_CONSTRUCT_VA, object, 2, arguments);
+}
+
+/* both: thiscall, no arguments, plain ret, one saved register; the object or null */
+void classes_glue_class_234f9c_create_a(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = class_234f9c_create(g_ecx, SHARED_WORD_283738_VA);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void classes_glue_class_234f9c_create_b(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = class_234f9c_create(g_ecx, SHARED_WORD_285910_VA);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int memory_alloc_run_writes(GuestRange *out, int max, int n, const uint32_t *bytes, int count, uint32_t *made);  /* memory.c */
+
+/* the object and its entries, two allocations in a row */
+int classes_writes_class_234f9c_create(GuestRange *out, int max)
+{
+    const uint32_t bytes[2] = { CLASS_234F9C_BYTES, CLASS_234F9C_ENTRIES_BYTES };
+    uint32_t made[2];
+    return memory_alloc_run_writes(out, max, 0, bytes, 2, made);
+}
+
+/* 0x0010D710: the destructor of the class with the vtable at 0x00235D8C, and 0x0010D850, its deleting
+ * destructor: there is nothing to give back but the object. */
+#define VTABLE_235D8C 0x00235D8Cu
+typedef struct { uint32_t vtable; } Class235D8C;
+
+static void class_235d8c_destroy(Class235D8C *o) { o->vtable = VTABLE_235D8C; }
+
+static uint32_t class_235d8c_delete(uint32_t self, uint32_t flags)
+{
+    class_235d8c_destroy(GUEST(Class235D8C, self));
+    return memory_finish_delete(self, flags);
+}
+
+/* thiscall, no arguments; plain ret; the result register is not touched and no caller reads it */
+void classes_glue_class_235d8c_destroy(void)
+{
+    class_235d8c_destroy(GUEST(Class235D8C, g_ecx));
+    guest_return(0);
+}
+
+int classes_writes_class_235d8c_destroy(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(Class235D8C));
+}
+
+/* thiscall (delete flags); ret 4; one saved register; the object */
+void classes_glue_class_235d8c_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = class_235d8c_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int classes_writes_class_235d8c_delete(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(Class235D8C));
+    return memory_finish_delete_writes(out, max, n, g_ecx, guest_arg(0));
+}
+
+/* 0x000E5830, 0x000F3410, 0x00103ED0: the deleting destructors of a scene with two cell grids (vtable 0x00234770),
+ * of the states a model with levels keeps for one drawn object (0x00234E6C), and of a part of the front end
+ * with a list of lines (0x002355C4, see text_flow in containers.c): destroy it, then free it if asked. */
+#define GRID_SCENE_DESTROY_VA  0x000E5600u   /* all three: thiscall (); not readable yet */
+#define LEVEL_STATE_DESTROY_VA 0x000F31A0u
+#define FLOWING_TEXT_DESTROY_VA 0x00103E60u
+
+static uint32_t destroy_then_delete(uint32_t self, uint32_t destroy_va, uint32_t flags)
+{
+    guest_thiscall(destroy_va, self, 0, NULL);
+    return memory_finish_delete(self, flags);
+}
+
+/* all three: thiscall (delete flags), ret 4, one saved register; the object. The destructors free blocks and
+ * delete members of other classes: classes_writes_decline. */
+void classes_glue_grid_scene_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = destroy_then_delete(self, GRID_SCENE_DESTROY_VA, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void classes_glue_level_state_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = destroy_then_delete(self, LEVEL_STATE_DESTROY_VA, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void classes_glue_flowing_text_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = destroy_then_delete(self, FLOWING_TEXT_DESTROY_VA, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* 0x000E95D0: a new object of the class with the vtable at 0x00234B8C: the same base
  * (0x000E7AC0) and two more zeros. */
 #define VTABLE_234B8C 0x00234B8Cu
@@ -4608,4 +4743,3276 @@ void classes_glue_class_2350a4_destroy(void)
 {
     class_2350a4_destroy(g_ecx);
     guest_return(0);
+}
+
+/* ---- more states of a character, built on the 0x00226E60 base (construct_226e60), and what they keep ---- */
+#define STATE_BASE_CONSTRUCT_VA   0x0001AFD0u    /* all four: thiscall (owner[, value]) -> this */
+#define STATE_226EAC_CONSTRUCT_VA 0x0001B6F0u
+#define STATE_227308_CONSTRUCT_VA 0x0001D8F0u
+#define STATE_227648_CONSTRUCT_VA 0x00020970u
+#define VTABLE_226FAC 0x00226FACu
+#define VTABLE_2270B8 0x002270B8u
+#define VTABLE_227118 0x00227118u
+#define STATE_227118_VALUE_BITS   0x40A00000u    /* 5.0f */
+typedef struct { State226EAC base; uint32_t unknown_0x54; } State226FAC;                 /* +0x54 */
+typedef struct { State227308 base; uint32_t unknown_0x50; } State2270B8;                 /* +0x50 */
+typedef struct { State227648 base; uint8_t unknown_0x6C[8]; uint32_t unknown_0x74; } State227118;   /* +0x74 */
+_Static_assert(offsetof(State226FAC, unknown_0x54) == 0x54, "State226FAC layout");
+_Static_assert(offsetof(State2270B8, unknown_0x50) == 0x50, "State2270B8 layout");
+_Static_assert(offsetof(State227118, unknown_0x74) == 0x74, "State227118 layout");
+
+/* 0x0001C2E0, 0x0001CB30, 0x0001CD70: three states that add one word, zero, to the 0x00226EAC,
+ * 0x00227308 and 0x00227648 states. */
+static uint32_t construct_226fac(uint32_t self, uint32_t owner)
+{
+    State226FAC *state = GUEST(State226FAC, self);
+    guest_thiscall(STATE_226EAC_CONSTRUCT_VA, self, 1, &owner);
+    state->base.base.vtable = VTABLE_226FAC;
+    state->unknown_0x54 = 0;
+    return self;
+}
+
+static uint32_t construct_2270b8(uint32_t self, uint32_t owner)
+{
+    State2270B8 *state = GUEST(State2270B8, self);
+    guest_thiscall(STATE_227308_CONSTRUCT_VA, self, 1, &owner);
+    state->base.base.vtable = VTABLE_2270B8;
+    state->unknown_0x50 = 0;
+    return self;
+}
+
+static uint32_t construct_227118(uint32_t self, uint32_t owner)
+{
+    const uint32_t arguments[2] = { owner, STATE_227118_VALUE_BITS };
+    State227118 *state = GUEST(State227118, self);
+    guest_thiscall(STATE_227648_CONSTRUCT_VA, self, 2, arguments);
+    state->base.base.vtable = VTABLE_227118;
+    state->unknown_0x74 = 0;
+    return self;
+}
+
+/* all three: thiscall (owner), ret 4; the object is the result */
+void classes_glue_construct_226fac(void) { g_eax = construct_226fac(g_ecx, guest_arg(0)); guest_return(4); }
+void classes_glue_construct_2270b8(void) { g_eax = construct_2270b8(g_ecx, guest_arg(0)); guest_return(4); }
+void classes_glue_construct_227118(void) { g_eax = construct_227118(g_ecx, guest_arg(0)); guest_return(4); }
+
+int classes_writes_construct_226fac(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(State226FAC)); }
+int classes_writes_construct_2270b8(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(State2270B8)); }
+int classes_writes_construct_227118(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(State227118)); }
+
+/* Where a character is: the interface at +0x18 of it. */
+typedef struct { uint32_t position, orientation; } PlaceVtable;                           /* () -> vec3 *, () -> quaternion * */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t place; } PlacedCharacter;           /* +0x18 */
+_Static_assert(offsetof(PlacedCharacter, place) == 0x18, "PlacedCharacter layout");
+typedef struct { uint32_t x, y, z; } PlaceBits;                                           /* floats, copied as bits */
+
+static uint32_t character_place_ask(uint32_t character, bool orientation)
+{
+    const uint32_t place = character + (uint32_t)offsetof(PlacedCharacter, place);
+    const PlaceVtable *vtable = GUEST(const PlaceVtable, GUEST_U32(place));
+    return guest_thiscall(orientation ? vtable->orientation : vtable->position, place, 0, NULL);
+}
+
+/* 0x0001BEF0: a state in numbered parts (0x0001BFE0, 0x0001C030) that wanders around the place its
+ * character is at now: the parts (a 0x00226F44 object with a vtable of its own), no time, and that
+ * place as both the centre and the goal. It is asked for twice (kept). */
+#define PARTS_CONSTRUCT_VA   0x0003A320u
+#define VTABLE_226F4C        0x00226F4Cu
+#define VTABLE_226F88        0x00226F88u
+typedef struct {
+    Class226E60 base;
+    Class226F44 parts;           /* +0x48 */
+    uint32_t    unknown_0x5C;
+    uint32_t    time_left;       /* +0x60  a float; 0 */
+    PlaceBits   centre;          /* +0x64 */
+    PlaceBits   goal;            /* +0x70 */
+} WanderState;
+_Static_assert(offsetof(WanderState, parts) == 0x48, "WanderState layout");
+_Static_assert(offsetof(WanderState, unknown_0x5C) == 0x5C, "WanderState layout");
+_Static_assert(offsetof(WanderState, goal) == 0x70, "WanderState layout");
+
+static uint32_t wander_state_construct(uint32_t self, uint32_t owner)
+{
+    WanderState *state = GUEST(WanderState, self);
+    guest_thiscall(STATE_BASE_CONSTRUCT_VA, self, 1, &owner);
+    guest_thiscall(PARTS_CONSTRUCT_VA, self + (uint32_t)offsetof(WanderState, parts), 0, NULL);
+    state->parts.vtable = VTABLE_226F88;
+    state->base.vtable = VTABLE_226F4C;
+    state->unknown_0x5C = 0;
+    state->time_left = 0;
+    state->centre = *GUEST(const PlaceBits, character_place_ask(owner, false));
+    state->goal = *GUEST(const PlaceBits, character_place_ask(owner, false));
+    return self;
+}
+
+/* thiscall (owner), ret 4, three saved registers; the object is the result. What the character's
+ * place interface does to answer is not bounded: classes_writes_decline. */
+void classes_glue_wander_state_construct(void)
+{
+    const uint32_t entry = g_esp, owner = guest_arg(0);
+    g_esp = entry - 12u;
+    g_eax = wander_state_construct(g_ecx, owner);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* Which way an orientation faces, as an angle in the ground plane: that of (0, -1, 0) turned by it. */
+#define VEC3_TURN_BY_VA     0x000D5D30u          /* registers: out, v; (quaternion) */
+#define GROUND_ANGLE_VA     0x000D4680u          /* (x, y) -> st0 */
+#define ORIENTATION_PITCH_VA 0x00032770u         /* registers: quaternion -> st0 */
+#define FLOAT_MINUS_1_BITS  0xBF800000u
+typedef struct { PlaceBits forward, turned; } FacingFrame;
+
+static float orientation_heading(uint32_t orientation, uint32_t frame_va)
+{
+    FacingFrame *frame = GUEST(FacingFrame, frame_va);
+    frame->forward = (PlaceBits){ 0, FLOAT_MINUS_1_BITS, 0 };
+    guest_call(VEC3_TURN_BY_VA, frame_va + (uint32_t)offsetof(FacingFrame, turned), frame_va, 1, &orientation);
+    const uint32_t ground[2] = { frame->turned.x, frame->turned.y };
+    guest_call(GROUND_ANGLE_VA, 0, 0, 2, ground);
+    return (float)guest_pop_st0();
+}
+
+/* 0x00020F90: a state that keeps where its character is, and which way it faces, when it is made. */
+#define VTABLE_227698 0x00227698u
+typedef struct {
+    Class226E60 base;
+    uint32_t    unknown_0x48[2]; /* +0x48  0, 0 */
+    uint32_t    unknown_0x50;    /* +0x50  1 */
+    uint8_t     flags_0x54[2];   /* +0x54  1, 0 */
+    uint8_t     unknown_0x56[2];
+    PlaceBits   position;        /* +0x58 */
+    float       heading;         /* +0x64 */
+} StationState;
+_Static_assert(offsetof(StationState, flags_0x54) == 0x54, "StationState layout");
+_Static_assert(offsetof(StationState, position) == 0x58, "StationState layout");
+_Static_assert(offsetof(StationState, heading) == 0x64, "StationState layout");
+
+static uint32_t station_state_construct(uint32_t self, uint32_t owner, uint32_t frame_va)
+{
+    StationState *state = GUEST(StationState, self);
+    guest_thiscall(STATE_BASE_CONSTRUCT_VA, self, 1, &owner);
+    state->unknown_0x50 = 1;
+    state->flags_0x54[0] = 1;
+    state->base.vtable = VTABLE_227698;
+    state->unknown_0x48[0] = 0;
+    state->unknown_0x48[1] = 0;
+    state->flags_0x54[1] = 0;
+    state->position = *GUEST(const PlaceBits, character_place_ask(owner, false));
+    state->heading = orientation_heading(character_place_ask(owner, true), frame_va);
+    return self;
+}
+
+/* thiscall (owner), ret 4; the two vectors are the frame, two saved registers below them; the
+ * object is the result. Declined as wander_state_construct. */
+void classes_glue_station_state_construct(void)
+{
+    const uint32_t entry = g_esp, owner = guest_arg(0);
+    g_esp = entry - 0x20u;
+    g_eax = station_state_construct(g_ecx, owner, entry - (uint32_t)sizeof(FacingFrame));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0001D010, 0x000280B0: two states on top of the one that keeps its character's place: the first with a
+ * word of its own, the second with a word and a byte, all zero. */
+#define VTABLE_227170                 0x00227170u
+#define VTABLE_227DE8                 0x00227DE8u
+#define STATION_STATE_CONSTRUCT_VA    0x00020F90u   /* thiscall (owner) */
+typedef struct {
+    StationState station;
+    uint32_t     unknown_0x68;
+    uint8_t      unknown_0x6C;   /* the second class only */
+} StationStateMore;
+_Static_assert(offsetof(StationStateMore, unknown_0x68) == 0x68, "StationStateMore layout");
+_Static_assert(offsetof(StationStateMore, unknown_0x6C) == 0x6C, "StationStateMore layout");
+
+static uint32_t state_227170_construct(uint32_t self, uint32_t owner)
+{
+    StationStateMore *state = GUEST(StationStateMore, self);
+    guest_thiscall(STATION_STATE_CONSTRUCT_VA, self, 1, &owner);
+    state->station.base.vtable = VTABLE_227170;
+    state->unknown_0x68 = 0;
+    return self;
+}
+
+static uint32_t state_227de8_construct(uint32_t self, uint32_t owner)
+{
+    StationStateMore *state = GUEST(StationStateMore, self);
+    guest_thiscall(STATION_STATE_CONSTRUCT_VA, self, 1, &owner);
+    state->unknown_0x68 = 0;
+    state->unknown_0x6C = 0;
+    state->station.base.vtable = VTABLE_227DE8;
+    return self;
+}
+
+/* Both: thiscall (owner), ret 4, one saved register; the object is the result. Declined as their base. */
+void classes_glue_state_227170_construct(void)
+{
+    const uint32_t entry = g_esp, argument = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = state_227170_construct(g_ecx, argument);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void classes_glue_state_227de8_construct(void)
+{
+    const uint32_t entry = g_esp, argument = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = state_227de8_construct(g_ecx, argument);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000327F0: what moves a character: idle, and facing (heading and pitch) as the character does now.
+ * Its destructor and those of the classes on top of it end at 0x000328F0. */
+#define VTABLE_228770    0x00228770u
+#define FLOAT_1_BITS     0x3F800000u
+typedef struct {
+    uint32_t vtable;
+    uint32_t owner;              /* +0x04 */
+    uint32_t unknown_0x08[3];
+    uint32_t flags;              /* +0x14  1 */
+    uint32_t unknown_0x18[4];
+    float    heading;            /* +0x28 */
+    uint32_t unknown_0x2C[6];
+    float    wanted_heading;     /* +0x44 */
+    uint32_t unknown_0x48;       /* 1.0 */
+    uint32_t unknown_0x4C;       /* 1.0 */
+    float    pitch;              /* +0x50 */
+    uint32_t unknown_0x54;       /* 1.0 */
+    uint32_t unknown_0x58;       /* 1.0 */
+    uint32_t unknown_0x5C[5];
+} CharacterMotion;
+_Static_assert(offsetof(CharacterMotion, flags) == 0x14, "CharacterMotion layout");
+_Static_assert(offsetof(CharacterMotion, heading) == 0x28, "CharacterMotion layout");
+_Static_assert(offsetof(CharacterMotion, wanted_heading) == 0x44, "CharacterMotion layout");
+_Static_assert(offsetof(CharacterMotion, pitch) == 0x50, "CharacterMotion layout");
+_Static_assert(sizeof(CharacterMotion) == 0x70, "CharacterMotion layout");
+
+static uint32_t character_motion_construct(uint32_t self, uint32_t owner, uint32_t frame_va)
+{
+    CharacterMotion *motion = GUEST(CharacterMotion, self);
+    motion->vtable = VTABLE_228770;
+    motion->owner = owner;
+    memset(motion->unknown_0x08, 0, sizeof motion->unknown_0x08);
+    motion->flags = 1;
+    memset(motion->unknown_0x18, 0, sizeof motion->unknown_0x18);
+    motion->heading = orientation_heading(character_place_ask(owner, true), frame_va);
+    memset(motion->unknown_0x2C, 0, sizeof motion->unknown_0x2C);
+    motion->wanted_heading = motion->heading;
+    motion->unknown_0x48 = FLOAT_1_BITS;
+    motion->unknown_0x4C = FLOAT_1_BITS;
+    motion->pitch = 0.0f;
+    motion->unknown_0x54 = 0;
+    motion->unknown_0x58 = FLOAT_1_BITS;
+    memset(motion->unknown_0x5C, 0, sizeof motion->unknown_0x5C);
+    guest_thiscall(ORIENTATION_PITCH_VA, character_place_ask(owner, true), 0, NULL);
+    motion->pitch = (float)guest_pop_st0();
+    motion->unknown_0x54 = FLOAT_1_BITS;
+    return self;
+}
+
+/* thiscall (owner), ret 4; the two vectors are the frame, four saved registers below them; the
+ * object is the result. Declined as wander_state_construct. */
+void classes_glue_character_motion_construct(void)
+{
+    const uint32_t entry = g_esp, owner = guest_arg(0);
+    g_esp = entry - 0x28u;
+    g_eax = character_motion_construct(g_ecx, owner, entry - (uint32_t)sizeof(FacingFrame));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00033250, 0x00034F60: two kinds of character motion on top of the one above, which know their
+ * character once more. The first remembers two places and an orientation, the second a direction. */
+#define VTABLE_228980           0x00228980u
+#define VTABLE_228888                 0x00228888u
+#define CHARACTER_MOTION_CONSTRUCT_VA 0x000327F0u   /* thiscall (owner) */
+#define VEC3_ZERO_VA                  0x00278BECu   /* the game's zero vector */
+typedef struct {
+    CharacterMotion base;
+    uint32_t        character;   /* +0x70 */
+    PlaceBits       place;       /* +0x74 */
+    uint32_t        turn[4];     /* +0x80  0, 0, 0, 1 */
+    PlaceBits       up;          /* +0x90  0, 0, 1 */
+    PlaceBits       vectors[2];  /* +0x9C */
+    uint32_t        unknown_0xB4[2];
+} PlacedMotion;
+_Static_assert(offsetof(PlacedMotion, place) == 0x74, "PlacedMotion layout");
+_Static_assert(offsetof(PlacedMotion, up) == 0x90, "PlacedMotion layout");
+_Static_assert(offsetof(PlacedMotion, unknown_0xB4) == 0xB4, "PlacedMotion layout");
+typedef struct {
+    CharacterMotion base;
+    uint32_t        character;   /* +0x70 */
+    uint32_t        unknown_0x74[2];
+    uint8_t         flag_0x7C;   /* 1 */
+    uint8_t         unknown_0x7D[0x33];
+    uint32_t        unknown_0xB0;
+    PlaceBits       direction;   /* +0xB4  0, 1, 1 */
+} DirectedMotion;
+_Static_assert(offsetof(DirectedMotion, flag_0x7C) == 0x7C, "DirectedMotion layout");
+_Static_assert(offsetof(DirectedMotion, direction) == 0xB4, "DirectedMotion layout");
+
+static uint32_t placed_motion_construct(uint32_t self, uint32_t owner)
+{
+    PlacedMotion *motion = GUEST(PlacedMotion, self);
+    const PlaceBits *zero = GUEST(const PlaceBits, VEC3_ZERO_VA);
+    guest_thiscall(CHARACTER_MOTION_CONSTRUCT_VA, self, 1, &owner);
+    motion->character = owner;
+    motion->base.vtable = VTABLE_228888;
+    motion->place = *zero;
+    memset(motion->turn, 0, sizeof motion->turn);
+    motion->turn[3] = FLOAT_1_BITS;
+    motion->up = (PlaceBits){ 0, 0, FLOAT_1_BITS };
+    motion->vectors[0] = *zero;
+    motion->vectors[1] = *zero;
+    memset(motion->unknown_0xB4, 0, sizeof motion->unknown_0xB4);
+    return self;
+}
+
+static uint32_t directed_motion_construct(uint32_t self, uint32_t owner)
+{
+    DirectedMotion *motion = GUEST(DirectedMotion, self);
+    guest_thiscall(CHARACTER_MOTION_CONSTRUCT_VA, self, 1, &owner);
+    motion->character = owner;
+    memset(motion->unknown_0x74, 0, sizeof motion->unknown_0x74);
+    motion->unknown_0xB0 = 0;
+    motion->base.vtable = VTABLE_228980;
+    motion->flag_0x7C = 1;
+    motion->direction = (PlaceBits){ 0, FLOAT_1_BITS, FLOAT_1_BITS };
+    motion->base.pitch = 0.0f;
+    motion->base.unknown_0x54 = FLOAT_1_BITS;
+    return self;
+}
+
+/* Both: thiscall (owner), ret 4, two saved registers; the object is the result. Declined as their base. */
+void classes_glue_placed_motion_construct(void)
+{
+    const uint32_t entry = g_esp, argument = guest_arg(0);
+    g_esp = entry - 8u;
+    g_eax = placed_motion_construct(g_ecx, argument);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void classes_glue_directed_motion_construct(void)
+{
+    const uint32_t entry = g_esp, argument = guest_arg(0);
+    g_esp = entry - 8u;
+    g_eax = directed_motion_construct(g_ecx, argument);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000217A0: a state that holds a resource (type 0x1D9D48EC, name 0x8750D303: neither is known by
+ * name), found through the resource manager; a listener of its own class sits at +0x48. */
+#define STATE_RESOURCE_MANAGER_VA     0x000DAAF0u      /* () -> the resource manager */
+#define VTABLE_22773C           0x0022773Cu
+#define VTABLE_227738           0x00227738u
+#define STATE_RESOURCE_TYPE     0x1D9D48ECu
+#define STATE_RESOURCE_NAME     0x8750D303u
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t find; } ResourceManagerVtable;      /* +0x10: (type, name) */
+_Static_assert(offsetof(ResourceManagerVtable, find) == 0x10, "ResourceManagerVtable layout");
+typedef struct {
+    Class226E60 base;
+    uint32_t    listener_vtable; /* +0x48 */
+    uint32_t    resource;        /* +0x4C */
+    uint8_t     flag;            /* +0x50 */
+} ResourceState;
+_Static_assert(offsetof(ResourceState, listener_vtable) == 0x48, "ResourceState layout");
+_Static_assert(offsetof(ResourceState, flag) == 0x50, "ResourceState layout");
+
+static uint32_t resource_state_construct(uint32_t self, uint32_t owner)
+{
+    const uint32_t wanted[2] = { STATE_RESOURCE_TYPE, STATE_RESOURCE_NAME };
+    ResourceState *state = GUEST(ResourceState, self);
+    guest_thiscall(STATE_BASE_CONSTRUCT_VA, self, 1, &owner);
+    state->base.vtable = VTABLE_22773C;
+    state->listener_vtable = VTABLE_227738;      /* over its base class's, 0x002297B8 */
+    state->resource = 0;
+    state->flag = 0;
+    const uint32_t manager = guest_thiscall(STATE_RESOURCE_MANAGER_VA, 0, 0, NULL);
+    state->resource = guest_thiscall(GUEST(const ResourceManagerVtable, GUEST_U32(manager))->find, manager, 2, wanted);
+    return self;
+}
+
+/* thiscall (owner), ret 4, one saved register; the object is the result. The manager may do anything
+ * to find the resource: classes_writes_decline. */
+void classes_glue_resource_state_construct(void)
+{
+    const uint32_t entry = g_esp, owner = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = resource_state_construct(g_ecx, owner);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0001F8F0, 0x0004BF30: destroy an object of the classes with the vtables at 0x0022744C and
+ * 0x00229838, which add nothing of their own to destroy; and 0x00034FF0, one of the class 0x00228980
+ * on the motion of 0x000327F0, whose destructor only puts the vtable back. */
+#define VTABLE_22744C           0x0022744Cu
+#define VTABLE_229838           0x00229838u
+#define VTABLE_228980           0x00228980u
+#define CLASS_227378_DESTROY_VA 0x0001EBF0u      /* all: thiscall () */
+#define CLASS_236000_DESTROY_VA 0x001116A0u
+#define MOTION_DESTROY_VA       0x000328F0u
+
+static void base_destroy(uint32_t object_va, uint32_t vtable, uint32_t destructor_va)
+{
+    GUEST_U32(object_va) = vtable;
+    guest_thiscall(destructor_va, object_va, 0, NULL);
+}
+
+static void class_22744c_destroy(uint32_t object_va) { base_destroy(object_va, VTABLE_22744C, CLASS_227378_DESTROY_VA); }
+static void class_229838_destroy(uint32_t object_va) { base_destroy(object_va, VTABLE_229838, CLASS_236000_DESTROY_VA); }
+static void class_228980_destroy(uint32_t object_va) { base_destroy(object_va, VTABLE_228980, MOTION_DESTROY_VA); }
+
+/* All three: thiscall, a tail jump, plain ret; no caller reads a result. The first two bases delete what
+ * the object holds: classes_writes_decline. The third stores one word. */
+void classes_glue_class_22744c_destroy(void) { class_22744c_destroy(g_ecx); guest_return(0); }
+void classes_glue_class_229838_destroy(void) { class_229838_destroy(g_ecx); guest_return(0); }
+void classes_glue_class_228980_destroy(void) { class_228980_destroy(g_ecx); guest_return(0); }
+int classes_writes_class_228980_destroy(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(uint32_t)); }
+
+/* 0x000221C0: destroy a state of the class with the vtable at 0x0022791C: the object it owns, the
+ * listener at +0x48, then the 0x00226E60 base. */
+#define VTABLE_22791C       0x0022791Cu
+#define VTABLE_227914       0x00227914u
+#define VTABLE_PARTS_BASE   0x00226F44u
+#define STATE_BASE_DESTROY_VA 0x0001AF40u
+typedef struct { uint8_t unknown_0x00[0x08]; uint32_t delete_object; } OwnedPartVtable;   /* +0x08: (free it too) */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x44];
+    uint32_t listener_vtable;    /* +0x48 */
+    uint8_t  unknown_0x4C[0x58];
+    uint32_t owned;              /* +0xA4 */
+} OwningState;
+_Static_assert(offsetof(OwnedPartVtable, delete_object) == 0x08, "OwnedPartVtable layout");
+_Static_assert(offsetof(OwningState, listener_vtable) == 0x48, "OwningState layout");
+_Static_assert(offsetof(OwningState, owned) == 0xA4, "OwningState layout");
+
+static void class_22791c_destroy(uint32_t state_va)
+{
+    const uint32_t free_it_too = 1;
+    OwningState *state = GUEST(OwningState, state_va);
+    const uint32_t owned = state->owned;
+    state->vtable = VTABLE_22791C;
+    state->listener_vtable = VTABLE_227914;
+    if (owned)
+        guest_thiscall(GUEST(const OwnedPartVtable, GUEST_U32(owned))->delete_object, owned, 1, &free_it_too);
+    state->owned = 0;
+    state->listener_vtable = VTABLE_PARTS_BASE;
+    guest_thiscall(STATE_BASE_DESTROY_VA, state_va, 0, NULL);
+}
+
+/* thiscall, one saved register, plain ret; no caller reads a result: classes_writes_decline */
+void classes_glue_class_22791c_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    class_22791c_destroy(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00022840: a state in numbered parts with a capsule of its own around the character, a quarter wide and one high, that
+ * notes what he runs into; the base of the four states of 0x00023660, 0x00024460, 0x00025270 and 0x00025F00. When the
+ * character holds a thing of the class A5B57D20, the bone it is held by is looked up. */
+#define CAPSULE_ALLOC_VA         0x0006B6F0u  /* cdecl (bytes) */
+#define CAPSULE_CONSTRUCT_VA     0x001314C0u  /* thiscall (radius, height, 1, 0): capsule_body_construct */
+#define CAPSULE_COLLIDE_VA       0x0012A9A0u  /* thiscall (group, letters, 0) */
+#define CAPSULE_GROUP            0x7C8D0CDCu
+#define CAPSULE_LETTERS_VA       0x00227970u  /* "bpmhv" */
+#define CAPSULE_RECORD_VA        0x001078C0u  /* thiscall on the model (bone): object_record_for_key */
+#define CLASS_HELD_A5B57D20      0xA5B57D20u
+enum { CAPSULE_BYTES = 0x68 };
+typedef struct {
+    Class226E60 base;
+    Class226F44 parts;           /* +0x48 */
+    uint32_t    unknown_0x5C, unknown_0x60;
+    int32_t     unknown_0x64;    /* +0x64  -1: none */
+    uint32_t    held_by;         /* +0x68  a bone's record, or 0 */
+    uint32_t    unknown_0x6C[4];
+    float       unknown_0x7C[4]; /* +0x7C  5, 5, 0, 5 */
+    uint32_t    unknown_0x8C, unknown_0x90;
+    uint8_t     flag_0x94;
+    uint8_t     unknown_0x95[3];
+    uint32_t    unknown_0x98;
+    uint8_t     flag_0x9C;
+    uint8_t     unknown_0x9D[3];
+    uint32_t    unknown_0xA0;
+    uint32_t    capsule;         /* +0xA4 */
+} CapsuleState;
+_Static_assert(offsetof(CapsuleState, unknown_0x5C) == 0x5C, "CapsuleState layout");
+_Static_assert(offsetof(CapsuleState, unknown_0x7C) == 0x7C, "CapsuleState layout");
+_Static_assert(offsetof(CapsuleState, flag_0x94) == 0x94, "CapsuleState layout");
+_Static_assert(offsetof(CapsuleState, capsule) == 0xA4, "CapsuleState layout");
+typedef struct { uint8_t unknown_0x00[0x38]; uint32_t put_in; uint8_t unknown_0x3C[0x10]; uint32_t set_off; } CapsuleVtable;
+_Static_assert(offsetof(CapsuleVtable, set_off) == 0x4C, "CapsuleVtable layout");          /* +0x38 (owner, 1), +0x4C (0, 0) */
+typedef struct {
+    uint8_t  unknown_0x000[0x28];
+    uint32_t model;              /* +0x028 */
+    uint8_t  unknown_0x02C[0x184];
+    uint32_t held_count;         /* +0x1B0 */
+    uint32_t unknown_0x1B4;
+    uint32_t held;               /* +0x1B8  things */
+} HoldingCharacter;
+_Static_assert(offsetof(HoldingCharacter, held_count) == 0x1B0, "HoldingCharacter layout");
+_Static_assert(offsetof(HoldingCharacter, held) == 0x1B8, "HoldingCharacter layout");
+typedef struct { uint32_t is_a; uint8_t unknown_0x04[0x2C]; uint32_t type; } HeldThingVtable;   /* (class); al, +0x30 () */
+_Static_assert(offsetof(HeldThingVtable, type) == 0x30, "HeldThingVtable layout");
+typedef struct { uint8_t unknown_0x00[0xBC]; uint32_t bone; } HeldThingByBone;             /* +0xBC */
+
+static uint32_t capsule_make(void)
+{
+    static const float size[2] = { 0.25f, 1.0f };
+    const uint32_t bytes = CAPSULE_BYTES, block = guest_thiscall(CAPSULE_ALLOC_VA, 0, 1, &bytes);
+    uint32_t shape[4] = { 0, 0, 1, 0 };
+    memcpy(shape, size, sizeof size);
+    return block ? guest_thiscall(CAPSULE_CONSTRUCT_VA, block, 4, shape) : 0;
+}
+
+static void capsule_state_clear(CapsuleState *state)
+{
+    state->base.vtable = VTABLE_22791C;
+    state->parts.vtable = VTABLE_227914;
+    state->unknown_0x5C = 0;
+    state->unknown_0x60 = 0;
+    state->unknown_0x64 = -1;
+    state->held_by = 0;
+    memset(state->unknown_0x6C, 0, sizeof state->unknown_0x6C);
+    state->unknown_0x7C[0] = 5.0f;
+    state->unknown_0x7C[1] = 5.0f;
+    state->unknown_0x7C[2] = 0.0f;
+    state->unknown_0x7C[3] = 5.0f;
+    state->unknown_0x8C = 0;
+    state->unknown_0x90 = 0;
+    state->flag_0x94 = 0;
+    state->unknown_0x98 = 0;
+    state->flag_0x9C = 0;
+    state->unknown_0xA0 = 0;
+}
+
+static void capsule_state_note_holder(CapsuleState *state)
+{
+    static const uint32_t held_class = CLASS_HELD_A5B57D20;
+    const HoldingCharacter *owner = GUEST(const HoldingCharacter, state->base.owner);
+    const uint32_t thing = owner->held_count ? GUEST_U32(owner->held) : 0;
+    if (!thing || !(guest_thiscall(GUEST(const HeldThingVtable, GUEST_U32(thing))->is_a, thing, 1, &held_class) & 0xFFu))
+        return;
+    const uint32_t model = GUEST(const HoldingCharacter, state->base.owner)->model;
+    const uint32_t type = guest_thiscall(GUEST(const HeldThingVtable, GUEST_U32(thing))->type, thing, 0, NULL);
+    state->held_by = guest_thiscall(CAPSULE_RECORD_VA, model, 1, &GUEST(const HeldThingByBone, type)->bone);
+}
+
+static void capsule_state_construct(uint32_t self, uint32_t owner)
+{
+    static const uint32_t collide[3] = { CAPSULE_GROUP, CAPSULE_LETTERS_VA, 0 }, off[2] = { 0, 0 };
+    CapsuleState *state = GUEST(CapsuleState, self);
+    const uint32_t put_in[2] = { owner, 1 };
+    guest_thiscall(STATE_BASE_CONSTRUCT_VA, self, 1, &owner);
+    guest_thiscall(PARTS_CONSTRUCT_VA, self + (uint32_t)offsetof(CapsuleState, parts), 0, NULL);
+    capsule_state_clear(state);
+    state->capsule = capsule_make();
+    guest_thiscall(CAPSULE_COLLIDE_VA, state->capsule, 3, collide);
+    guest_thiscall(GUEST(const CapsuleVtable, GUEST_U32(state->capsule))->put_in, state->capsule, 2, put_in);
+    guest_thiscall(GUEST(const CapsuleVtable, GUEST_U32(state->capsule))->set_off, state->capsule, 2, off);
+    capsule_state_note_holder(state);
+}
+
+/* thiscall (owner), ret 4, four saved registers; the object is the result. The capsule is allocated:
+ * classes_writes_decline. */
+void classes_glue_capsule_state_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, owner = guest_arg(0);
+    g_esp = entry - 16u;
+    capsule_state_construct(self, owner);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00025D50, 0x00023470: the deleting destructors of two state classes on top of that one. The second owns
+ * one more object, and lets that go first. */
+#define VTABLE_227AA8               0x00227AA8u
+#define VTABLE_227AA0               0x00227AA0u
+#define VTABLE_227990               0x00227990u
+#define VTABLE_227988               0x00227988u
+#define CLASS_22791C_DESTROY_VA     0x000221C0u    /* thiscall () */
+typedef struct {
+    OwningState state;
+    uint8_t     unknown_0xA8[0x20];
+    uint32_t    second;          /* +0xC8  another object it owns, or 0 */
+} TwiceOwningState;
+_Static_assert(offsetof(TwiceOwningState, second) == 0xC8, "TwiceOwningState layout");
+
+static uint32_t state_227aa8_delete(uint32_t state_va, uint32_t flags)
+{
+    OwningState *state = GUEST(OwningState, state_va);
+    state->vtable = VTABLE_227AA8;
+    state->listener_vtable = VTABLE_227AA0;
+    guest_thiscall(CLASS_22791C_DESTROY_VA, state_va, 0, NULL);
+    return memory_finish_delete(state_va, flags);
+}
+
+static uint32_t state_227990_delete(uint32_t state_va, uint32_t flags)
+{
+    const uint32_t free_it_too = 1;
+    TwiceOwningState *state = GUEST(TwiceOwningState, state_va);
+    const uint32_t second = state->second;
+    state->state.vtable = VTABLE_227990;
+    state->state.listener_vtable = VTABLE_227988;
+    if (second)
+        guest_thiscall(GUEST(const OwnedPartVtable, GUEST_U32(second))->delete_object, second, 1, &free_it_too);
+    state->second = 0;
+    guest_thiscall(CLASS_22791C_DESTROY_VA, state_va, 0, NULL);
+    return memory_finish_delete(state_va, flags);
+}
+
+/* Both: thiscall (delete flags, only bit 0 read), ret 4, one saved register; the object is the result. What
+ * the owned objects do is not bounded: classes_writes_decline. */
+void classes_glue_state_227aa8_delete(void)
+{
+    const uint32_t entry = g_esp, argument = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = state_227aa8_delete(g_ecx, argument);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void classes_glue_state_227990_delete(void)
+{
+    const uint32_t entry = g_esp, argument = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = state_227990_delete(g_ecx, argument);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00028300: a state of the two classes 0x00227B98 and 0x00227E38 ends (their slot +0x14): unless it was told
+ * not to, give the character's body the value its type has at +0x58 back, then do what every state does. */
+#define STATE_BASE_LEAVE_VA         0x00026990u    /* thiscall () */
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t type;               /* +0x1C */
+    uint8_t  unknown_0x20[0xA0];
+    uint32_t body_interface;     /* +0xC0  the interface starts here, with its vtable */
+} BodiedCharacter;
+typedef struct { uint8_t unknown_0x00[0x08]; uint32_t body; } CharacterBodyVtable;           /* +0x08: () -> body or 0 */
+typedef struct { uint8_t unknown_0x00[0x34]; uint32_t set_value; } LeftBodyVtable;           /* +0x34: (value) */
+typedef struct { uint8_t unknown_0x00[0x58]; uint32_t body_value; } LeftCharacterType;       /* +0x58 */
+typedef struct {
+    uint32_t vtable;
+    uint32_t character;          /* +0x04 */
+    uint8_t  unknown_0x08[0x44];
+    uint8_t  keep_body;          /* +0x4C */
+} BodyValueState;
+_Static_assert(offsetof(BodiedCharacter, body_interface) == 0xC0, "BodiedCharacter layout");
+_Static_assert(offsetof(LeftBodyVtable, set_value) == 0x34, "LeftBodyVtable layout");
+_Static_assert(offsetof(BodyValueState, keep_body) == 0x4C, "BodyValueState layout");
+
+static uint32_t character_body_ask(uint32_t character)
+{
+    const uint32_t interface_va = character + (uint32_t)offsetof(BodiedCharacter, body_interface);
+    const uint32_t methods = GUEST(const BodiedCharacter, character)->body_interface;
+    return guest_thiscall(GUEST(const CharacterBodyVtable, methods)->body, interface_va, 0, NULL);
+}
+
+static void body_value_state_leave(uint32_t state_va)
+{
+    const BodyValueState *state = GUEST(const BodyValueState, state_va);
+    if (!state->keep_body && character_body_ask(state->character)) {
+        const uint32_t body = character_body_ask(state->character);
+        const uint32_t type = GUEST(const BodiedCharacter, state->character)->type;
+        const uint32_t value = GUEST(const LeftCharacterType, type)->body_value;
+        guest_thiscall(GUEST(const LeftBodyVtable, GUEST_U32(body))->set_value, body, 1, &value);
+    }
+    guest_thiscall(STATE_BASE_LEAVE_VA, state_va, 0, NULL);
+}
+
+/* thiscall, one saved register, ends in a tail jump with the stack put back; no result. It moves the body
+ * and tells the character: classes_writes_decline. */
+void classes_glue_body_value_state_leave(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    body_value_state_leave(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000299C0: a state of the class 0x0022803C begins, as its description says (its slot +0x10): what every
+ * state does. */
+#define STATE_BASE_ENTER_VA         0x0001B580u    /* thiscall (description) */
+
+static void state_22803c_enter(uint32_t state_va, uint32_t description)
+{
+    guest_thiscall(STATE_BASE_ENTER_VA, state_va, 1, &description);
+}
+
+/* thiscall, one argument, popped by the target of a tail jump: ret 4; no result: classes_writes_decline */
+void classes_glue_state_22803c_enter(void)
+{
+    state_22803c_enter(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x00011030: construct an array in place, first element first: `count` calls of the class's
+ * constructor, none for a count that is not positive. */
+static void array_construct(uint32_t element, uint32_t element_bytes, uint32_t count, uint32_t constructor_va)
+{
+    if ((int32_t)(count - 1u) < 0)
+        return;
+    do {
+        guest_thiscall(constructor_va, element, 0, NULL);
+        element += element_bytes;
+    } while (--count);
+}
+
+/* stdcall (array, element bytes, count, constructor), ret 16, four saved registers; no caller reads
+ * a result. The constructor may be any: classes_writes_decline. */
+void classes_glue_array_construct(void)
+{
+    const uint32_t entry = g_esp, array = guest_arg(0), bytes = guest_arg(1), count = guest_arg(2), constructor = guest_arg(3);
+    g_esp = entry - 16u;
+    array_construct(array, bytes, count, constructor);
+    g_esp = entry;
+    guest_return(16);
+}
+
+
+/* 0x000624B0: the deleting destructor of the eleven classes built on that one which add nothing to destroy
+ * (vtables 0x0022A90C ... 0x002354EC, slot +0x08): destroy it, then free the object if asked. */
+#define DESTROY_2350A4_VA 0x000F86E0u
+
+static uint32_t class_2350a4_delete(uint32_t self, uint32_t flags)
+{
+    guest_thiscall(DESTROY_2350A4_VA, self, 0, NULL);
+    return memory_finish_delete(self, flags);
+}
+
+/* thiscall, one stack argument (the delete flags), ret 4, one saved register; the object. As for the
+ * destructor: classes_writes_decline. */
+void classes_glue_class_2350a4_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = class_2350a4_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0005C8F0, 0x0006DB80: the deleting destructors of two more classes (vtables 0x0022A6B0, slot +0x08, and
+ * 0x0022B848, slot +0x24): destroy it, then free the object if asked. */
+#define DESTROY_23611C_VA 0x00112C40u
+#define DESTROY_22B848_VA 0x0006D860u
+
+static uint32_t destroy_and_delete(uint32_t destroy, uint32_t self, uint32_t flags)
+{
+    guest_thiscall(destroy, self, 0, NULL);
+    return memory_finish_delete(self, flags);
+}
+
+/* thiscall (flags: a byte), ret 4, one saved register; the object. Both take down lists of objects that
+ * are other classes': classes_writes_decline. */
+void classes_glue_class_22a6b0_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = destroy_and_delete(DESTROY_23611C_VA, self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void classes_glue_class_22b848_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = destroy_and_delete(DESTROY_22B848_VA, self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0005DCA0: the deleting destructor 0x0005DC60 as reached through the object's third interface, which
+ * is at +0x08 (vtable 0x0022A7D4). */
+#define SYSTEM_OBJECT_DELETE_VA 0x0005DC60u  /* thiscall (delete flags) -> the object; not readable yet */
+typedef struct { uint32_t vtable_0x00, vtable_0x04, vtable_0x08; } ThreeInterfaces;
+_Static_assert(offsetof(ThreeInterfaces, vtable_0x08) == 0x08, "ThreeInterfaces layout");
+
+static uint32_t system_object_delete_from_third(uint32_t interface, uint32_t flags)
+{
+    return guest_thiscall(SYSTEM_OBJECT_DELETE_VA, interface - (uint32_t)offsetof(ThreeInterfaces, vtable_0x08), 1, &flags);
+}
+
+/* thiscall, one argument popped by the target of the tail jump: ret 4; the object. The object gives back
+ * 0x3B44 bytes and all it owns: classes_writes_decline. */
+void classes_glue_system_object_delete_from_third(void)
+{
+    g_eax = system_object_delete_from_third(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x00059480: a new object of the class with the vtable at 0x00229FB4, a create function as the others
+ * here but with the constructor's four arguments (what they are is the constructor's affair). */
+#define CLASS_229FB4_CONSTRUCT_VA 0x000590F0u   /* thiscall (4 arguments) -> the object; not readable yet */
+enum { CLASS_229FB4_BYTES = 0xD8 };
+
+static uint32_t class_229fb4_create(uint32_t passing, const uint32_t arguments[4])
+{
+    const uint32_t object = object_allocate(passing, CLASS_229FB4_BYTES);
+    return object ? guest_thiscall(CLASS_229FB4_CONSTRUCT_VA, object, 4, arguments) : 0;
+}
+
+/* four stack arguments, ecx not read, ret 16 (the constructor's own, by a tail jump); the object or null.
+ * The constructor allocates too and runs a script: classes_writes_decline. */
+void classes_glue_class_229fb4_create(void)
+{
+    const uint32_t arguments[4] = { guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3) };
+    g_eax = class_229fb4_create(g_ecx, arguments);
+    guest_return(16);
+}
+
+/* 0x00061A80: the script methods of the classes 0x0022AA6C and 0x0022AB14 are those of their base. */
+#define SCRIPT_METHOD_BASE_VA 0x000F99F0u    /* thiscall (name, index) -> results; not readable yet */
+
+static uint32_t script_method_of_base(uint32_t self, const uint32_t arguments[2])
+{
+    return guest_thiscall(SCRIPT_METHOD_BASE_VA, self, 2, arguments);
+}
+
+/* thiscall, two arguments, popped by the target of the tail jump: ret 8; the number of results (or -1).
+ * The base keeps a byte in its second argument slot, which is scratch. It does what the script asked:
+ * classes_writes_decline. */
+void classes_glue_script_method_of_base(void)
+{
+    const uint32_t arguments[2] = { guest_arg(0), guest_arg(1) };
+    g_eax = script_method_of_base(g_ecx, arguments);
+    guest_return(8);
+}
+
+/* 0x0005A5F0, 0x0006ACA0, 0x0006D330: at the end of a game, destroy one of its global objects through the
+ * class's deleting destructor (slot +0x24): the first two are static storage and are not freed, the third
+ * is freed and forgotten. */
+#define TIMED_TABLE_GLOBAL_VA    0x00248090u  /* vtable 0x0022A438 */
+#define LEVEL_PLACES_GLOBAL_VA   0x002487A8u
+#define MARKED_THINGS_GLOBAL_VA  0x0025FC68u  /* vtable 0x0022B848; 0 when there is none */
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t destroy; } GlobalObjectVtable;           /* +0x24  (delete flags) */
+_Static_assert(offsetof(GlobalObjectVtable, destroy) == 0x24, "GlobalObjectVtable layout");
+
+static void global_object_destroy(uint32_t object, uint32_t flags)
+{
+    guest_thiscall(GUEST(const GlobalObjectVtable, GUEST_U32(object))->destroy, object, 1, &flags);
+}
+
+static void timed_table_destroy(void) { global_object_destroy(GUEST_U32(TIMED_TABLE_GLOBAL_VA), 0); }
+static void level_places_destroy(void) { global_object_destroy(GUEST_U32(LEVEL_PLACES_GLOBAL_VA), 0); }
+
+static void marked_things_delete(void)
+{
+    const uint32_t object = GUEST_U32(MARKED_THINGS_GLOBAL_VA);
+    if (object)
+        global_object_destroy(object, DELETE_FREES_OBJECT);
+    GUEST_U32(MARKED_THINGS_GLOBAL_VA) = 0;
+}
+
+/* no arguments, not even ecx; plain ret; the one caller of each reads no result. classes_writes_decline */
+void classes_glue_timed_table_destroy(void) { timed_table_destroy(); guest_return(0); }
+void classes_glue_level_places_destroy(void) { level_places_destroy(); guest_return(0); }
+void classes_glue_marked_things_delete(void) { marked_things_delete(); guest_return(0); }
+
+/* 0x00062DB0: tell the game's list of create functions (0x00258444) about the one at 0x00062CA0, which
+ * makes a script object from the hash of its class's name. */
+#define CREATE_LIST_ADD_VA   0x000FDE60u     /* the function in a register; not readable yet */
+#define SCRIPT_CREATE_VA     0x00062CA0u
+#define CREATE_LIST_VA       0x00258444u     /* a ring: first, last, count */
+
+static void script_create_register(void)
+{
+    guest_thiscall(CREATE_LIST_ADD_VA, SCRIPT_CREATE_VA, 0, NULL);
+}
+
+/* no arguments; plain ret (the call is a tail jump); the caller reads no result. The list takes a node
+ * from the heap. */
+void classes_glue_script_create_register(void)
+{
+    script_create_register();
+    guest_return(0);
+}
+
+/* the list's last link and count, the link of the node that was last, and the new node */
+int classes_writes_script_create_register(GuestRange *out, int max)
+{
+    enum { NODE_BYTES = 12 };
+    int n = add_write_range(out, max, 0, CREATE_LIST_VA + 4u, 2 * sizeof(uint32_t));
+    n = add_write_range(out, max, n, GUEST_U32(CREATE_LIST_VA + 4u), sizeof(uint32_t));
+    return memory_alloc_16_object_writes(out, max, n, NODE_BYTES);
+}
+
+
+/* 0x000AB2E0: construct the class with the vtable at 0x00230340 on top of 0x000AA720's. */
+#define CONSTRUCT_22AF08_VA 0x000AA720u
+#define VTABLE_230340       0x00230340u
+
+static void construct_230340(uint32_t self)
+{
+    guest_thiscall(CONSTRUCT_22AF08_VA, self, 0, NULL);
+    GUEST(ConstructedAA6C0, self)->vtable_0x00 = VTABLE_230340;
+}
+
+/* thiscall, no arguments; one saved register; eax = this. Writes what the base's constructor does. */
+void classes_glue_construct_230340(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 4u;
+    construct_230340(self);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+/* 0x000AB610, 0x000AD3F0: construct two classes on top of the pair of points (0x000B0B50, given the same two arguments): their
+ * vtables and two zeros each. */
+#define CONSTRUCT_VEC3_PAIR_VA 0x000B0B50u
+#define VTABLE_2303CC 0x002303CCu
+#define VTABLE_230490 0x00230490u
+typedef struct { Vec3Pair_B0B50 pair; uint8_t unknown_0x30[0x0C]; uint32_t zero_0x3C, zero_0x40; } PairObject2303CC;
+typedef struct { Vec3Pair_B0B50 pair; uint8_t unknown_0x30[0x60]; uint32_t zero_0x90, unknown_0x94[2], zero_0x9C; } PairObject230490;
+_Static_assert(offsetof(PairObject2303CC, zero_0x3C) == 0x3C, "PairObject2303CC layout");
+_Static_assert(offsetof(PairObject230490, zero_0x90) == 0x90 && offsetof(PairObject230490, zero_0x9C) == 0x9C, "PairObject230490 layout");
+
+static void construct_2303cc(PairObject2303CC *o, uint32_t self, const uint32_t points[2])
+{
+    guest_thiscall(CONSTRUCT_VEC3_PAIR_VA, self, 2, points);
+    o->zero_0x3C = o->zero_0x40 = 0;
+    o->pair.vtable = VTABLE_2303CC;
+}
+
+static void construct_230490(PairObject230490 *o, uint32_t self, const uint32_t points[2])
+{
+    guest_thiscall(CONSTRUCT_VEC3_PAIR_VA, self, 2, points);
+    o->zero_0x90 = o->zero_0x9C = 0;
+    o->pair.vtable = VTABLE_230490;
+}
+
+/* Both: thiscall (point, point), ret 8; one saved register; eax = this. */
+void classes_glue_construct_2303cc(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, points[2] = { guest_arg(0), guest_arg(1) };
+    g_esp = entry - 4u;
+    construct_2303cc(GUEST(PairObject2303CC, self), self, points);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(8);
+}
+
+void classes_glue_construct_230490(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, points[2] = { guest_arg(0), guest_arg(1) };
+    g_esp = entry - 4u;
+    construct_230490(GUEST(PairObject230490, self), self, points);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(8);
+}
+
+int classes_writes_construct_2303cc(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(PairObject2303CC)); }
+int classes_writes_construct_230490(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(PairObject230490)); }
+
+
+/* More makers in that table, each a block and its constructor: the sky (0x000E00D0, vtable 0x00234890),
+ * the state of a skinned mesh (0x000E00F0, 0x002342D8), a lamp (0x000E95B0, 0x00234720) and three blocks
+ * of parameters with a named record in them (0x000E9530, 0x000E9550, 0x000E9590). */
+#define SKY_CONSTRUCT_VA             0x000E7130u     /* all: thiscall () */
+#define SKIN_STATE_CONSTRUCT_VA      0x000E1960u
+#define LAMP_CONSTRUCT_VA            0x000E5090u
+#define ANGLE_PARAMETERS_CONSTRUCT_VA 0x000F58D0u
+#define KIND8_PARAMETERS_CONSTRUCT_VA 0x000F3880u
+#define TEN_PARAMETERS_CONSTRUCT_VA  0x000E5010u
+enum { SKY_BYTES = 0x34, SKIN_STATE_BYTES = 0x8C, LAMP_BYTES = 0x30, ANGLE_PARAMETERS_BYTES = 0xFC,
+       KIND8_PARAMETERS_BYTES = 0x150, TEN_PARAMETERS_BYTES = 0xF8 };
+
+/* all: no arguments; plain ret (the constructor is a tail jump); the result is the object, or 0 with no
+ * memory. These constructors store in the object and nowhere else. */
+void classes_glue_sky_make(void)
+{
+    g_eax = class_make(g_ecx, SKY_BYTES, SKY_CONSTRUCT_VA);
+    guest_return(0);
+}
+
+int classes_writes_sky_make(GuestRange *out, int max) { return memory_alloc_16_object_writes(out, max, 0, SKY_BYTES); }
+
+void classes_glue_skin_state_make(void)
+{
+    g_eax = class_make(g_ecx, SKIN_STATE_BYTES, SKIN_STATE_CONSTRUCT_VA);
+    guest_return(0);
+}
+
+int classes_writes_skin_state_make(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, SKIN_STATE_BYTES);
+}
+
+void classes_glue_lamp_make(void)
+{
+    g_eax = class_make(g_ecx, LAMP_BYTES, LAMP_CONSTRUCT_VA);
+    guest_return(0);
+}
+
+int classes_writes_lamp_make(GuestRange *out, int max) { return memory_alloc_16_object_writes(out, max, 0, LAMP_BYTES); }
+
+void classes_glue_angle_parameters_make(void)
+{
+    g_eax = class_make(g_ecx, ANGLE_PARAMETERS_BYTES, ANGLE_PARAMETERS_CONSTRUCT_VA);
+    guest_return(0);
+}
+
+int classes_writes_angle_parameters_make(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, ANGLE_PARAMETERS_BYTES);
+}
+
+void classes_glue_kind8_parameters_make(void)
+{
+    g_eax = class_make(g_ecx, KIND8_PARAMETERS_BYTES, KIND8_PARAMETERS_CONSTRUCT_VA);
+    guest_return(0);
+}
+
+int classes_writes_kind8_parameters_make(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, KIND8_PARAMETERS_BYTES);
+}
+
+void classes_glue_ten_parameters_make(void)
+{
+    g_eax = class_make(g_ecx, TEN_PARAMETERS_BYTES, TEN_PARAMETERS_CONSTRUCT_VA);
+    guest_return(0);
+}
+
+int classes_writes_ten_parameters_make(GuestRange *out, int max)
+{
+    return memory_alloc_16_object_writes(out, max, 0, TEN_PARAMETERS_BYTES);
+}
+
+/* 0x000E01E0: the maker of a surface of 16 by 16 squares with vertex and index buffers of its own
+ * (vtable 0x00234948). 0x000EC9F0, not in the table: the object with the quads over the whole screen
+ * (vtable 0x00234D1C) that 0x001023B0 keeps at +0xB0. */
+#define GRID_SURFACE_CONSTRUCT_VA 0x000E7E50u        /* both: thiscall (); not readable yet */
+#define SCREEN_QUADS_CONSTRUCT_VA 0x000EC6B0u
+enum { GRID_SURFACE_BYTES = 0x8C0, SCREEN_QUADS_BYTES = 0x180 };
+
+/* both: no arguments; plain ret; the result is the object, or 0 with no memory. Direct3D allocates the
+ * buffers and the texture: classes_writes_decline. */
+void classes_glue_grid_surface_make(void)
+{
+    g_eax = class_make(g_ecx, GRID_SURFACE_BYTES, GRID_SURFACE_CONSTRUCT_VA);
+    guest_return(0);
+}
+
+void classes_glue_screen_quads_make(void)
+{
+    g_eax = class_make(g_ecx, SCREEN_QUADS_BYTES, SCREEN_QUADS_CONSTRUCT_VA);
+    guest_return(0);
+}
+
+/* The class with the vtable at 0x00234770: an array of its own, some floats and two pairs of blocks, each
+ * pair in a small block itself. What it stands for is not known. */
+#define VTABLE_234770                0x00234770u
+#define CLASS_234770_CONSTRUCT_VA    0x000E5590u     /* thiscall (); not readable yet */
+#define OWNED_PAIR_FREE_VA           0x000F2990u     /* thiscall (): frees both of a pair */
+#define FLAGGED_ARRAY_ERASE_VA       0x00111BD0u     /* thiscall (first, end) */
+typedef struct { uint32_t block[2]; } OwnedPair234770;
+typedef struct {
+    uint8_t  is_borrowed;        /* +0x00  the data is not its own to free */
+    uint8_t  unknown_0x01[3];
+    uint32_t count;              /* +0x04 */
+    uint32_t capacity;           /* +0x08 */
+    uint32_t data;               /* +0x0C  uint32_t[] */
+} FlaggedDwordArray;
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[8];
+    FlaggedDwordArray array;     /* +0x0C */
+    uint8_t  unknown_0x1C[0x28];
+    uint32_t pair[2];            /* +0x44  OwnedPair234770 *, or 0 */
+    uint8_t  unknown_0x4C[0x10];
+} Class234770;
+_Static_assert(offsetof(Class234770, array) == 0x0C, "Class234770 layout");
+_Static_assert(offsetof(Class234770, pair) == 0x44, "Class234770 layout");
+_Static_assert(sizeof(Class234770) == 0x5C, "Class234770 size");
+
+/* 0x000E3300: make one. */
+void classes_glue_class_234770_make(void)            /* as the makers above */
+{
+    g_eax = class_make(g_ecx, (uint32_t)sizeof(Class234770), CLASS_234770_CONSTRUCT_VA);
+    guest_return(0);
+}
+
+int memory_alloc_run_writes(GuestRange *out, int max, int n, const uint32_t *bytes, int count, uint32_t *made);  /* memory.c */
+int memory_free_many_writes(GuestRange *out, int max, int n, const uint32_t *blocks, int count);
+
+/* The object, and the array's first data: a block of no bytes, which its constructor asks for. */
+int classes_writes_class_234770_make(GuestRange *out, int max)
+{
+    static const uint32_t bytes[2] = { sizeof(Class234770), 0 };
+    uint32_t made[2];
+    return memory_alloc_run_writes(out, max, 0, bytes, 2, made);
+}
+
+/* 0x000E5600: its destructor: both pairs, then the array, unless its data is borrowed; it becomes the base
+ * class. */
+static void class_234770_destroy(uint32_t object_va)
+{
+    Class234770 *o = GUEST(Class234770, object_va);
+    o->vtable = VTABLE_234770;
+    for (int i = 0; i < 2; i++) {
+        const uint32_t pair = o->pair[i];
+        if (!pair)
+            continue;
+        guest_thiscall(OWNED_PAIR_FREE_VA, pair, 0, NULL);
+        game_free(pair);
+    }
+    const uint32_t all[2] = { o->array.data, o->array.data + o->array.count * (uint32_t)sizeof(uint32_t) };
+    guest_thiscall(FLAGGED_ARRAY_ERASE_VA, object_va + (uint32_t)offsetof(Class234770, array), 2, all);
+    if (!o->array.is_borrowed)
+        game_free(o->array.data);
+    o->vtable = VTABLE_23407C;
+}
+
+/* thiscall; plain ret; two saved registers; its one caller (0x000E5830) uses no result */
+void classes_glue_class_234770_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    class_234770_destroy(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The vtable, the array's count (erasing up to the end moves nothing) and up to seven frees. */
+int classes_writes_class_234770_destroy(GuestRange *out, int max)
+{
+    const Class234770 *o = GUEST(const Class234770, g_ecx);
+    uint32_t blocks[7] = { 0 };
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(Class234770, array.count), sizeof(uint32_t));
+    for (int i = 0; i < 2; i++) {
+        const uint32_t pair = o->pair[i];
+        if (!pair)
+            continue;
+        blocks[3 * i] = GUEST(const OwnedPair234770, pair)->block[1];
+        blocks[3 * i + 1] = GUEST(const OwnedPair234770, pair)->block[0];
+        blocks[3 * i + 2] = pair;
+    }
+    if (!o->array.is_borrowed)
+        blocks[6] = o->array.data;
+    return n < 0 ? -1 : memory_free_many_writes(out, max, n, blocks, 7);
+}
+
+/* 0x000E9780: the deleting destructor of the class with the vtable at 0x00234CBC: destroy it (0x000E97A0),
+ * then free the object if asked. Returns the object. */
+#define DESTROY_234CBC_VA 0x000E97A0u
+
+static uint32_t delete_234cbc(uint32_t self, uint32_t flags)
+{
+    guest_thiscall(DESTROY_234CBC_VA, self, 0, NULL);
+    return memory_finish_delete(self, flags);
+}
+
+/* thiscall (flags: a byte); ret 4; one saved register */
+void classes_glue_delete_234cbc(void)
+{
+    const uint32_t entry = g_esp, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = delete_234cbc(g_ecx, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int classes_writes_delete_234cbc(GuestRange *out, int max)
+{
+    const uint32_t blocks[3] = { GUEST(const Class234CBC, g_ecx)->field_0x1C, GUEST(const Class23417C, g_ecx)->field_0x08,
+                                 guest_arg(0) & DELETE_FREES_OBJECT ? g_ecx : 0 };
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(Class234CBC));
+    return n < 0 ? -1 : memory_free_many_writes(out, max, n, blocks, 3);
+}
+
+/* 0x000E7CF0: construct the object that holds a chain of entries taken from a list (lists.c has its
+ * destructor, 0x000E7B30): no entries yet, room for eight of its own, a sphere of the default radius at the
+ * origin and the matrix that places it. */
+#define ENTRY_CHAIN_VTABLE           0x00234F9Cu
+#define CONSTRUCT_234E24_VA          0x000F25F0u     /* thiscall () */
+#define INDEXED_ENTRIES_ALLOCATE_VA  0x000E7C90u     /* thiscall on {entries, count}: (count) */
+#define SPHERE_MATRIX_SET_VA         0x000D6B40u     /* thiscall on the matrix: (sphere) */
+#define ENTRY_CHAIN_RADIUS_VA        0x00226194u
+enum { ENTRY_CHAIN_OWN = 8, ENTRY_CHAIN_ENTRY_BYTES = 0x18 };
+typedef struct {
+    Class234E24 base;
+    uint32_t entry_list;         /* +0x40  the list the chain's entries come from */
+    float    centre[3], radius;  /* +0x44 */
+    uint32_t placed[15];         /* +0x54  a 3x4 matrix and three words */
+    uint32_t entries;            /* +0x90 */
+    uint32_t entry_count;        /* +0x94 */
+    int16_t  chain, chain_end;   /* +0x98  first and last entry held, -1 for none */
+    uint16_t zero_0x9C;
+    uint8_t  zero_0x9E;
+    uint8_t  option;             /* +0x9F  the caller's; its meaning is not known */
+} EntryChainObject;
+_Static_assert(offsetof(EntryChainObject, entry_list) == 0x40, "EntryChainObject layout");
+_Static_assert(offsetof(EntryChainObject, placed) == 0x54, "EntryChainObject layout");
+_Static_assert(offsetof(EntryChainObject, entries) == 0x90, "EntryChainObject layout");
+_Static_assert(offsetof(EntryChainObject, option) == 0x9F, "EntryChainObject layout");
+
+static void entry_chain_construct(uint32_t self, uint32_t entry_list, uint8_t option)
+{
+    EntryChainObject *o = GUEST(EntryChainObject, self);
+    const uint32_t own = ENTRY_CHAIN_OWN, sphere = self + (uint32_t)offsetof(EntryChainObject, centre);
+
+    guest_thiscall(CONSTRUCT_234E24_VA, self, 0, NULL);
+    o->base.vtable = ENTRY_CHAIN_VTABLE;
+    o->entries = 0;
+    o->entry_count = 0;
+    o->chain = -1;
+    o->chain_end = -1;
+    o->zero_0x9C = 0;
+    o->zero_0x9E = 0;
+    o->option = option;
+    o->entry_list = entry_list;
+    guest_thiscall(INDEXED_ENTRIES_ALLOCATE_VA, self + (uint32_t)offsetof(EntryChainObject, entries), 1, &own);
+    o->centre[0] = 0.0f;
+    o->centre[1] = 0.0f;
+    o->centre[2] = 0.0f;
+    o->radius = *GUEST(const float, ENTRY_CHAIN_RADIUS_VA);
+    guest_thiscall(SPHERE_MATRIX_SET_VA, self + (uint32_t)offsetof(EntryChainObject, placed), 1, &sphere);
+}
+
+/* thiscall (list, option: a byte); ret 8; one saved register; the result is the object */
+void classes_glue_entry_chain_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, list = guest_arg(0);
+    const uint8_t option = (uint8_t)guest_arg(1);
+    g_esp = entry - 4u;
+    entry_chain_construct(self, list, option);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(8);
+}
+
+int classes_writes_entry_chain_construct(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(EntryChainObject));
+    return memory_alloc_16_object_writes(out, max, n, ENTRY_CHAIN_OWN * ENTRY_CHAIN_ENTRY_BYTES);
+}
+
+/* What constructing a named object (0x000D9510) writes: the object, and the global list it joins. */
+static int named_object_join_ranges(GuestRange *out, int max, int n, uint32_t object_va)
+{
+    const uint32_t record_va = GUEST_U32(LIST_BASE_9510_VA) + object_va;
+    n = add_write_range(out, max, n, object_va, sizeof(NamedObj_9510));
+    n = add_write_range(out, max, n, LIST_TAIL_9510_VA, sizeof(uint32_t));
+    n = add_write_range(out, max, n, LIST_COUNT_9510_VA, sizeof(uint32_t));
+    n = add_write_range(out, max, n, GUEST_U32(LIST_TAIL_9510_VA), sizeof(uint32_t));
+    return record_va ? add_write_range(out, max, n, record_va, sizeof(ListRec_9510)) : n;
+}
+
+/* 0x000DAE10: construct the "driver::debug" object in the storage 0x00250B88 names, then the
+ * "driver::console" one (0x000DDC40, in that of 0x00250C1C); without storage, nothing. */
+#define DEBUG_DRIVER_HOLDER_VA       0x00250B88u
+#define DEBUG_DRIVER_NAME_VA         0x00233AFCu
+#define VTABLE_233AF4                0x00233AF4u
+#define CONSOLE_DRIVER_HOLDER_VA     0x00250C1Cu
+#define CONSOLE_DRIVER_CONSTRUCT_VA  0x000DDC40u     /* no arguments; not readable yet */
+
+static void debug_drivers_construct(void)
+{
+    const uint32_t debug = GUEST_U32(DEBUG_DRIVER_HOLDER_VA), name = DEBUG_DRIVER_NAME_VA;
+    if (debug) {
+        guest_thiscall(CONSTRUCT_NAMED_OBJECT_VA, debug, 1, &name);
+        GUEST(NamedObj_9510, debug)->vtable = VTABLE_233AF4;
+    }
+    guest_thiscall(CONSOLE_DRIVER_CONSTRUCT_VA, 0, 0, NULL);
+}
+
+/* no arguments; plain ret (the second is a tail jump); one saved register for the first; its one caller
+ * (0x0005A2F0) uses no result */
+void classes_glue_debug_drivers_construct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    debug_drivers_construct();
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* Both objects; the second one's record goes behind the first one's, which is in the first object. The
+ * list's count is there on every path, though without storage nothing changes it. */
+int classes_writes_debug_drivers_construct(GuestRange *out, int max)
+{
+    const uint32_t debug = GUEST_U32(DEBUG_DRIVER_HOLDER_VA), console = GUEST_U32(CONSOLE_DRIVER_HOLDER_VA);
+    int n = add_write_range(out, max, 0, LIST_COUNT_9510_VA, sizeof(uint32_t));
+    if (debug)
+        n = named_object_join_ranges(out, max, n, debug);
+    return console ? named_object_join_ranges(out, max, n, console) : n;
+}
+
+/* 0x000D9630: construct the "debugsymbol" object in the storage 0x00250AF8 names: it keeps the name it is
+ * given (none: an empty one), a file that is not open, and where the program's section ".text" is in
+ * memory. The section is asked for, and given back at once, even when there is no storage. */
+#define DEBUG_SYMBOL_HOLDER_VA       0x00250AF8u
+#define DEBUG_SYMBOL_NAME_VA         0x002338ACu
+#define VTABLE_2338A4                0x002338A4u
+#define SECTION_LOAD_VA              0x000B449Fu     /* stdcall (name) -> address or 0 */
+#define SECTION_FREE_VA              0x000B44BAu     /* stdcall (name) */
+#define CODE_SECTION_NAME_VA         0x002338B8u     /* ".text" */
+#define EMPTY_NAME_VA                0x00226E4Cu
+#define CONSTRUCT_233980_VA          0x000D9F50u
+enum { DEBUG_SYMBOL_NAME_BYTES = 0x20 };
+typedef struct {
+    NamedObj_9510 named;
+    char      name[DEBUG_SYMBOL_NAME_BYTES];         /* +0x24 */
+    Obj233980 file;                                  /* +0x44 */
+    uint32_t  unknown_0x50[2];
+    uint32_t  code;                                  /* +0x58 */
+} DebugSymbolObject;
+_Static_assert(offsetof(DebugSymbolObject, name) == 0x24, "DebugSymbolObject layout");
+_Static_assert(offsetof(DebugSymbolObject, file) == 0x44, "DebugSymbolObject layout");
+_Static_assert(offsetof(DebugSymbolObject, code) == 0x58, "DebugSymbolObject layout");
+
+static uint32_t code_section_address(void)
+{
+    static const uint32_t k_name = CODE_SECTION_NAME_VA;
+    const uint32_t code = guest_thiscall(SECTION_LOAD_VA, 0, 1, &k_name);
+    if (code)
+        guest_thiscall(SECTION_FREE_VA, 0, 1, &k_name);
+    return code;
+}
+
+static void debug_symbol_construct(uint32_t name)
+{
+    static const uint32_t k_class_name = DEBUG_SYMBOL_NAME_VA, k_name_bytes = DEBUG_SYMBOL_NAME_BYTES;
+    const uint32_t code = code_section_address(), self = GUEST_U32(DEBUG_SYMBOL_HOLDER_VA);
+    if (!self)
+        return;
+    guest_thiscall(CONSTRUCT_NAMED_OBJECT_VA, self, 1, &k_class_name);
+    GUEST(DebugSymbolObject, self)->named.vtable = VTABLE_2338A4;
+    guest_call(NAME_COPY_9510_VA, self + (uint32_t)offsetof(DebugSymbolObject, name), name ? name : EMPTY_NAME_VA, 1, &k_name_bytes);
+    guest_thiscall(CONSTRUCT_233980_VA, self + (uint32_t)offsetof(DebugSymbolObject, file), 0, NULL);
+    GUEST(DebugSymbolObject, self)->code = code;
+}
+
+/* the name in ecx, or 0; plain ret; three saved registers; its caller (0x000D8430) uses no result. The
+ * system counts the section's users: small_writes_decline. */
+void classes_glue_debug_symbol_construct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x0Cu;
+    debug_symbol_construct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000DAA90: construct the "driver" object, which keeps the title's own object, in the storage 0x00250B6C
+ * names, and tell the interpreter which routines open and close script files and which one takes the text
+ * scripts print (0x00029B30, which does nothing). Returns the one that took it before. */
+#define DRIVER_HOLDER_VA             0x00250B6Cu
+#define DRIVER_NAME_VA               0x00233A28u
+#define VTABLE_233A20                0x00233A20u
+#define SCRIPT_FILES_SET_VA        0x00138D40u     /* registers: two routines, stored below */
+#define SCRIPT_FILES_VA            0x00286890u
+#define SCRIPT_TEXT_ROUTINE_SET_VA  0x00138D50u     /* register: a routine -> the one before */
+#define SCRIPT_TEXT_ROUTINE_VA      0x00259784u
+enum { SCRIPT_OPEN_ROUTINE = 0x000DAA50, SCRIPT_CLOSE_ROUTINE = 0x000DAA70, SCRIPT_TEXT_NOWHERE = 0x00029B30 };
+typedef struct { NamedObj_9510 named; uint32_t title; } DriverObject;                 /* +0x24 */
+_Static_assert(offsetof(DriverObject, title) == 0x24, "DriverObject layout");
+
+static uint32_t driver_construct(uint32_t title)
+{
+    static const uint32_t k_name = DRIVER_NAME_VA;
+    const uint32_t self = GUEST_U32(DRIVER_HOLDER_VA);
+    if (self) {
+        guest_thiscall(CONSTRUCT_NAMED_OBJECT_VA, self, 1, &k_name);
+        GUEST(DriverObject, self)->named.vtable = VTABLE_233A20;
+        GUEST(DriverObject, self)->title = title;
+    }
+    guest_call(SCRIPT_FILES_SET_VA, SCRIPT_OPEN_ROUTINE, SCRIPT_CLOSE_ROUTINE, 0, NULL);
+    return guest_call(SCRIPT_TEXT_ROUTINE_SET_VA, SCRIPT_TEXT_NOWHERE, 0, 0, NULL);
+}
+
+/* the title's object in ecx; plain ret (the last call is a tail jump); two saved registers, off the stack
+ * again for that call, which uses none; the result is its */
+void classes_glue_driver_construct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = driver_construct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int classes_writes_driver_construct(GuestRange *out, int max)
+{
+    const uint32_t self = GUEST_U32(DRIVER_HOLDER_VA);
+    int n = add_write_range(out, max, 0, SCRIPT_FILES_VA, 2u * (uint32_t)sizeof(uint32_t));
+    n = add_write_range(out, max, n, SCRIPT_TEXT_ROUTINE_VA, sizeof(uint32_t));
+    if (!self)
+        return n;
+    n = add_write_range(out, max, n, self + (uint32_t)offsetof(DriverObject, title), sizeof(uint32_t));
+    return named_object_join_ranges(out, max, n, self);
+}
+
+/* 0x000D7FD0: construct the object named "memory" (vtable 0x00233794): a heap that takes 0x20000 bytes at a
+ * time and has none yet, and a table of ten words with nothing in it. */
+#define MEMORY_OBJECT_NAME_VA        0x0023379Cu
+#define VTABLE_233794                0x00233794u
+#define HEAP_CONSTRUCT_REGION_VA     0x000D98A0u     /* thiscall (first size, low end, bytes per growth) */
+#define BYTES_FILL_VA                0x000D51D0u     /* registers: destination, byte; (count) */
+typedef struct {
+    NamedObj_9510 named;
+    uint32_t zero_0x24[4];       /* +0x24 */
+    Heap     heap;               /* +0x34 */
+    uint32_t table[10];          /* +0xD0 */
+    int32_t  minus_one_0xF8;     /* +0xF8 */
+    uint32_t zero_0xFC;          /* +0xFC */
+} MemoryObject;
+_Static_assert(offsetof(MemoryObject, zero_0x24) == 0x24, "MemoryObject layout");
+_Static_assert(offsetof(MemoryObject, heap) == 0x34, "MemoryObject layout");
+_Static_assert(offsetof(MemoryObject, table) == 0xD0, "MemoryObject layout");
+_Static_assert(sizeof(MemoryObject) == 0x100, "MemoryObject size");
+
+static void memory_object_construct(uint32_t self)
+{
+    static const uint32_t region[3] = { 0, 1, 0x20000 };
+    MemoryObject *o = GUEST(MemoryObject, self);
+    const uint32_t name = MEMORY_OBJECT_NAME_VA, table_bytes = sizeof o->table;
+
+    guest_thiscall(CONSTRUCT_NAMED_OBJECT_VA, self, 1, &name);
+    o->named.vtable = VTABLE_233794;
+    memset(o->zero_0x24, 0, sizeof o->zero_0x24);
+    guest_thiscall(HEAP_CONSTRUCT_REGION_VA, self + (uint32_t)offsetof(MemoryObject, heap), 3, region);
+    o->minus_one_0xF8 = -1;
+    o->zero_0xFC = 0;
+    guest_call(BYTES_FILL_VA, self + (uint32_t)offsetof(MemoryObject, table), 0, 1, &table_bytes);
+}
+
+/* thiscall; plain ret; two saved registers; the result is the object */
+void classes_glue_memory_object_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 8u;
+    memory_object_construct(self);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+/* With a first size of 0 the heap takes nothing from the span. */
+int classes_writes_memory_object_construct(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(MemoryObject));
+    return named_object_join_ranges(out, max, n, g_ecx);
+}
+
+/* 0x000E23C0: construct a scene node (vtable 0x00234308) as a copy of another: its name, what hangs on it,
+ * its placement and links; a state of the other's own is copied too (0x000E3320). Without one the word is
+ * left as the block had it, and so are the matrices and the index at +0x3C (kept). */
+#define NODE_STATE_MAKER_VA  0x00250EF8u     /* -> the object maker */
+#define NODE_STATE_COPY_VA   0x000E3320u     /* thiscall (state) */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t thing, state; } Node234308Drawn;    /* +0x18, +0x1C */
+_Static_assert(offsetof(Class234308, unknown_0x18) == offsetof(Node234308Drawn, thing), "Node234308Drawn layout");
+
+static void construct_234308_copy(uint32_t self, uint32_t from_va)
+{
+    Class234308 *o = GUEST(Class234308, self);
+    const Class234308 *from = GUEST(const Class234308, from_va);
+    const Node234308Drawn *drawn = GUEST(const Node234308Drawn, from_va);
+
+    o->id = 0;
+    o->vtable = VTABLE_234308;
+    memset(o->zero_08, 0, sizeof o->zero_08);
+    o->slot = 0xFFFF;
+    o->id = from->id;
+    GUEST(Node234308Drawn, self)->thing = drawn->thing;
+    if (drawn->state)
+        GUEST(Node234308Drawn, self)->state = guest_thiscall(NODE_STATE_COPY_VA, GUEST_U32(NODE_STATE_MAKER_VA), 1, &drawn->state);
+    memcpy(o->vector, from->vector, sizeof o->vector);
+    o->field_0x30 = from->field_0x30;
+    memcpy(o->extent, from->extent, sizeof o->extent);
+    o->field_0xDC = from->field_0xDC;
+    o->field_0xE0 = from->field_0xE0;
+    o->flags = from->flags | CLASS_234308_CONSTRUCTED;
+}
+
+/* thiscall (from); ret 4; two saved registers; the result is the object */
+void classes_glue_construct_234308_copy(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, from = guest_arg(0);
+    g_esp = entry - 8u;
+    construct_234308_copy(self, from);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* The object; copying a state has no bound and is declined. */
+int classes_writes_construct_234308_copy(GuestRange *out, int max)
+{
+    if (GUEST(const Node234308Drawn, guest_arg(0))->state)
+        return -1;
+    return add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(Class234308));
+}
+
+/* 0x000E7DA0 (slot +0x04 of the vtable 0x00234948): the surface of 16 by 16 squares loads its resource;
+ * what 0x000F3BA0 does, whole. */
+#define GRID_SURFACE_LOAD_VA 0x000F3BA0u     /* thiscall (resource); not readable yet */
+
+static void grid_surface_load(uint32_t surface_va, uint32_t resource_va)
+{
+    guest_thiscall(GRID_SURFACE_LOAD_VA, surface_va, 1, &resource_va);
+}
+
+/* thiscall (resource); ret 4, the target's; the makers that call this slot use no result. It loads
+ * textures: classes_writes_decline. */
+void classes_glue_grid_surface_load(void)
+{
+    grid_surface_load(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+
+/* 0x001012C0, 0x00102370, 0x00104050, 0x00104510 (slot +0x08 of the vtables 0x002354BC, 0x00235550,
+ * 0x002355E4, 0x00235628): delete an object of one of four classes on the base 0x002350A4, each with an
+ * object of its own at +0xB0. */
+#define SCREEN_CLASS_2354BC    0x002354BCu
+#define SCREEN_CLASS_235550    0x00235550u
+#define SCREEN_CLASS_2355E4    0x002355E4u
+#define SCREEN_CLASS_235628    0x00235628u
+#define CLASS_2350A4_DESTROY_VA 0x000F86E0u  /* thiscall () */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0xAC];
+    uint32_t owned;              /* +0xB0  the object's own, or 0 */
+} OwnsOneOnBase;
+_Static_assert(offsetof(OwnsOneOnBase, owned) == 0xB0, "OwnsOneOnBase layout");
+typedef struct { uint32_t destroy; } OwnedByOneClass;        /* +0x00  (1: free it too) */
+
+static void owns_one_delete(uint32_t object_va, uint32_t vtable, uint32_t flags)
+{
+    OwnsOneOnBase *object = GUEST(OwnsOneOnBase, object_va);
+    const uint32_t owned = object->owned, free_it = DELETE_FREES_OBJECT;
+    object->vtable = vtable;
+    if (owned)
+        guest_thiscall(GUEST(const OwnedByOneClass, GUEST_U32(owned))->destroy, owned, 1, &free_it);
+    guest_thiscall(CLASS_2350A4_DESTROY_VA, object_va, 0, NULL);
+    if (flags & DELETE_FREES_OBJECT)
+        game_free(object_va);
+}
+
+/* all four: thiscall (flags); ret 4; the result is the object. What is owned is of any class:
+ * classes_writes_decline. */
+void classes_glue_class_2354bc_delete(void)
+{
+    const uint32_t entry = g_esp, object = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    owns_one_delete(object, SCREEN_CLASS_2354BC, flags);
+    g_esp = entry;
+    g_eax = object;
+    guest_return(4);
+}
+
+void classes_glue_class_235550_delete(void)
+{
+    const uint32_t entry = g_esp, object = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    owns_one_delete(object, SCREEN_CLASS_235550, flags);
+    g_esp = entry;
+    g_eax = object;
+    guest_return(4);
+}
+
+void classes_glue_class_2355e4_delete(void)
+{
+    const uint32_t entry = g_esp, object = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    owns_one_delete(object, SCREEN_CLASS_2355E4, flags);
+    g_esp = entry;
+    g_eax = object;
+    guest_return(4);
+}
+
+void classes_glue_class_235628_delete(void)
+{
+    const uint32_t entry = g_esp, object = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    owns_one_delete(object, SCREEN_CLASS_235628, flags);
+    g_esp = entry;
+    g_eax = object;
+    guest_return(4);
+}
+
+/* 0x000602B0, 0x000619F0, 0x00062270, 0x000623F0, 0x000624F0, 0x00062910, 0x00062B20: the constructors of seven
+ * classes of display object the HUD's scripts make by name (all called by 0x0005E640), on the base 0x002350A4. The
+ * base does the work (0x000F9090: it reads the object's table from the HUD's script); each then puts its own words
+ * after it to nothing. What the words are is not known. */
+#define HUD_DISPLAY_CONSTRUCT_VA 0x000F9090u /* thiscall (three arguments) */
+#define HUD_DISPLAY_FLAG_1       1u          /* the base sets it, two of these take it back */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x58];
+    uint32_t flags;              /* +0x5C  0xE1 after the base's constructor */
+    uint8_t  unknown_0x60[0x50];
+} HudDisplayBase;
+_Static_assert(offsetof(HudDisplayBase, flags) == 0x5C, "HudDisplayBase layout");
+_Static_assert(sizeof(HudDisplayBase) == 0xB0, "HudDisplayBase size");
+typedef struct { uint32_t word[3]; } HudDisplayArguments;
+
+static void hud_display_begin(uint32_t self, const HudDisplayArguments *arguments, uint32_t vtable)
+{
+    guest_thiscall(HUD_DISPLAY_CONSTRUCT_VA, self, 3, arguments->word);
+    GUEST(HudDisplayBase, self)->vtable = vtable;
+}
+
+typedef struct {
+    HudDisplayBase base;
+    int32_t  unknown_0xB0, unknown_0xB4;
+} HudDisplay22A944;
+static void hud_display_22a944_construct(uint32_t self, const HudDisplayArguments *arguments)
+{
+    HudDisplay22A944 *display = GUEST(HudDisplay22A944, self);
+    hud_display_begin(self, arguments, 0x0022A944u);
+    display->unknown_0xB0 = -1;
+    display->unknown_0xB4 = -1;
+}
+
+typedef struct {
+    HudDisplayBase base;
+    uint32_t unknown_0xB0, unknown_0xB4;
+    int32_t  unknown_0xB8, unknown_0xBC;
+} HudDisplay22AA6C;
+static void hud_display_22aa6c_construct(uint32_t self, const HudDisplayArguments *arguments)
+{
+    HudDisplay22AA6C *display = GUEST(HudDisplay22AA6C, self);
+    hud_display_begin(self, arguments, 0x0022AA6Cu);
+    display->unknown_0xB0 = 0;
+    display->unknown_0xB4 = 0;
+    display->unknown_0xB8 = -1;
+    display->unknown_0xBC = -1;
+    display->base.flags &= ~HUD_DISPLAY_FLAG_1;
+}
+
+typedef struct {
+    HudDisplayBase base;
+    uint32_t unknown_0xB0;
+} HudDisplay22AAC4;
+static void hud_display_22aac4_construct(uint32_t self, const HudDisplayArguments *arguments)
+{
+    HudDisplay22AAC4 *display = GUEST(HudDisplay22AAC4, self);
+    hud_display_begin(self, arguments, 0x0022AAC4u);
+    display->unknown_0xB0 = 0;
+}
+
+typedef struct {
+    HudDisplayBase base;
+    int32_t  unknown_0xB0;
+} HudDisplay22AAF0;
+static void hud_display_22aaf0_construct(uint32_t self, const HudDisplayArguments *arguments)
+{
+    HudDisplay22AAF0 *display = GUEST(HudDisplay22AAF0, self);
+    hud_display_begin(self, arguments, 0x0022AAF0u);
+    display->unknown_0xB0 = -1;
+}
+
+typedef struct {
+    HudDisplayBase base;
+    uint32_t unknown_0xB0;
+} HudDisplay22AB14;
+static void hud_display_22ab14_construct(uint32_t self, const HudDisplayArguments *arguments)
+{
+    HudDisplay22AB14 *display = GUEST(HudDisplay22AB14, self);
+    hud_display_begin(self, arguments, 0x0022AB14u);
+    display->base.flags &= ~HUD_DISPLAY_FLAG_1;
+    display->unknown_0xB0 = 0;
+}
+
+typedef struct {
+    HudDisplayBase base;
+    uint32_t unknown_0xB0, unknown_0xB4;
+    uint8_t  unknown_0xB8;
+} HudDisplay22ABF8;
+static void hud_display_22abf8_construct(uint32_t self, const HudDisplayArguments *arguments)
+{
+    HudDisplay22ABF8 *display = GUEST(HudDisplay22ABF8, self);
+    hud_display_begin(self, arguments, 0x0022ABF8u);
+    display->unknown_0xB0 = 0;
+    display->unknown_0xB4 = 0;
+    display->unknown_0xB8 = 0;
+}
+
+typedef struct {
+    HudDisplayBase base;
+    uint8_t  unknown_0xB0;
+} HudDisplay22AC1C;
+static void hud_display_22ac1c_construct(uint32_t self, const HudDisplayArguments *arguments)
+{
+    HudDisplay22AC1C *display = GUEST(HudDisplay22AC1C, self);
+    hud_display_begin(self, arguments, 0x0022AC1Cu);
+    display->unknown_0xB0 = 0;
+}
+
+/* all seven: thiscall, three arguments, ret 0xC, one saved register; the result is the object. The base's constructor
+ * runs scripts and allocates: classes_writes_decline. */
+static HudDisplayArguments hud_display_arguments(void)
+{
+    return (HudDisplayArguments){ { guest_arg(0), guest_arg(1), guest_arg(2) } };
+}
+void classes_glue_hud_display_22a944_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const HudDisplayArguments arguments = hud_display_arguments();
+    g_esp = entry - 4u;
+    hud_display_22a944_construct(self, &arguments);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(12);
+}
+void classes_glue_hud_display_22aa6c_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const HudDisplayArguments arguments = hud_display_arguments();
+    g_esp = entry - 4u;
+    hud_display_22aa6c_construct(self, &arguments);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(12);
+}
+void classes_glue_hud_display_22aac4_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const HudDisplayArguments arguments = hud_display_arguments();
+    g_esp = entry - 4u;
+    hud_display_22aac4_construct(self, &arguments);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(12);
+}
+void classes_glue_hud_display_22aaf0_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const HudDisplayArguments arguments = hud_display_arguments();
+    g_esp = entry - 4u;
+    hud_display_22aaf0_construct(self, &arguments);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(12);
+}
+void classes_glue_hud_display_22ab14_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const HudDisplayArguments arguments = hud_display_arguments();
+    g_esp = entry - 4u;
+    hud_display_22ab14_construct(self, &arguments);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(12);
+}
+void classes_glue_hud_display_22abf8_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const HudDisplayArguments arguments = hud_display_arguments();
+    g_esp = entry - 4u;
+    hud_display_22abf8_construct(self, &arguments);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(12);
+}
+void classes_glue_hud_display_22ac1c_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const HudDisplayArguments arguments = hud_display_arguments();
+    g_esp = entry - 4u;
+    hud_display_22ac1c_construct(self, &arguments);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(12);
+}
+
+/* 0x00103E60: destroy an object of the class 0x002355C4 on the same base: its block at +0xB0 is freed
+ * (here that field is a plain block, not an object), what is attached at +0x174 let go, and the list of
+ * pairs at +0xB8 emptied and its store given back. */
+#define CLASS_2355C4            0x002355C4u
+#define ATTACHED_232A14_DESTROY_VA 0x000CFB60u           /* thiscall () */
+#define PAIR_NODES_ERASE_VA     0x000F8CF0u  /* thiscall (end out, first, last) */
+#define PAIR_STORE_CONTEXT_VA   0x000D8110u  /* () -> the allocator in force */
+typedef struct {
+    uint32_t next;               /* +0x00 */
+    uint8_t  unknown_0x04[0x10];
+    uint32_t nodes;              /* +0x14 */
+    uint8_t  owned;              /* +0x18 */
+    uint8_t  unknown_0x19[3];
+} PairsWithStore;
+_Static_assert(offsetof(PairsWithStore, owned) == 0x18, "PairsWithStore layout");
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x004[0xAC];
+    uint32_t block;              /* +0xB0 */
+    uint32_t unknown_0x0B4;
+    PairsWithStore pairs;        /* +0xB8 */
+    uint8_t  unknown_0x0D4[0xA0];
+    uint32_t attached;           /* +0x174  the start of another object */
+} Class2355C4;
+_Static_assert(offsetof(Class2355C4, pairs) == 0xB8, "Class2355C4 layout");
+_Static_assert(offsetof(Class2355C4, attached) == 0x174, "Class2355C4 layout");
+typedef struct { uint32_t unknown_0x00[2], release; } PairStoreAllocatorClass;   /* +0x08  (block) */
+
+static void class_2355c4_destroy(uint32_t object_va, uint32_t end_va)
+{
+    Class2355C4 *object = GUEST(Class2355C4, object_va);
+    const uint32_t block = object->block, pairs_va = object_va + (uint32_t)offsetof(Class2355C4, pairs);
+    object->vtable = CLASS_2355C4;
+    if (block)
+        game_free(block);
+    guest_thiscall(ATTACHED_232A14_DESTROY_VA, object_va + (uint32_t)offsetof(Class2355C4, attached), 0, NULL);
+    const uint32_t erase[3] = { end_va, object->pairs.next, pairs_va };
+    guest_thiscall(PAIR_NODES_ERASE_VA, pairs_va, 3, erase);
+    if (object->pairs.owned) {
+        const uint32_t nodes = object->pairs.nodes;
+        const uint32_t context = guest_thiscall(PAIR_STORE_CONTEXT_VA, 0, 0, NULL);
+        guest_thiscall(GUEST(const PairStoreAllocatorClass, GUEST_U32(context))->release, context, 1, &nodes);
+    }
+    guest_thiscall(CLASS_2350A4_DESTROY_VA, object_va, 0, NULL);
+}
+
+/* thiscall, no arguments; plain ret; no result. A local under the return address; the base's two
+ * containers are of any size: classes_writes_decline. */
+void classes_glue_class_2355c4_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    class_2355c4_destroy(g_ecx, entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0010D410: give an attachment its solid from the shape its owner's description names, if any, and
+ * tell the solid what the owner is made of. A refused allocation is not tested before that last store
+ * (kept). */
+#define OWNER_SHAPE_VA          0x00107E80u  /* thiscall (where it goes); al */
+#define OWNER_MATERIAL_VA       0x00107960u  /* thiscall () */
+#define SOLID_CONSTRUCT_VA      0x001363C0u  /* thiscall, seven arguments: construct_2380c0 */
+typedef struct {
+    uint32_t value_0x00;
+    uint16_t value_0x04, unknown_0x06;
+    uint32_t value_0x08, value_0x0C, value_0x10, unknown_0x14, value_0x18, value_0x1C;
+} SolidShape;
+_Static_assert(offsetof(SolidShape, value_0x18) == 0x18, "SolidShape layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t solid;              /* +0x1C  Class2380C0 * */
+    uint8_t  unknown_0x20[0x0C];
+    uint32_t owner;              /* +0x2C */
+} SolidAttachment;
+_Static_assert(offsetof(SolidAttachment, solid) == 0x1C, "SolidAttachment layout");
+_Static_assert(offsetof(SolidAttachment, owner) == 0x2C, "SolidAttachment layout");
+
+static uint32_t solid_make(uint32_t shape_va)
+{
+    const uint32_t solid = object_allocate(0, sizeof(Class2380C0));
+    const SolidShape *shape = GUEST(const SolidShape, shape_va);
+    if (!solid)
+        return 0;
+    const uint32_t args[7] = { shape->value_0x08, shape->value_0x0C, shape->value_0x10, shape->value_0x04,
+                               shape->value_0x00, shape->value_0x18, shape->value_0x1C };
+    guest_thiscall(SOLID_CONSTRUCT_VA, solid, 7, args);
+    return solid;
+}
+
+static void attachment_make_solid(SolidAttachment *attachment, uint32_t shape_slot)
+{
+    GUEST_U32(shape_slot) = 0;
+    guest_thiscall(OWNER_SHAPE_VA, attachment->owner, 1, &shape_slot);
+    if (!GUEST_U32(shape_slot))
+        return;
+    const uint32_t solid = solid_make(GUEST_U32(shape_slot));
+    const uint32_t owner = attachment->owner;
+    attachment->solid = solid;
+    const uint32_t material = guest_thiscall(OWNER_MATERIAL_VA, owner, 0, NULL);
+    GUEST(Class2380C0, attachment->solid)->unknown_0xC4 = material;
+}
+
+/* thiscall, no arguments; plain ret; its caller reads no result. A local under the return address. */
+void classes_glue_attachment_make_solid(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    attachment_make_solid(GUEST(SolidAttachment, g_ecx), entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the attachment's word, and the solid (a block taken and set up in place) */
+int classes_writes_attachment_make_solid(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(SolidAttachment, solid), sizeof(uint32_t));
+    return memory_alloc_16_object_writes(out, max, n, sizeof(Class2380C0));
+}
+
+
+/* 0x0011D6D0: set an object of CountersC4's class going the other way: the counters as 0x0011D740 leaves
+ * them, bit 2 of the flags set, the value given kept, and the object's own classes told: one method with 0,
+ * and its message handler with a message that has nothing but its kind. */
+#define MESSAGE_KIND_ONLY_CLASS_VA 0x00229C38u
+#define MESSAGE_KIND_ONLY_VA       0x00111440u   /* thiscall (kind): constructor */
+#define MESSAGE_COUNTERS_FINISH     0xBEEFED9Eu
+enum { COUNTERS_C4_GOING = 4 };
+typedef struct { uint32_t vtable, kind; } KindMessage;
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t message;            /* +0x08  (message) */
+    uint8_t  unknown_0x0C[0x74];
+    uint32_t finish;             /* +0x80  (0) */
+} CountersC4Vtable;
+_Static_assert(offsetof(CountersC4Vtable, message) == 0x08, "CountersC4Vtable layout");
+_Static_assert(offsetof(CountersC4Vtable, finish) == 0x80, "CountersC4Vtable layout");
+_Static_assert(offsetof(CountersC4, unknown_0xCC) == 0xCC, "CountersC4 layout");
+
+static void counted_object_finish(uint32_t self, uint32_t value, uint32_t message_va)
+{
+    static const uint32_t k_zero = 0;
+    const uint32_t kind = MESSAGE_COUNTERS_FINISH;
+    CountersC4 *o = GUEST(CountersC4, self);
+    o->counter[2] = o->counter[1] = o->counter[0] = 1;
+    o->counter[3] = 0;
+    o->flags |= COUNTERS_C4_GOING;
+    o->unknown_0xCC = value;
+    guest_thiscall(GUEST(const CountersC4Vtable, GUEST_U32(self))->finish, self, 1, &k_zero);
+    guest_thiscall(MESSAGE_KIND_ONLY_VA, message_va, 1, &kind);
+    GUEST(KindMessage, message_va)->vtable = MESSAGE_KIND_ONLY_CLASS_VA;
+    guest_thiscall(GUEST(const CountersC4Vtable, GUEST_U32(self))->message, self, 1, &message_va);
+}
+
+/* thiscall, (a float's bits); ret 4; the message's two words and one saved register. Its callers use no
+ * result. What the object's methods change is theirs: classes_writes_decline. */
+void classes_glue_counted_object_finish(void)
+{
+    const uint32_t entry = g_esp, value = guest_arg(0);
+    g_esp = entry - 12u;
+    counted_object_finish(g_ecx, value, entry - 8u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0011B7A0: construct a group of parts (PartGroup in objects.c), class 0x002369D4: an empty array with room for
+ * 32 parts, a position and an orientation that change nothing, and a box of size 1 at the origin. */
+#define PART_GROUP_CLASS_VA      0x002369D4u
+#define PART_GROUP_NO_NAME       0x8F651465u  /* the checksum of an empty name */
+#define ORIENTED_BOX_MAKE_VA     0x000D7430u  /* thiscall (orientation, centre, size) -> the box */
+#define ORIENTED_BOX_COPY_VA     0x000D6B90u  /* thiscall (box) */
+#define PART_ARRAY_ALLOC_VA      0x0006B6F0u  /* cdecl (bytes) */
+enum { PART_GROUP_ROOM = 32, PART_GROUP_FIRST_SWITCHES = 3, ORIENTED_BOX_BYTES = 0x3C };
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x0C];
+    uint32_t description;        /* +0x10 */
+    uint32_t unknown_0x14;
+    float    scale;              /* +0x18 */
+    uint8_t  unknown_0x1C[0x44];
+    float    colour_scale[4];    /* +0x60 */
+    uint32_t name;               /* +0x70 */
+    uint16_t unknown_0x74;
+    uint16_t index;              /* +0x76  none: 0xFFFF */
+    uint8_t  box[ORIENTED_BOX_BYTES];    /* +0x78 */
+    uint8_t  unknown_0xB4[0x10];
+    uint8_t  borrowed;           /* +0xC4  the block of parts is not its own */
+    uint8_t  unknown_0xC5[3];
+    uint32_t part_count, part_room, parts;       /* +0xC8 */
+    uint32_t vector_0xD4[3];     /* +0xD4 */
+    uint32_t position[3];        /* +0xE0 */
+    uint32_t orientation[4];     /* +0xEC */
+    uint32_t vector_0xFC[3];     /* +0xFC */
+    uint32_t unknown_0x108;
+    uint32_t switches;           /* +0x10C */
+    uint32_t flags;              /* +0x110 */
+} NewPartGroup;
+_Static_assert(offsetof(NewPartGroup, colour_scale) == 0x60, "NewPartGroup layout");
+_Static_assert(offsetof(NewPartGroup, index) == 0x76, "NewPartGroup layout");
+_Static_assert(offsetof(NewPartGroup, box) == 0x78, "NewPartGroup layout");
+_Static_assert(offsetof(NewPartGroup, borrowed) == 0xC4, "NewPartGroup layout");
+_Static_assert(offsetof(NewPartGroup, parts) == 0xD0, "NewPartGroup layout");
+_Static_assert(offsetof(NewPartGroup, position) == 0xE0, "NewPartGroup layout");
+_Static_assert(offsetof(NewPartGroup, vector_0xFC) == 0xFC, "NewPartGroup layout");
+_Static_assert(sizeof(NewPartGroup) == 0x114, "NewPartGroup size");
+typedef struct { uint8_t unused_0x00[8]; float size[3]; uint8_t box[ORIENTED_BOX_BYTES]; } PartGroupFrame;
+_Static_assert(offsetof(PartGroupFrame, box) == 0x14 && sizeof(PartGroupFrame) == 0x50, "PartGroupFrame layout");
+
+static void part_group_construct_fields(NewPartGroup *g)
+{
+    const uint32_t *zero = GUEST(const uint32_t, DEFAULTS_278BEC_VA), bytes = PART_GROUP_ROOM * sizeof(uint32_t);
+    g->vtable = PART_GROUP_CLASS_VA;
+    g->description = g->unknown_0x14 = 0;
+    g->scale = 1.0f;
+    for (int i = 0; i < 4; i++)
+        g->colour_scale[i] = 1.0f;
+    g->borrowed = 0;
+    g->part_count = 0;
+    g->part_room = PART_GROUP_ROOM;
+    g->parts = guest_thiscall(PART_ARRAY_ALLOC_VA, 0, 1, &bytes);
+    memcpy(g->vector_0xD4, zero, sizeof g->vector_0xD4);
+    memcpy(g->position, zero, sizeof g->position);
+    memcpy(g->orientation, GUEST(const uint32_t, DEFAULTS_2509CC_VA), sizeof g->orientation);
+    memcpy(g->vector_0xFC, zero, sizeof g->vector_0xFC);
+    g->unknown_0x108 = 0;
+    g->switches = PART_GROUP_FIRST_SWITCHES;
+    g->flags = 0;
+    g->name = PART_GROUP_NO_NAME;
+    g->unknown_0x74 = 0;
+    g->index = 0xFFFFu;
+}
+
+static void part_group_construct(uint32_t group_va, uint32_t frame_va)
+{
+    const uint32_t size_va = frame_va + (uint32_t)offsetof(PartGroupFrame, size);
+    const uint32_t box_va = frame_va + (uint32_t)offsetof(PartGroupFrame, box);
+    const uint32_t shape[3] = { DEFAULTS_2509CC_VA, DEFAULTS_278BEC_VA, size_va };
+    float *size = GUEST(PartGroupFrame, frame_va)->size;
+    part_group_construct_fields(GUEST(NewPartGroup, group_va));
+    size[0] = size[1] = size[2] = 1.0f;
+    const uint32_t box = guest_thiscall(ORIENTED_BOX_MAKE_VA, box_va, 3, shape);
+    guest_thiscall(ORIENTED_BOX_COPY_VA, group_va + (uint32_t)offsetof(NewPartGroup, box), 1, &box);
+}
+
+/* thiscall, no arguments; 0x48 bytes of locals (the size, then the box) under two saved registers; the
+ * result is the group */
+void classes_glue_part_group_construct(void)
+{
+    const uint32_t entry = g_esp, group = g_ecx;
+    g_esp = entry - 0x50u;
+    part_group_construct(group, entry - 0x50u);
+    g_esp = entry;
+    g_eax = group;
+    guest_return(0);
+}
+
+/* the group, what the allocation changes, and the block; -1 only when the heap would have to grow */
+int classes_writes_part_group_construct(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(NewPartGroup));
+    return memory_alloc_16_object_writes(out, max, n, PART_GROUP_ROOM * (uint32_t)sizeof(uint32_t));
+}
+
+
+/* 0x0005E620, 0x0005EA70: when a Lua state is set up, make the head-up display's classes known: the scripts'
+ * (0x00062DB0), the table hud.radar and what makes a display object from its class's name (0x0005EA60); and
+ * take back the last two at the end. */
+#define SCRIPT_CREATE_REGISTER_VA 0x00062DB0u    /* () */
+#define RADAR_REGISTER_VA         0x0005EA60u    /* thiscall on the Lua state: () */
+#define HUD_CREATE_VA             0x0005E640u    /* the function that makes a display object */
+#define HUD_CREATE_LIST_REMOVE_VA 0x000F8C40u    /* the function in a register */
+#define RADAR_DESTROY_VA          0x000619C0u    /* (): the one at 0x0025B160, if there is one */
+
+static void hud_classes_register(uint32_t lua)
+{
+    guest_thiscall(SCRIPT_CREATE_REGISTER_VA, lua, 0, NULL);
+    guest_thiscall(RADAR_REGISTER_VA, lua, 0, NULL);
+}
+
+static void hud_classes_unregister(void)
+{
+    guest_thiscall(HUD_CREATE_LIST_REMOVE_VA, HUD_CREATE_VA, 0, NULL);
+    guest_thiscall(RADAR_DESTROY_VA, 0, 0, NULL);
+}
+
+/* thiscall and no arguments; both end in a tail jump, plain ret, and have one caller, which reads no result.
+ * Lua makes and frees values: classes_writes_decline. */
+void classes_glue_hud_classes_register(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    hud_classes_register(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void classes_glue_hud_classes_unregister(void)
+{
+    hud_classes_unregister();
+    guest_return(0);
+}
+
+/* 0x0010B660, 0x00114520, 0x001146B0, 0x00114A80, 0x00114C50, 0x0011A040, 0x0011C6E0, 0x0011E400: when a level's
+ * Lua state is set up, put the functions scripts may call on a kind of object in the kind's table. Every
+ * object's functions go in the tables of the meshes too, and the particles' table gets the groups'. */
+#define LUA_REGISTER_TABLE_VA    0x001393B0u /* thiscall (table's name, functions, how many) */
+#define OBJECT_FUNCTIONS_REGISTER_VA 0x0010B660u  /* both: registers: the Lua state, the table's name */
+#define EFFECT_FUNCTIONS_REGISTER_VA 0x0011B500u
+#define SPAWN_SITE_NAME_PLACE_VA 0x00258C94u /* -> "spawnsite" */
+#define PARTICLE_NAME_PLACE_VA   0x00258D1Cu /* -> "particle" */
+typedef struct { uint32_t name, function, unknown_0x08; } ScriptFunction;
+typedef struct { uint32_t functions_va, count; } ScriptFunctionTable;                 /* ScriptFunction[] */
+_Static_assert(sizeof(ScriptFunction) == 0x0C, "ScriptFunction size");
+static const ScriptFunctionTable k_object_functions   = { 0x00235AF0u, 30 };
+static const ScriptFunctionTable k_music_functions    = { 0x002362B0u, 6 };
+static const ScriptFunctionTable k_weapon_event_functions = { 0x00236330u, 2 };
+static const ScriptFunctionTable k_spawn_site_functions   = { 0x002363A4u, 2 };
+static const ScriptFunctionTable k_weapon_functions   = { 0x0023642Cu, 3 };
+static const ScriptFunctionTable k_mesh_functions     = { 0x002368E8u, 3 };
+static const ScriptFunctionTable k_task_functions     = { 0x00236A60u, 6 };
+static const ScriptFunctionTable k_particle_functions = { 0x00236DA0u, 9 };
+
+static void script_functions_register(uint32_t lua, uint32_t table_name, const ScriptFunctionTable *table)
+{
+    const uint32_t args[3] = { table_name, table->functions_va, table->count };
+    guest_thiscall(LUA_REGISTER_TABLE_VA, lua, 3, args);
+}
+
+static void object_functions_register(uint32_t lua, uint32_t name)       { script_functions_register(lua, name, &k_object_functions); }
+static void music_functions_register(uint32_t lua, uint32_t name)        { script_functions_register(lua, name, &k_music_functions); }
+static void weapon_event_functions_register(uint32_t lua, uint32_t name) { script_functions_register(lua, name, &k_weapon_event_functions); }
+static void weapon_functions_register(uint32_t lua, uint32_t name)       { script_functions_register(lua, name, &k_weapon_functions); }
+static void task_functions_register(uint32_t lua, uint32_t name)         { script_functions_register(lua, name, &k_task_functions); }
+static void spawn_site_functions_register(uint32_t lua)
+{
+    script_functions_register(lua, GUEST_U32(SPAWN_SITE_NAME_PLACE_VA), &k_spawn_site_functions);
+}
+
+static void mesh_functions_register(uint32_t lua, uint32_t name)
+{
+    script_functions_register(lua, name, &k_mesh_functions);
+    guest_call(OBJECT_FUNCTIONS_REGISTER_VA, lua, name, 0, NULL);
+}
+
+static void particle_functions_register(uint32_t lua)
+{
+    script_functions_register(lua, GUEST_U32(PARTICLE_NAME_PLACE_VA), &k_particle_functions);
+    guest_call(EFFECT_FUNCTIONS_REGISTER_VA, lua, GUEST_U32(PARTICLE_NAME_PLACE_VA), 0, NULL);
+}
+
+/* The Lua state and mostly the table's name in registers, plain ret (one has both on the stack, ret 8); two
+ * end in a tail jump; no caller reads a result. Lua's tables grow: classes_writes_decline. */
+void classes_glue_object_functions_register(void)
+{
+    object_functions_register(g_ecx, g_edx);
+    guest_return(0);
+}
+
+void classes_glue_music_functions_register(void)
+{
+    music_functions_register(g_ecx, g_edx);
+    guest_return(0);
+}
+
+void classes_glue_weapon_event_functions_register(void)
+{
+    weapon_event_functions_register(guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+void classes_glue_spawn_site_functions_register(void)
+{
+    spawn_site_functions_register(g_ecx);
+    guest_return(0);
+}
+
+void classes_glue_weapon_functions_register(void)
+{
+    weapon_functions_register(g_ecx, g_edx);
+    guest_return(0);
+}
+
+void classes_glue_task_functions_register(void)
+{
+    task_functions_register(g_ecx, g_edx);
+    guest_return(0);
+}
+
+void classes_glue_mesh_functions_register(void)
+{
+    mesh_functions_register(g_ecx, g_edx);
+    guest_return(0);
+}
+
+void classes_glue_particle_functions_register(void)
+{
+    particle_functions_register(g_ecx);
+    guest_return(0);
+}
+
+/* 0x0005C910: the deleting destructor of the class with the vtable 0x002361B8 (and of one that adds nothing to
+ * destroy, 0x0022A6C0). */
+#define CLASS_2361B8_DESTROY_VA   0x00113620u    /* thiscall () */
+
+static uint32_t class_2361b8_delete(uint32_t self, uint32_t flags)
+{
+    guest_thiscall(CLASS_2361B8_DESTROY_VA, self, 0, NULL);
+    return memory_finish_delete(self, flags);
+}
+
+/* thiscall (delete flags), ret 4, one saved register; the object is the result. It deletes an object it
+ * owns: classes_writes_decline. */
+void classes_glue_class_2361b8_delete(void)
+{
+    const uint32_t entry = g_esp, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = class_2361b8_delete(g_ecx, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+
+/* 0x000665F0, 0x00068B50, 0x0007BF60, 0x00081490, 0x000838F0: five more deleting destructors: destroy the
+ * object, then free it if asked. */
+#define OBJECT_PAIR_TABLE_DESTROY_VA 0x000662B0u  /* all five: thiscall () */
+#define CLASS_22AFA4_DESTROY_VA      0x00068220u
+#define CLASS_229838_DESTROY_VA      0x0004BF30u
+#define LISTENER_WITH_LIST_END_VA    0x00081380u
+#define OWNER_OF_PARTS_END_VA        0x00083870u
+#define VTABLE_22C738                0x0022C738u  /* a class built on 0x00229838, with nothing of its own to destroy */
+
+static uint32_t destroy_and_free(uint32_t destroy_va, uint32_t self, uint32_t flags)
+{
+    guest_thiscall(destroy_va, self, 0, NULL);
+    return memory_finish_delete(self, flags);
+}
+
+static uint32_t object_pair_table_delete(uint32_t self, uint32_t flags) { return destroy_and_free(OBJECT_PAIR_TABLE_DESTROY_VA, self, flags); }
+static uint32_t class_22afa4_delete(uint32_t self, uint32_t flags) { return destroy_and_free(CLASS_22AFA4_DESTROY_VA, self, flags); }
+static uint32_t listener_with_list_delete(uint32_t self, uint32_t flags) { return destroy_and_free(LISTENER_WITH_LIST_END_VA, self, flags); }
+static uint32_t owner_of_parts_delete(uint32_t self, uint32_t flags) { return destroy_and_free(OWNER_OF_PARTS_END_VA, self, flags); }
+static uint32_t class_22c738_delete(uint32_t self, uint32_t flags)
+{
+    GUEST_U32(self) = VTABLE_22C738;
+    return destroy_and_free(CLASS_229838_DESTROY_VA, self, flags);
+}
+
+/* All five: thiscall, one stack argument (the delete flags), ret 4, one saved register; the object. As for
+ * the destructors: classes_writes_decline. */
+void classes_glue_object_pair_table_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = object_pair_table_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+void classes_glue_class_22afa4_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = class_22afa4_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+void classes_glue_class_22c738_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = class_22c738_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0010D4A0, 0x0011C820: two more deleting destructors: a stand-in for a body (0x00124EE0 destroys it), and
+ * what 0x0011C6F0, below, makes. */
+#define VTABLE_235CA8              0x00235CA8u
+#define VTABLE_236AB8              0x00236AB8u
+#define STAND_IN_DESTROY_VA        0x00124EE0u   /* both: thiscall () */
+#define CLASS_235D8C_DESTROY_VA    0x0010D710u
+#define CLASS_235D8C_CONSTRUCT_VA  0x0010D690u   /* thiscall (owner, how many) */
+
+static uint32_t class_235ca8_delete(uint32_t self, uint32_t flags)
+{
+    GUEST_U32(self) = VTABLE_235CA8;
+    return destroy_and_free(STAND_IN_DESTROY_VA, self, flags);
+}
+
+static uint32_t class_236ab8_delete(uint32_t self, uint32_t flags)
+{
+    GUEST_U32(self) = VTABLE_236AB8;
+    return destroy_and_free(CLASS_235D8C_DESTROY_VA, self, flags);
+}
+
+/* both: thiscall (delete flags), ret 4, one saved register; the object. The first deletes what it owns:
+ * classes_writes_decline. */
+void classes_glue_class_235ca8_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = class_235ca8_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void classes_glue_class_236ab8_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = class_236ab8_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the vtable, and the free when it is asked for */
+int classes_writes_class_236ab8_delete(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+    return guest_arg(0) & 1u ? memory_free_writes(out, max, n, g_ecx) : n;
+}
+
+/* 0x0011C6F0: construct the class with the vtable 0x00236AB8 on the 0x00235D8C one, for the prop that owns it
+ * (0x001061D0: with 0.1 and 8). */
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0x14]; uint32_t unknown_0x18; } Class236AB8;      /* +0x18  a float */
+_Static_assert(sizeof(Class236AB8) == 0x1C, "Class236AB8 layout");
+
+static void class_236ab8_construct(uint32_t self, uint32_t owner, uint32_t value, uint32_t how_many)
+{
+    const uint32_t base[2] = { owner, how_many };
+    guest_thiscall(CLASS_235D8C_CONSTRUCT_VA, self, 2, base);
+    GUEST(Class236AB8, self)->vtable = VTABLE_236AB8;
+    GUEST(Class236AB8, self)->unknown_0x18 = value;
+}
+
+/* thiscall (owner, value, how many); ret 12; one saved register; eax = the object. The base asks the owner
+ * something: classes_writes_decline. */
+void classes_glue_class_236ab8_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, owner = guest_arg(0), value = guest_arg(1), how_many = guest_arg(2);
+    g_esp = entry - 4u;
+    class_236ab8_construct(self, owner, value, how_many);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(12);
+}
+void classes_glue_listener_with_list_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = listener_with_list_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+void classes_glue_owner_of_parts_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = owner_of_parts_delete(self, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00063970: learn the vtables of three classes by making an object of each and deleting it. Without
+ * memory it reads through address 0 (kept). */
+#define SAMPLE_2302D0_CONSTRUCT_VA 0x000A9E60u   /* all three: thiscall () -> the object */
+#define SAMPLE_22AF08_CONSTRUCT_VA 0x000AA720u
+#define SAMPLE_230340_CONSTRUCT_VA 0x000AB2E0u
+enum { SAMPLE_2302D0_BYTES = 0x40, SAMPLE_22AF08_BYTES = 0x54, SAMPLE_230340_BYTES = 0x5C };
+typedef struct { uint32_t of_22af08, of_230340, of_2302d0; } SampledVtables;
+
+static void class_vtable_sample(uint32_t *vtable_out, uint32_t bytes, uint32_t construct_va)
+{
+    const uint32_t and_free = DELETE_FREES_OBJECT;
+    uint32_t object = object_allocate(0, bytes);
+    if (object)
+        object = guest_thiscall(construct_va, object, 0, NULL);
+    const uint32_t vtable = GUEST_U32(object);
+    *vtable_out = vtable;
+    guest_thiscall(GUEST_U32(vtable), object, 1, &and_free);      /* the first slot: the deleting destructor */
+}
+
+static void class_vtables_sample(SampledVtables *out)
+{
+    class_vtable_sample(&out->of_2302d0, SAMPLE_2302D0_BYTES, SAMPLE_2302D0_CONSTRUCT_VA);
+    class_vtable_sample(&out->of_22af08, SAMPLE_22AF08_BYTES, SAMPLE_22AF08_CONSTRUCT_VA);
+    class_vtable_sample(&out->of_230340, SAMPLE_230340_BYTES, SAMPLE_230340_CONSTRUCT_VA);
+}
+
+/* one argument (three words to fill), ret 4 (the last destructor's own, by a tail jump: its flag is left in
+ * the argument's slot); one saved register. The caller reads no result. Three objects come and go:
+ * classes_writes_decline. */
+void classes_glue_class_vtables_sample(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0);
+    g_esp = entry - 4u;
+    class_vtables_sample(GUEST(SampledVtables, out));
+    GUEST_U32(entry + 4u) = DELETE_FREES_OBJECT;
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00066610: copy an object of the class with the vtable at 0x0022AE78: all but the vtable. */
+#define VTABLE_22AE78 0x0022AE78u
+typedef struct {
+    uint32_t vtable;
+    uint32_t field_0x04[9];
+    uint16_t field_0x28, field_0x2A;
+    uint32_t field_0x2C[4];
+} Class22AE78;
+_Static_assert(offsetof(Class22AE78, field_0x28) == 0x28, "Class22AE78 layout");
+_Static_assert(sizeof(Class22AE78) == 0x3C, "Class22AE78 size");
+
+static void class_22ae78_copy(Class22AE78 *to, const Class22AE78 *from)
+{
+    *to = *from;
+    to->vtable = VTABLE_22AE78;
+}
+
+/* thiscall, one argument, ret 4; the object */
+void classes_glue_class_22ae78_copy(void)
+{
+    class_22ae78_copy(GUEST(Class22AE78, g_ecx), GUEST(const Class22AE78, guest_arg(0)));
+    g_eax = g_ecx;
+    guest_return(4);
+}
+
+int classes_writes_class_22ae78_copy(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(Class22AE78));
+}
+
+/* 0x0006BCE0: at the end of a game: destroy the object at 0x00248A10 and the marked things, and then the
+ * object kept at 0x0024883C, which is static storage and not freed. */
+#define END_OBJECT_248A10_VA   0x00070DD0u   /* () */
+#define END_MARKED_THINGS_VA   0x0006D330u   /* () */
+#define GLOBAL_24883C_VA       0x0024883Cu
+
+static void game_objects_end(void)
+{
+    guest_thiscall(END_OBJECT_248A10_VA, 0, 0, NULL);
+    guest_thiscall(END_MARKED_THINGS_VA, 0, 0, NULL);
+    global_object_destroy(GUEST_U32(GLOBAL_24883C_VA), 0);
+}
+
+/* no arguments, plain ret, no saved registers; the caller reads no result. classes_writes_decline. */
+void classes_glue_game_objects_end(void)
+{
+    game_objects_end();
+    guest_return(0);
+}
+
+/* 0x0008C2B0: the destructor of the class with the vtable at 0x0022ECD8 (and four interfaces): take it off
+ * a list, give up the four things it holds, and then the part of the class below. */
+#define VTABLE_22ECD8            0x0022ECD8u
+#define VTABLES_22ECD8_INNER     { 0x0022D480u, 0x00225C90u, 0x0022C8A0u }
+#define VTABLE_22EC78            0x0022EC78u
+#define VTABLE_226648            0x00226648u
+#define LISTED_22ECD8_VA         0x00265C90u   /* -> the two lists of 0x0008DA50 */
+#define LISTS_REMOVE_VA          0x0008DA50u   /* thiscall (object) */
+#define HELD_10C_RELEASE_VA      0x00105BA0u   /* thiscall () */
+#define HELD_ARRAY_CLEAR_VA      0x00094D00u   /* thiscall () on the array */
+#define CLASS_2358C8_DESTROY_VA  0x00106B80u   /* thiscall (): the class below */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x0C];
+    uint32_t inner[3];           /* +0x10  vtables */
+    uint8_t  unknown_0x1C[0xA0];
+    uint32_t vtable_0xBC, vtable_0xC0;
+    uint8_t  unknown_0xC4[0x48];
+    uint32_t held_0x10C;
+    uint32_t held_0x110;
+    uint8_t  unknown_0x114[0x28];
+    uint32_t has_0x144;          /* +0x13C */
+    uint8_t  unknown_0x140[4];
+    uint32_t held_0x144;
+    uint32_t array_0x148;        /* an array of 24-byte elements kept inside, its count first */
+} Class22ECD8;
+_Static_assert(offsetof(Class22ECD8, vtable_0xBC) == 0xBC, "Class22ECD8 layout");
+_Static_assert(offsetof(Class22ECD8, held_0x10C) == 0x10C, "Class22ECD8 layout");
+_Static_assert(offsetof(Class22ECD8, has_0x144) == 0x13C, "Class22ECD8 layout");
+_Static_assert(offsetof(Class22ECD8, array_0x148) == 0x148, "Class22ECD8 layout");
+typedef struct { uint32_t unknown_0x00[2], destroy, unknown_0x0C[13], stop; } HeldThing110Vtable;   /* +0x08 (flags), +0x40 (0, 0) */
+_Static_assert(offsetof(HeldThing110Vtable, stop) == 0x40, "HeldThing110Vtable layout");
+
+static void class_22ecd8_drop_0x110(Class22ECD8 *o)
+{
+    static const uint32_t and_free = DELETE_FREES_OBJECT, zeros[2] = { 0, 0 };
+    if (!o->held_0x110)
+        return;
+    guest_thiscall(GUEST(const HeldThing110Vtable, GUEST_U32(o->held_0x110))->stop, o->held_0x110, 2, zeros);
+    if (o->held_0x110)           /* read again: stopping may have let it go */
+        guest_thiscall(GUEST(const HeldThing110Vtable, GUEST_U32(o->held_0x110))->destroy, o->held_0x110, 1, &and_free);
+    o->held_0x110 = 0;
+}
+
+static void class_22ecd8_destroy(Class22ECD8 *o, uint32_t self)
+{
+    static const uint32_t inner[3] = VTABLES_22ECD8_INNER, and_free = DELETE_FREES_OBJECT;
+    o->vtable = VTABLE_22ECD8;
+    memcpy(o->inner, inner, sizeof inner);
+    o->vtable_0xBC = VTABLE_22EC78;
+    o->vtable_0xC0 = VTABLE_226648;
+    guest_thiscall(LISTS_REMOVE_VA, GUEST_U32(LISTED_22ECD8_VA), 1, &self);
+    if (o->held_0x10C)
+        guest_thiscall(HELD_10C_RELEASE_VA, self, 0, NULL);
+    class_22ecd8_drop_0x110(o);
+    if (o->has_0x144 && o->held_0x144)
+        guest_thiscall(GUEST_U32(GUEST_U32(o->held_0x144)), o->held_0x144, 1, &and_free);   /* its first slot */
+    o->has_0x144 = 0;
+    o->held_0x144 = 0;
+    guest_thiscall(HELD_ARRAY_CLEAR_VA, self + (uint32_t)offsetof(Class22ECD8, array_0x148), 0, NULL);
+    guest_thiscall(CLASS_2358C8_DESTROY_VA, self, 0, NULL);
+}
+
+/* thiscall, plain ret (the last call's, by a tail jump), one saved register; the two deleting destructors
+ * that call it read no result. classes_writes_decline. */
+void classes_glue_class_22ecd8_destroy(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 4u;
+    class_22ecd8_destroy(GUEST(Class22ECD8, self), self);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ---- objects that use states of the maker at *0x00250EF8, and the pose of a skinned model ---- */
+#define USED_OBJECT_MAKER_VA    0x00250EF8u  /* -> the object maker (resources.c) */
+#define USED_OBJECT_ADD_VA      0x000E37E0u  /* thiscall (object) -> the object, with one use more */
+#define USED_OBJECT_DROP_VA     0x000E35F0u  /* thiscall (object): one use less, the last destroys it */
+#define USED_ALLOCATE_VA        0x0006B6F0u  /* cdecl (bytes) */
+#define USED_FREE_VA            0x0006B710u  /* cdecl (block) */
+#define COPY_CONSTRUCT_BASE_VA  0x000F2630u  /* thiscall (from): the class Class234E24 */
+typedef struct { uint32_t objects; int32_t count; } UsedObjects;
+
+static uint32_t used_allocate(uint32_t bytes) { return guest_thiscall(USED_ALLOCATE_VA, 0, 1, &bytes); }
+static void used_free(uint32_t block) { guest_thiscall(USED_FREE_VA, 0, 1, &block); }
+static uint32_t used_object_add(uint32_t object)
+{
+    return guest_thiscall(USED_OBJECT_ADD_VA, GUEST_U32(USED_OBJECT_MAKER_VA), 1, &object);
+}
+static void used_object_drop(uint32_t object)
+{
+    guest_thiscall(USED_OBJECT_DROP_VA, GUEST_U32(USED_OBJECT_MAKER_VA), 1, &object);
+}
+
+/* A list of its own of the objects another list names, each used once more. `end`: how many to go through, read
+ * again after each (the list's own count, or the other's). */
+static void used_objects_take(UsedObjects *list, int32_t count, const uint32_t *from_va, const int32_t *end)
+{
+    list->objects = used_allocate((uint32_t)count * (uint32_t)sizeof(uint32_t));
+    list->count = count;
+    for (int32_t i = 0; i < *end; i++) {
+        uint32_t *place = &GUEST(uint32_t, list->objects)[i];
+        *place = used_object_add(GUEST(const uint32_t, *from_va)[i]);
+    }
+}
+
+/* The end of such a list: every object loses a use, and the list is freed. */
+static void used_objects_drop(UsedObjects *list)
+{
+    for (int32_t i = 0; i < list->count; i++)
+        used_object_drop(GUEST(const uint32_t, list->objects)[i]);
+    if (list->objects)
+        used_free(list->objects);
+    list->objects = 0;
+    list->count = 0;
+}
+
+/* The state of one drawn copy of a mesh of several parts (vtable 0x002347E8): the states its parts are drawn with. */
+#define PARTS_STATE_VTABLE 0x002347E8u
+typedef struct { Class234E24 base; UsedObjects states; } PartsState;                       /* +0x40 */
+_Static_assert(offsetof(PartsState, states) == 0x40, "PartsState layout");
+typedef struct { uint8_t unknown_0x00[8]; uint32_t states; uint32_t count; } PartsResource;                /* +0x08 */
+
+/* 0x000E68B0: its copy constructor. */
+static void parts_state_construct_copy(uint32_t self, uint32_t from_va)
+{
+    PartsState *state = GUEST(PartsState, self);
+    const PartsState *from = GUEST(const PartsState, from_va);
+    guest_thiscall(COPY_CONSTRUCT_BASE_VA, self, 1, &from_va);
+    state->base.vtable = PARTS_STATE_VTABLE;
+    state->states.objects = 0;
+    state->states.count = 0;
+    used_objects_take(&state->states, from->states.count, &from->states.objects, &from->states.count);
+}
+
+/* thiscall (from); ret 4; four saved registers; eax = the object. The first use of a state makes a record of
+ * it, by its own method: classes_writes_decline, as all that follow here. */
+void classes_glue_parts_state_construct_copy(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, from = guest_arg(0);
+    g_esp = entry - 16u;
+    parts_state_construct_copy(self, from);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x000E6990 (slot +0x04 of that vtable): load it: the states its resource names. */
+static void parts_state_load(PartsState *state, const PartsResource *from)
+{
+    used_objects_take(&state->states, (int32_t)from->count, &from->states, &state->states.count);
+}
+
+/* thiscall (resource); ret 4; four saved registers; those who call the slot (0x000E3500, 0x000E3540) use no
+ * result */
+void classes_glue_parts_state_load(void)
+{
+    const uint32_t entry = g_esp, from = guest_arg(0);
+    g_esp = entry - 16u;
+    parts_state_load(GUEST(PartsState, g_ecx), GUEST(const PartsResource, from));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000E6930: its destructor. */
+static void parts_state_destroy(PartsState *state)
+{
+    state->base.vtable = PARTS_STATE_VTABLE;
+    used_objects_drop(&state->states);
+    state->base.vtable = VTABLE_23407C;
+}
+
+/* thiscall, plain ret; two saved registers; the deleting destructor (0x000E6A70) reads no result */
+void classes_glue_parts_state_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    parts_state_destroy(GUEST(PartsState, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The state of one drawn copy of a skinned model (vtable 0x002342D8): its bones as a tree of scene nodes, their
+ * matrices, and the states its parts are drawn with. */
+#define SKIN_POSE_VTABLE        0x002342D8u
+#define NODE_CONSTRUCT_VA       0x000E2300u  /* thiscall () */
+#define NODE_CONSTRUCT_COPY_VA  0x000E23C0u  /* thiscall (from) */
+#define NODE_CONSTRUCT_FROM_VA  0x000E2470u  /* thiscall (SkinNodeRecord) */
+#define NODE_TREE_UPDATE_VA     0x000E2630u  /* thiscall on the root: every node's place in the world */
+#define NODE_TREE_LINK_VA       0x000E2680u  /* thiscall on the root */
+#define POSE_MATRICES_VA        0x000E1900u  /* thiscall (copies) */
+#define POSE_REFRESH_VA         0x000F2420u  /* thiscall () */
+#define MODEL_SLOTS_VA          0x002745B4u
+#define MODEL_SLOT_SET_VA       0x000CE680u  /* thiscall (name, state): what is known of the model */
+#define NODE_NOT_FOUND          (-1)
+
+/* A bone. The four links are to nodes of the same pose. */
+typedef struct {
+    uint32_t vtable, name;
+    uint32_t parent;             /* +0x08 */
+    uint32_t link_0x0C, link_0x10, link_0x14;
+    uint8_t  unknown_0x18[0xF0 - 0x18];
+} SkinNode;
+_Static_assert(sizeof(SkinNode) == 0xF0, "SkinNode size");
+typedef struct { uint32_t count, unknown_0x04[3]; } SkinNodesHead;                         /* before the nodes */
+typedef struct { uint32_t unknown_0x00, name, parent, link_0x0C, link_0x10; uint8_t unknown_0x14[0x24]; } SkinNodeRecord;
+_Static_assert(sizeof(SkinNodeRecord) == 0x38, "SkinNodeRecord size");
+typedef struct { uint32_t first; uint32_t second; } SkinPair;
+typedef struct { uint32_t block, size; } SkinBlock;
+
+typedef struct {
+    Class234E24 base;
+    uint32_t    turn;            /* +0x40  which copy of the matrices is current */
+    int32_t     copies;          /* +0x44 */
+    uint16_t    node_count;      /* +0x48 */
+    uint16_t    unknown_0x4A;
+    uint32_t    nodes;           /* +0x4C  SkinNode[], after a SkinNodesHead */
+    uint32_t    root;            /* +0x50  the last node with no parent */
+    uint32_t    matrices[2];     /* +0x54 */
+    uint32_t    model;           /* +0x5C  what 0x000CE680 answers */
+    int16_t     pair_count;      /* +0x60 */
+    uint16_t    unknown_0x62;
+    uint32_t    pairs;           /* +0x64  SkinPair[]; what they are is not known */
+    SkinBlock   block_0x68, block_0x70, block_0x78;
+    uint32_t    field_0x80;
+    UsedObjects states;          /* +0x84 */
+} SkinPose;
+_Static_assert(offsetof(SkinPose, node_count) == 0x48, "SkinPose layout");
+_Static_assert(offsetof(SkinPose, matrices) == 0x54, "SkinPose layout");
+_Static_assert(offsetof(SkinPose, pairs) == 0x64, "SkinPose layout");
+_Static_assert(offsetof(SkinPose, states) == 0x84, "SkinPose layout");
+_Static_assert(sizeof(SkinPose) == SKIN_STATE_BYTES, "SkinPose size");
+
+typedef struct {
+    uint8_t   unknown_0x00[8];
+    uint32_t  nodes;             /* +0x08  SkinNodeRecord[] */
+    uint16_t  node_count;        /* +0x0C */
+    uint16_t  unknown_0x0E;
+    SkinBlock block_0x68, block_0x70, block_0x78;                /* +0x10, +0x18, +0x20 */
+    uint32_t  pairs;             /* +0x28 */
+    int16_t   pair_count;        /* +0x2C */
+    uint16_t  unknown_0x2E;
+    uint32_t  states;            /* +0x30 */
+    int32_t   state_count;       /* +0x34 */
+    uint32_t  field_0x80;        /* +0x38 */
+} SkinPoseResource;
+_Static_assert(offsetof(SkinPoseResource, block_0x78) == 0x20, "SkinPoseResource layout");
+_Static_assert(offsetof(SkinPoseResource, field_0x80) == 0x38, "SkinPoseResource layout");
+
+/* So many nodes, constructed empty; 0 when there is no memory. */
+static uint32_t skin_nodes_make(uint32_t count)
+{
+    const uint32_t block = used_allocate(count * (uint32_t)sizeof(SkinNode) + (uint32_t)sizeof(SkinNodesHead));
+    if (!block)
+        return 0;
+    const uint32_t nodes = block + (uint32_t)sizeof(SkinNodesHead);
+    GUEST(SkinNodesHead, block)->count = count;
+    for (uint32_t i = 0; i < count; i++)
+        guest_thiscall(NODE_CONSTRUCT_VA, nodes + i * (uint32_t)sizeof(SkinNode), 0, NULL);
+    return nodes;
+}
+
+static uint32_t skin_node_va(const SkinPose *pose, int32_t i) { return pose->nodes + (uint32_t)i * (uint32_t)sizeof(SkinNode); }
+
+static int32_t skin_node_find(const SkinPose *pose, uint32_t name)
+{
+    for (int32_t i = 0; i < pose->node_count; i++)
+        if (GUEST(const SkinNode, pose->nodes)[i].name == name)
+            return i;
+    return NODE_NOT_FOUND;
+}
+
+/* One link of a copied node: the node of this pose with the name of the other's. A name that is not there
+ * would give the place before the first node (kept). */
+static void skin_link_copy(const SkinPose *pose, uint32_t *link, uint32_t other)
+{
+    if (other)
+        *link = skin_node_va(pose, skin_node_find(pose, GUEST(const SkinNode, other)->name));
+}
+
+/* One link of a loaded node, by name; a name that is not there leaves it as it was. */
+static void skin_link_load(const SkinPose *pose, uint32_t *link, uint32_t name)
+{
+    const int32_t found = skin_node_find(pose, name);
+    if (found != NODE_NOT_FOUND)
+        *link = skin_node_va(pose, found);
+}
+
+static void skin_nodes_copy(SkinPose *pose, const SkinPose *from)
+{
+    for (int32_t i = 0; i < pose->node_count; i++) {
+        const uint32_t node = skin_node_va(pose, i), other = skin_node_va(from, i);
+        if (node)
+            guest_thiscall(NODE_CONSTRUCT_COPY_VA, node, 1, &other);
+    }
+    for (int32_t i = 0; i < pose->node_count; i++) {
+        const SkinNode *other = &GUEST(const SkinNode, from->nodes)[i];
+        SkinNode *node = GUEST(SkinNode, skin_node_va(pose, i));
+        skin_link_copy(pose, &node->parent, other->parent);
+        skin_link_copy(pose, &node->link_0x10, other->link_0x10);
+        skin_link_copy(pose, &node->link_0x0C, other->link_0x0C);
+        skin_link_copy(pose, &node->link_0x14, other->link_0x14);
+        if (!node->parent)
+            pose->root = skin_node_va(pose, i);
+    }
+}
+
+static void skin_nodes_load(SkinPose *pose, const SkinPoseResource *from)
+{
+    for (int32_t i = 0; i < pose->node_count; i++) {
+        const uint32_t node = skin_node_va(pose, i), record = from->nodes + (uint32_t)i * (uint32_t)sizeof(SkinNodeRecord);
+        if (node)
+            guest_thiscall(NODE_CONSTRUCT_FROM_VA, node, 1, &record);
+    }
+    pose->root = 0;
+    for (int32_t i = 0; i < pose->node_count; i++) {
+        const SkinNodeRecord *record = &GUEST(const SkinNodeRecord, from->nodes)[i];
+        SkinNode *node = GUEST(SkinNode, skin_node_va(pose, i));
+        skin_link_load(pose, &node->parent, record->parent);
+        skin_link_load(pose, &node->link_0x10, record->link_0x10);
+        skin_link_load(pose, &node->link_0x0C, record->link_0x0C);
+        if (!node->parent)
+            pose->root = skin_node_va(pose, i);
+    }
+}
+
+/* `with_second`: whether the second word of a pair is taken too, or starts at 0. */
+static void skin_pairs_take(SkinPose *pose, uint32_t pairs, int16_t count, bool with_second)
+{
+    pose->pair_count = count;
+    if (!count)
+        return;
+    pose->pairs = used_allocate((uint32_t)(int32_t)count * (uint32_t)sizeof(SkinPair));
+    for (int32_t i = 0; i < pose->pair_count; i++) {
+        SkinPair pair = GUEST(const SkinPair, pairs)[i];
+        if (!with_second)
+            pair.second = 0;
+        GUEST(SkinPair, pose->pairs)[i] = pair;
+    }
+}
+
+/* The block is the other's from now on: nobody copies it. */
+static void skin_block_take(SkinBlock *mine, const SkinBlock *other)
+{
+    if (mine->block)
+        used_free(mine->block);
+    mine->block = 0;
+    mine->size = 0;
+    mine->size = other->size;
+    mine->block = other->block;
+}
+
+static void skin_blocks_take(SkinPose *pose, const SkinBlock *at_0x68, const SkinBlock *at_0x70, const SkinBlock *at_0x78)
+{
+    skin_block_take(&pose->block_0x68, at_0x68);
+    skin_block_take(&pose->block_0x78, at_0x78);
+    skin_block_take(&pose->block_0x70, at_0x70);
+}
+
+/* 0x000E1C60: its copy constructor. */
+static void skin_pose_construct_copy(uint32_t self, uint32_t from_va)
+{
+    SkinPose *pose = GUEST(SkinPose, self);
+    const SkinPose *from = GUEST(const SkinPose, from_va);
+
+    guest_thiscall(COPY_CONSTRUCT_BASE_VA, self, 1, &from_va);
+    pose->base.vtable = SKIN_POSE_VTABLE;
+    pose->copies = 0;
+    pose->root = 0;
+    pose->pairs = 0;
+    memset(&pose->block_0x68, 0, sizeof(SkinPose) - offsetof(SkinPose, block_0x68));
+    pose->node_count = from->node_count;
+    pose->nodes = skin_nodes_make(from->node_count);
+    skin_nodes_copy(pose, from);
+    skin_pairs_take(pose, from->pairs, from->pair_count, true);
+    const uint32_t copies = (uint32_t)from->copies;
+    guest_thiscall(POSE_MATRICES_VA, self, 1, &copies);
+    pose->model = from->model;
+    guest_thiscall(NODE_TREE_UPDATE_VA, pose->root, 0, NULL);
+    pose->turn = 0;
+    guest_thiscall(POSE_REFRESH_VA, self, 0, NULL);
+    skin_blocks_take(pose, &from->block_0x68, &from->block_0x70, &from->block_0x78);
+    pose->field_0x80 = from->field_0x80;
+    used_objects_take(&pose->states, from->states.count, &from->states.objects, &from->states.count);
+}
+
+/* thiscall (from); ret 4; three locals and four saved registers; eax = the object */
+void classes_glue_skin_pose_construct_copy(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, from = guest_arg(0);
+    g_esp = entry - 0x1Cu;
+    skin_pose_construct_copy(self, from);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x000E1FC0 (slot +0x04 of that vtable): load it from its resource. */
+static void skin_pose_load(uint32_t self, const SkinPoseResource *from)
+{
+    SkinPose *pose = GUEST(SkinPose, self);
+
+    used_objects_take(&pose->states, from->state_count, &from->states, &pose->states.count);
+    skin_pairs_take(pose, from->pairs, from->pair_count, false);
+    skin_blocks_take(pose, &from->block_0x68, &from->block_0x70, &from->block_0x78);
+    const uint32_t known[2] = { pose->base.id, self };
+    pose->field_0x80 = from->field_0x80;
+    pose->model = guest_thiscall(MODEL_SLOT_SET_VA, GUEST_U32(MODEL_SLOTS_VA), 2, known);
+    pose->node_count = from->node_count;
+    pose->nodes = skin_nodes_make(from->node_count);
+    skin_nodes_load(pose, from);
+    guest_thiscall(NODE_TREE_LINK_VA, pose->root, 0, NULL);
+    guest_thiscall(NODE_TREE_UPDATE_VA, pose->root, 0, NULL);
+    pose->turn = 0;
+    guest_thiscall(POSE_REFRESH_VA, self, 0, NULL);
+}
+
+/* thiscall (resource); ret 4; four locals and four saved registers; no result, as parts_state_load */
+void classes_glue_skin_pose_load(void)
+{
+    const uint32_t entry = g_esp, from = guest_arg(0);
+    g_esp = entry - 0x20u;
+    skin_pose_load(g_ecx, GUEST(const SkinPoseResource, from));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000E1BD0 (slot +0x14 of that vtable): change every state for the one another list has in its place. There
+ * is no test that this list is as long (kept). */
+static void skin_pose_change_states(SkinPose *pose, const UsedObjects *others)
+{
+    for (int32_t i = 0; i < others->count; i++) {
+        used_object_drop(GUEST(const uint32_t, pose->states.objects)[i]);
+        const uint32_t other = GUEST(const uint32_t, others->objects)[i];
+        uint32_t *place = &GUEST(uint32_t, pose->states.objects)[i];
+        *place = used_object_add(other);
+    }
+}
+
+/* thiscall (the other list); ret 4; four saved registers; a virtual method with no result: the base's
+ * (0x000C7E80) is only a ret 4 */
+void classes_glue_skin_pose_change_states(void)
+{
+    const uint32_t entry = g_esp, others = guest_arg(0);
+    g_esp = entry - 16u;
+    skin_pose_change_states(GUEST(SkinPose, g_ecx), GUEST(const UsedObjects, others));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000E19C0: its destructor. The nodes go through the first one's own destructor, which destroys them all; a
+ * block of no nodes is only freed. */
+enum { SKIN_NODES_DELETE_ALL = 3 };
+typedef struct { uint32_t destroy; } SkinNodeClass;                                        /* +0x00  (how) */
+static void skin_pose_destroy(SkinPose *pose)
+{
+    static const uint32_t all = SKIN_NODES_DELETE_ALL;
+    pose->base.vtable = SKIN_POSE_VTABLE;
+    used_objects_drop(&pose->states);
+    for (int32_t i = 0; i < pose->copies; i++)
+        used_free(pose->matrices[i]);
+    const uint32_t nodes = pose->nodes, head = nodes - (uint32_t)sizeof(SkinNodesHead);
+    if (nodes && GUEST(const SkinNodesHead, head)->count)
+        guest_thiscall(GUEST(const SkinNodeClass, GUEST_U32(nodes))->destroy, nodes, 1, &all);
+    else if (nodes)
+        used_free(head);
+    if (pose->pair_count)
+        used_free(pose->pairs);
+    pose->base.vtable = VTABLE_23407C;
+}
+
+/* thiscall, plain ret; up to three saved registers; the deleting destructor (0x000E1C40) reads no result */
+void classes_glue_skin_pose_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    skin_pose_destroy(GUEST(SkinPose, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E1B50: the state one part of the model is drawn with. `own`: this pose is about to change it, so a state
+ * others use too is first copied and the copy put in its place. A state marked as nobody else's, or none, is
+ * answered as it is. */
+#define USED_OBJECT_COPY_VA    0x000E3650u   /* thiscall (object) -> a copy, used once */
+enum { STATE_NEVER_COPIED = 0x200000 };
+typedef struct { uint8_t unknown_0x00[0x7C]; uint32_t flags; } PartStateFlags;             /* +0x7C */
+_Static_assert(offsetof(PartStateFlags, flags) == 0x7C, "PartStateFlags layout");
+
+static uint32_t skin_pose_part_state(SkinPose *pose, uint32_t part, bool own)
+{
+    const uint32_t state = GUEST(const uint32_t, pose->states.objects)[part];
+    if (own && state && !(GUEST(const PartStateFlags, state)->flags & STATE_NEVER_COPIED)) {
+        const uint32_t copy = guest_thiscall(USED_OBJECT_COPY_VA, GUEST_U32(USED_OBJECT_MAKER_VA), 1, &state);
+        used_object_drop(GUEST(const uint32_t, pose->states.objects)[part]);
+        GUEST(uint32_t, pose->states.objects)[part] = copy;
+    }
+    return GUEST(const uint32_t, pose->states.objects)[part];
+}
+
+/* thiscall (part, own: a byte); ret 8; up to three saved registers; eax = the state */
+void classes_glue_skin_pose_part_state(void)
+{
+    const uint32_t entry = g_esp, part = guest_arg(0);
+    const bool own = (guest_arg(1) & 0xFFu) != 0;
+    g_esp = entry - 12u;
+    g_eax = skin_pose_part_state(GUEST(SkinPose, g_ecx), part, own);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* ---- models made from their resources: what each class adds to 0x000E7860, which loads the common part ---- */
+#define MODEL_LOAD_BASE_VA    0x000E7860u    /* thiscall (resource): keeps it, and its levels of detail */
+#define MODEL_DESTROY_BASE_VA 0x000E7830u    /* thiscall () */
+#define PLANTS_LIST_VA        0x00258154u    /* -> a list the plants are on */
+#define PLANTS_LIST_ADD_VA    0x000F35B0u    /* thiscall (entry) */
+#define SWAY_RNG_VA           0x00278A58u    /* the generator */
+#define RNG_UNIT_VA           0x000D42C0u    /* thiscall: 0 to 1, on the x87 */
+#define SWAY_ANGLE_RANGE_VA   0x00234AB0u
+#define SWAY_SPEED_RANGE_VA   0x00234AECu
+#define SWAY_SPEED_LEAST_VA   0x0022993Cu
+#define SWAY_SIZE_RANGE_VA    0x002279D4u
+#define SWAY_SIZE_LEAST_VA    0x002262F8u
+enum { MODEL_HAS_STATE = 0x08, MODEL_STANDS_STILL = 0x40 };
+
+typedef struct {
+    uint32_t vtable, name;
+    uint8_t  unknown_0x08[0x0C];
+    uint32_t resource;           /* +0x14 */
+    uint8_t  flags;              /* +0x18 */
+    uint8_t  unknown_0x19[3];
+} LoadedModel;
+_Static_assert(sizeof(LoadedModel) == 0x1C, "LoadedModel layout");
+
+/* The resource, as the simple shapes use it: in front of its bounds the matrix that places them. */
+typedef struct {
+    uint32_t type, name;
+    uint8_t  placed[0x3C];       /* +0x08 */
+    float    centre[3], radius;  /* +0x44 */
+    uint8_t  unknown_0x54[0x60];
+    uint32_t own[1];             /* +0xB4  what the class adds; of any length */
+} ModelResource;
+_Static_assert(offsetof(ModelResource, centre) == 0x44, "ModelResource layout");
+_Static_assert(offsetof(ModelResource, own) == 0xB4, "ModelResource layout");
+
+/* The bounds of a model that has none in its resource, and the matrix that goes with them. */
+static void model_bounds_place(uint32_t resource_va)
+{
+    const uint32_t sphere = resource_va + (uint32_t)offsetof(ModelResource, centre);
+    guest_thiscall(SPHERE_MATRIX_SET_VA, resource_va + (uint32_t)offsetof(ModelResource, placed), 1, &sphere);
+}
+
+/* 0x000E4DB0 (slot +0x04 of the vtable 0x002346F0): a model described by ten words; its bounds are a unit
+ * sphere at the origin. */
+typedef struct { LoadedModel base; uint32_t words[10]; } TenWordModel;
+static void ten_word_model_load(uint32_t self, uint32_t resource_va)
+{
+    TenWordModel *model = GUEST(TenWordModel, self);
+    guest_thiscall(MODEL_LOAD_BASE_VA, self, 1, &resource_va);
+    for (int i = 0; i < 10; i++)
+        model->words[i] = GUEST(const ModelResource, resource_va)->own[i];
+    ModelResource *kept = GUEST(ModelResource, model->base.resource);
+    kept->centre[0] = 0.0f;
+    kept->centre[1] = 0.0f;
+    kept->centre[2] = 0.0f;
+    kept->radius = GUEST(const float, GAME_FLOAT_1_VA)[0];
+    model_bounds_place(model->base.resource);
+}
+
+/* 0x000E4F00 (slot +0x04 of the vtable 0x00234720): a lamp: five words, of which the last is how far it
+ * reaches: that is its bounds, round the default point. */
+typedef struct { LoadedModel base; uint32_t words[4]; float reach; } LampModel;             /* +0x2C */
+_Static_assert(offsetof(LampModel, reach) == 0x2C, "LampModel layout");
+static void lamp_model_load(uint32_t self, uint32_t resource_va)
+{
+    LampModel *lamp = GUEST(LampModel, self);
+    const float *centre = GUEST(const float, DEFAULTS_278BEC_VA);
+    guest_thiscall(MODEL_LOAD_BASE_VA, self, 1, &resource_va);
+    const uint32_t *own = GUEST(const ModelResource, resource_va)->own;
+    for (int i = 0; i < 4; i++)
+        lamp->words[i] = own[i];
+    memcpy(&lamp->reach, &own[4], sizeof lamp->reach);
+    ModelResource *kept = GUEST(ModelResource, lamp->base.resource);
+    for (int i = 0; i < 3; i++)
+        kept->centre[i] = centre[i];
+    kept->radius = lamp->reach;
+    model_bounds_place(lamp->base.resource);
+}
+
+/* both: thiscall (resource); ret 4; two saved registers; no result, as parts_state_load. The common part
+ * allocates and loads: classes_writes_decline. */
+void classes_glue_ten_word_model_load(void)
+{
+    const uint32_t entry = g_esp, resource = guest_arg(0);
+    g_esp = entry - 8u;
+    ten_word_model_load(g_ecx, resource);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void classes_glue_lamp_model_load(void)
+{
+    const uint32_t entry = g_esp, resource = guest_arg(0);
+    g_esp = entry - 8u;
+    lamp_model_load(g_ecx, resource);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000E7990 (slot +0x04 of the vtable 0x0023408C, and called by 0x000F59E0): a model with one state of its
+ * own to be drawn with. */
+#define ONE_STATE_MODEL_VTABLE 0x002348F0u
+typedef struct { LoadedModel base; uint32_t unknown_0x1C, own_resource, state; } OneStateModel;      /* +0x20 */
+_Static_assert(offsetof(OneStateModel, own_resource) == 0x20, "OneStateModel layout");
+typedef struct { uint32_t type, name; uint8_t unknown_0x08[0x104]; uint32_t state; } OneStateResource;     /* +0x10C */
+_Static_assert(offsetof(OneStateResource, state) == 0x10C, "OneStateResource layout");
+
+static void one_state_model_load(uint32_t self, uint32_t resource_va)
+{
+    OneStateModel *model = GUEST(OneStateModel, self);
+    guest_thiscall(MODEL_LOAD_BASE_VA, self, 1, &resource_va);
+    model->own_resource = resource_va;
+    model->state = used_object_add(GUEST(const OneStateResource, resource_va)->state);
+    model->base.flags |= MODEL_HAS_STATE;
+    model->base.name = GUEST(const OneStateResource, model->own_resource)->name;
+}
+
+/* thiscall (resource); ret 4; two saved registers; neither the slot's callers nor 0x000F59E0 use a result */
+void classes_glue_one_state_model_load(void)
+{
+    const uint32_t entry = g_esp, resource = guest_arg(0);
+    g_esp = entry - 8u;
+    one_state_model_load(g_ecx, resource);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000E79D0: the destructor of such a model. */
+static void one_state_model_destroy(uint32_t self)
+{
+    OneStateModel *model = GUEST(OneStateModel, self);
+    model->base.vtable = ONE_STATE_MODEL_VTABLE;
+    used_object_drop(model->state);
+    guest_thiscall(MODEL_DESTROY_BASE_VA, self, 0, NULL);
+}
+
+/* thiscall, plain ret (the base's, by a tail jump); one saved register; the callers (0x000E0C90, and 0x000F59C0
+ * for another destructor) read no result */
+void classes_glue_one_state_model_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    one_state_model_destroy(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E8520: what plants of every kind load: a state, how far away they fade, and how they sway: from a random
+ * angle on, at a random speed and size, each with a least value; one kind stands still. */
+typedef struct {
+    LoadedModel base;
+    uint32_t    listed_vtable;   /* +0x1C  the base that is on the list */
+    uint32_t    unknown_0x20[3];
+    uint32_t    state;           /* +0x2C */
+    uint32_t    fade_start, fade_end;            /* +0x30  floats, copied as words */
+    float       sway_angle, sway_size;           /* +0x38 */
+    float       sway_speed;      /* +0x40 */
+} SwayingPlants;
+_Static_assert(offsetof(SwayingPlants, listed_vtable) == 0x1C, "SwayingPlants layout");
+_Static_assert(offsetof(SwayingPlants, state) == 0x2C, "SwayingPlants layout");
+_Static_assert(offsetof(SwayingPlants, sway_speed) == 0x40, "SwayingPlants layout");
+typedef struct { uint32_t state, fade_start, fade_end; } PlantsOwn;                        /* ModelResource.own */
+
+/* random (0 to 1) * range, as a float */
+static float sway_random(uint32_t range_va)
+{
+    guest_thiscall(RNG_UNIT_VA, SWAY_RNG_VA, 0, NULL);
+    return (float)x87_mul(guest_pop_st0(), GUEST(const float, range_va)[0]);
+}
+
+/* The same, never under a least value. The random one is left in `slot`, the original's own argument. */
+static float sway_random_at_least(uint32_t range_va, uint32_t least_va, float *slot)
+{
+    const float least = GUEST(const float, least_va)[0];
+    *slot = sway_random(range_va);
+    return least > *slot ? least : *slot;
+}
+
+static void swaying_plants_load(uint32_t self, uint32_t resource_va, float *slot)
+{
+    SwayingPlants *plants = GUEST(SwayingPlants, self);
+    guest_thiscall(MODEL_LOAD_BASE_VA, self, 1, &resource_va);
+    const PlantsOwn *own = GUEST(const PlantsOwn, resource_va + (uint32_t)offsetof(ModelResource, own));
+    plants->state = used_object_add(own->state);
+    plants->fade_start = own->fade_start;
+    plants->base.flags |= MODEL_HAS_STATE;
+    plants->fade_end = own->fade_end;
+    if (!(plants->base.flags & MODEL_STANDS_STILL)) {
+        plants->sway_angle = sway_random(SWAY_ANGLE_RANGE_VA);
+        plants->sway_speed = sway_random_at_least(SWAY_SPEED_RANGE_VA, SWAY_SPEED_LEAST_VA, slot);
+        plants->sway_size = sway_random_at_least(SWAY_SIZE_RANGE_VA, SWAY_SIZE_LEAST_VA, slot);
+    } else {
+        plants->sway_angle = 0.0f;
+        plants->sway_speed = 0.0f;
+        plants->sway_size = 0.0f;
+    }
+    const uint32_t listed = self + (uint32_t)offsetof(SwayingPlants, listed_vtable);
+    guest_thiscall(PLANTS_LIST_ADD_VA, GUEST_U32(PLANTS_LIST_VA), 1, &listed);
+}
+
+/* thiscall (resource); ret 4; two saved registers; its one caller (0x000E8C40) reads no result. The argument's
+ * slot is scratch. */
+void classes_glue_swaying_plants_load(void)
+{
+    const uint32_t entry = g_esp, resource = guest_arg(0);
+    g_esp = entry - 8u;
+    swaying_plants_load(g_ecx, resource, GUEST(float, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+
+/* 0x000D82B0: construct the game's clock in the storage *0x00250AA0 names, and read it for the first time.
+ * Without storage the time is still written, over address 0x24 (kept). */
+#define CLOCK_OBJECT_HOLDER_VA 0x00250AA0u
+#define CLOCK_OBJECT_NAME_VA   0x002337A4u
+#define SYSTEM_MILLISECONDS_VA 0x000D83E0u           /* (): from the processor's counter */
+typedef struct {
+    NamedObj_9510 named;
+    uint32_t last_read;          /* +0x24  milliseconds */
+    uint32_t passed;             /* +0x28 */
+} ClockObject;
+_Static_assert(offsetof(ClockObject, last_read) == 0x24, "ClockObject layout");
+_Static_assert(offsetof(ClockObject, passed) == 0x28, "ClockObject layout");
+
+static void clock_object_construct(void)
+{
+    const uint32_t object = GUEST_U32(CLOCK_OBJECT_HOLDER_VA), name = CLOCK_OBJECT_NAME_VA;
+    if (object) {
+        guest_thiscall(CONSTRUCT_NAMED_OBJECT_VA, object, 1, &name);
+        GUEST(NamedObj_9510, object)->vtable = VTABLE_23508C;
+        GUEST(ClockObject, object)->last_read = 0;
+        GUEST(ClockObject, object)->passed = 0;
+    }
+    const uint32_t now = guest_call(SYSTEM_MILLISECONDS_VA, 0, 0, 0, NULL);
+    GUEST(ClockObject, GUEST_U32(CLOCK_OBJECT_HOLDER_VA))->last_read = now;
+}
+
+/* no arguments; plain ret; one saved register; 0x000D8470 reads no result. The clock goes on between two
+ * runs: classes_writes_decline. */
+void classes_glue_clock_object_construct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    clock_object_construct();
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ---- states of drawn objects, and what stands for a drawn node: made as copies, and deleted ---- */
+
+/* 0x000E22D0 and 0x000E6A50 (slot +0x0C of the vtables 0x002342D8 and 0x002347E8, which 0x000E3320 calls): a
+ * copy of the state of a skinned mesh, or of the plain state, in a new block, or 0 with no memory. */
+#define SKIN_STATE_COPY_CONSTRUCT_VA  0x000E1C60u    /* both: thiscall (from) -> the object; not readable yet */
+#define DRAWN_STATE_COPY_CONSTRUCT_VA 0x000E68B0u
+
+static uint32_t state_copy(uint32_t from_va, uint32_t bytes, uint32_t construct_va)
+{
+    const uint32_t object = object_allocate(from_va, bytes);
+    return object ? guest_thiscall(construct_va, object, 1, &from_va) : 0;
+}
+
+/* both: thiscall, no arguments; plain ret; one saved register; the result is the copy. A state has nodes and
+ * objects of its own, as many as it is made with: classes_writes_decline. */
+void classes_glue_skin_state_copy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = state_copy(g_ecx, SKIN_STATE_BYTES, SKIN_STATE_COPY_CONSTRUCT_VA);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void classes_glue_drawn_state_copy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = state_copy(g_ecx, DRAWN_STATE_BYTES, DRAWN_STATE_COPY_CONSTRUCT_VA);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E1C40 and 0x000E6A70 (the first slot of the same two vtables) and 0x000E0C90 (of the class with the
+ * vtable 0x002348F0 and the two that add nothing to destroy, 0x0023408C and 0x00234BBC): the deleting
+ * destructors. */
+#define SKIN_STATE_DESTROY_VA   0x000E19C0u  /* all: thiscall (); not readable yet */
+#define DRAWN_STATE_DESTROY_VA  0x000E6930u
+#define CLASS_2348F0_DESTROY_VA 0x000E79D0u  /* gives back the object it shares at +0x24 */
+
+/* all three: thiscall (flags); ret 4; one saved register; the result is the object's address. What is given back
+ * may be deleted with it: classes_writes_decline. */
+void classes_glue_skin_state_delete(void)
+{
+    const uint32_t entry = g_esp, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = destroy_and_delete(SKIN_STATE_DESTROY_VA, g_ecx, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void classes_glue_drawn_state_delete(void)
+{
+    const uint32_t entry = g_esp, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = destroy_and_delete(DRAWN_STATE_DESTROY_VA, g_ecx, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void classes_glue_class_2348f0_delete(void)
+{
+    const uint32_t entry = g_esp, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = destroy_and_delete(CLASS_2348F0_DESTROY_VA, g_ecx, flags);
+    g_esp = entry;
+    guest_return(4);
 }

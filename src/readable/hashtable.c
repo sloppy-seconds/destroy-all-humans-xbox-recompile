@@ -20,6 +20,7 @@
  * Evidence: src/recomp/gen/recomp_0026.c, sub_0010E290.
  */
 #include "readable.h"
+#include "types/heap.h"
 #include <stdbool.h>
 
 enum { SLOT_IN_USE = 0, SLOT_DELETED = 1, SLOT_NEVER_USED = 2 };
@@ -1036,6 +1037,38 @@ void hash_glue_live_object_by_key(void)
     guest_return(0);
 }
 
+/* 0x00074030: where the object with this id is: the address of its position, or 0 when it is gone. When it is
+ * not loaded, its placement record's (0x00063ED0). */
+#define KEYED_OBJECT_IS_GONE_VA  0x00063E60u /* thiscall on the placement manager (the key's address); al */
+#define KEYED_OBJECT_PLACE_VA    0x00063ED0u /* the same -> its position, or 0 */
+#define LOADED_OBJECT_BY_KEY_VA  0x00109F70u /* register: the key's address -> the object, or 0 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t place_methods; } PlacedKeyedObject;                  /* +0x18 */
+_Static_assert(offsetof(PlacedKeyedObject, place_methods) == 0x18, "PlacedKeyedObject layout");
+typedef struct { uint32_t position; } PlaceMethods;                          /* () -> three floats */
+
+static uint32_t position_by_key(uint32_t key_va)
+{
+    if (guest_thiscall(KEYED_OBJECT_IS_GONE_VA, GUEST_U32(PLACEMENT_MANAGER_PTR_VA), 1, &key_va) & 0xFFu)
+        return 0;
+    const uint32_t object = guest_thiscall(LOADED_OBJECT_BY_KEY_VA, key_va, 0, NULL);
+    if (!object)
+        return guest_thiscall(KEYED_OBJECT_PLACE_VA, GUEST_U32(PLACEMENT_MANAGER_PTR_VA), 1, &key_va);
+    const uint32_t place = object + (uint32_t)offsetof(PlacedKeyedObject, place_methods);
+    return guest_thiscall(GUEST(const PlaceMethods, GUEST_U32(place))->position, place, 0, NULL);
+}
+
+/* fastcall: ecx = the key itself, kept in the one local; plain ret; eax = the position's address or 0. A class's
+ * position method may refresh what it answers with: hash_writes_decline. */
+void hash_glue_position_by_key(void)
+{
+    const uint32_t entry = g_esp, key_va = entry - 4u;
+    GUEST_U32(key_va) = g_ecx;
+    g_esp = key_va;
+    g_eax = position_by_key(key_va);
+    g_esp = entry;
+    guest_return(0);
+}
+
 /* The questions about a live object's place that a TargetRef is kept up to date with. */
 typedef struct {
     uint8_t  unknown_0x00[0x1C];
@@ -1170,6 +1203,223 @@ int hash_writes_target_holder_ref(GuestRange *out, int max)
     return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(TargetHolder, target.radius), sizeof(float));
 }
 
+/* ---------------------------------------------------------------- making the title's tables
+ *
+ * 0x000FD110 (and 0x000954F0, the same again) give an open-addressing table room for at least so many
+ * pairs: the next power of two, 8 bytes each and a state word each, all "never used". */
+#define TABLE_MAKE_ROOM_VA       0x000FD110u /* thiscall (pairs); not readable yet */
+#define SLOT_TABLE_MAKE_ROOM_VA  0x000954F0u /* the same */
+
+int memory_alloc_run_writes(GuestRange *out, int max, int n, const uint32_t *bytes, int count, uint32_t *made);  /* memory.c */
+
+static void table_make_room(uint32_t table_va, uint32_t pairs)
+{
+    guest_thiscall(TABLE_MAKE_ROOM_VA, table_va, 1, &pairs);
+}
+
+/* the sizes of the two blocks a table of `places` places (a power of two) asks for, in order */
+static void table_block_sizes(uint32_t bytes[2], uint32_t places)
+{
+    bytes[0] = places * (uint32_t)sizeof(HashEntry);
+    bytes[1] = places * (uint32_t)sizeof(uint32_t);
+}
+
+/* 0x000E31E0: at the start, room for 256 pairs in the table the global at 0x00250EC4 points at, if there is one. */
+#define TABLE_250EC4_VA 0x00250EC4u
+enum { TABLE_250EC4_PAIRS = 0x100 };
+
+static void table_250ec4_make_room(void)
+{
+    const uint32_t table = GUEST_U32(TABLE_250EC4_VA);
+    if (table)
+        table_make_room(table, TABLE_250EC4_PAIRS);
+}
+
+/* no arguments; plain ret; no result is read */
+void hash_glue_table_250ec4_make_room(void)
+{
+    table_250ec4_make_room();
+    guest_return(0);
+}
+
+/* the table and its two blocks; without a table the global stands in, unchanged */
+int hash_writes_table_250ec4_make_room(GuestRange *out, int max)
+{
+    const uint32_t table = GUEST_U32(TABLE_250EC4_VA);
+    uint32_t bytes[2], made[2];
+    if (!table)
+        return add_write_range(out, max, 0, TABLE_250EC4_VA, sizeof(uint32_t));
+    table_block_sizes(bytes, TABLE_250EC4_PAIRS);
+    return memory_alloc_run_writes(out, max, add_write_range(out, max, 0, table, sizeof(CountedHashTable)), bytes, 2, made);
+}
+
+/* 0x000FD050: the same for the pair of tables behind the global at 0x00258424, 32 pairs each. */
+#define TABLE_PAIR_258424_VA 0x00258424u
+enum { TABLE_PAIR_258424_PAIRS = 0x20 };
+typedef struct { CountedHashTable table[2]; } HashTablePair;
+_Static_assert(offsetof(HashTablePair, table[1]) == 0x10, "HashTablePair layout");
+
+static void table_pair_258424_make_room(void)
+{
+    const uint32_t pair = GUEST_U32(TABLE_PAIR_258424_VA);
+    if (!pair)
+        return;
+    table_make_room(pair, TABLE_PAIR_258424_PAIRS);
+    table_make_room(pair + (uint32_t)offsetof(HashTablePair, table[1]), TABLE_PAIR_258424_PAIRS);
+}
+
+/* no arguments; plain ret; one saved register; no result is read */
+void hash_glue_table_pair_258424_make_room(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    table_pair_258424_make_room();
+    g_esp = entry;
+    guest_return(0);
+}
+
+int hash_writes_table_pair_258424_make_room(GuestRange *out, int max)
+{
+    const uint32_t pair = GUEST_U32(TABLE_PAIR_258424_VA);
+    uint32_t bytes[4], made[4];
+    if (!pair)
+        return add_write_range(out, max, 0, TABLE_PAIR_258424_VA, sizeof(uint32_t));
+    table_block_sizes(bytes, TABLE_PAIR_258424_PAIRS);
+    table_block_sizes(bytes + 2, TABLE_PAIR_258424_PAIRS);
+    return memory_alloc_run_writes(out, max, add_write_range(out, max, 0, pair, sizeof(HashTablePair)), bytes, 4, made);
+}
+
+/* 0x000E36F0: get the maker of objects from resources (*0x00250EF8, see resources.c) ready: room in its four
+ * tables, then the routines that make a scene (0x000E3300) and a scene node (0x000E32E0) under their
+ * types. Without a maker the two are stored all the same, through a null pointer (kept). */
+#define OBJECT_MAKER_GLOBAL_VA 0x00250EF8u
+#define MAKER_FIND_VA          0x0010E290u   /* thiscall (entry out, type by address) */
+enum { MAKER_TYPES = 50, MAKER_OBJECTS = 20000 };
+typedef struct { CountedHashTable makers, made, table_0x20, copies; } MakerTables;
+_Static_assert(offsetof(MakerTables, copies) == 0x30, "MakerTables layout");
+typedef struct { uint32_t type, found, inserted; } MakerFrame;        /* the original's locals */
+
+static void maker_register(uint32_t type, uint32_t make_va, uint32_t frame_va)
+{
+    const uint32_t maker = GUEST_U32(OBJECT_MAKER_GLOBAL_VA);
+    const uint32_t type_va = frame_va + (uint32_t)offsetof(MakerFrame, type), found_va = frame_va + (uint32_t)offsetof(MakerFrame, found);
+    const uint32_t find[2] = { found_va, type_va };
+    const uint32_t insert[3] = { frame_va + (uint32_t)offsetof(MakerFrame, inserted), type_va, found_va };
+    MakerFrame *f = GUEST(MakerFrame, frame_va);
+
+    f->type = type;
+    guest_thiscall(MAKER_FIND_VA, maker, 2, find);
+    if (f->found != HASH_NOT_FOUND) {
+        GUEST(HashEntry, f->found)->value = make_va;
+        return;
+    }
+    f->found = make_va;
+    guest_thiscall(HASH_INSERT_VA, maker, 3, insert);
+}
+
+static void object_maker_prepare(uint32_t frame_va)
+{
+    const uint32_t maker = GUEST_U32(OBJECT_MAKER_GLOBAL_VA);
+    if (maker) {
+        table_make_room(maker + (uint32_t)offsetof(MakerTables, makers), MAKER_TYPES);
+        table_make_room(maker + (uint32_t)offsetof(MakerTables, made), MAKER_OBJECTS);
+        table_make_room(maker + (uint32_t)offsetof(MakerTables, table_0x20), MAKER_TYPES);
+        table_make_room(maker + (uint32_t)offsetof(MakerTables, copies), MAKER_OBJECTS);
+    }
+    maker_register(0x59CE7BCBu, 0x000E3300u, frame_va);
+    maker_register(0xE3554C44u, 0x000E32E0u, frame_va);
+}
+
+/* no arguments; plain ret; three locals and a saved register; no result is read */
+void hash_glue_object_maker_prepare(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x10u;
+    object_maker_prepare(entry - (uint32_t)sizeof(MakerFrame));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The two large tables take 32768 places, 384 KB each: more than the harness holds. Checked with
+ * DAH_READABLE=trace. */
+int hash_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x0010E810: construct the title's object of 0x3F10 bytes with a table for 512 pairs, an array with room for
+ * 200 pointers, and three pools of its own memory: 200 of 16 bytes, 200 of 44, 10 of 404. Its table is then
+ * filled from a resource (0x0010E6A0). What the object is for is not known here. */
+#define TABLE_FILL_FROM_RESOURCE_VA 0x0010E6A0u  /* thiscall (); not readable yet */
+#define OWN_POOL_THREAD_VA   0x000507B0u     /* thiscall (): pool_thread_free_list */
+#define POINTERS_ALLOCATE_VA 0x0006B6F0u    /* (bytes) */
+enum { THREE_POOLS_PAIRS = 400, THREE_POOLS_PLACES = 512, THREE_POOLS_POINTERS = 200 };
+typedef struct { uint32_t used, most, each, block; uint8_t own_block; uint8_t unknown_0x11[3]; uint32_t free; } OwnPool;
+_Static_assert(sizeof(OwnPool) == 0x18, "OwnPool size");
+typedef struct { uint8_t bytes[16]; } PoolItem16;
+typedef struct { uint8_t bytes[44]; } PoolItem44;
+typedef struct { uint8_t bytes[404]; } PoolItem404;
+typedef struct {
+    CountedHashTable table;      /* +0x0000 */
+    uint8_t     array_in_place;  /* +0x0010 */
+    uint8_t     unknown_0x11[3];
+    uint32_t    array_count, array_most, array_block;                         /* +0x0014 */
+    OwnPool     pool_16;         /* +0x0020 */
+    PoolItem16  item_16[200];
+    OwnPool     pool_44;         /* +0x0CB8 */
+    PoolItem44  item_44[200];
+    OwnPool     pool_404;        /* +0x2F30 */
+    PoolItem404 item_404[10];
+} ThreePools;
+_Static_assert(offsetof(ThreePools, pool_44) == 0x0CB8, "ThreePools layout");
+_Static_assert(offsetof(ThreePools, pool_404) == 0x2F30, "ThreePools layout");
+_Static_assert(sizeof(ThreePools) == 0x3F10, "ThreePools size");
+
+/* the pool's items follow it */
+static void own_pool_start(uint32_t pool_va, uint32_t most, uint32_t each)
+{
+    OwnPool *pool = GUEST(OwnPool, pool_va);
+    pool->used = 0;
+    pool->most = most;
+    pool->each = each;
+    pool->block = pool_va + (uint32_t)sizeof(OwnPool);
+    pool->own_block = 0;
+    guest_thiscall(OWN_POOL_THREAD_VA, pool_va, 0, NULL);
+}
+
+static uint32_t three_pools_construct(uint32_t self)
+{
+    ThreePools *o = GUEST(ThreePools, self);
+    const uint32_t pairs = THREE_POOLS_PAIRS, bytes = THREE_POOLS_POINTERS * (uint32_t)sizeof(uint32_t);
+
+    guest_thiscall(SLOT_TABLE_MAKE_ROOM_VA, self, 1, &pairs);
+    o->array_in_place = 0;
+    o->array_count = 0;
+    o->array_most = THREE_POOLS_POINTERS;
+    o->array_block = guest_thiscall(POINTERS_ALLOCATE_VA, 0, 1, &bytes);
+    own_pool_start(self + (uint32_t)offsetof(ThreePools, pool_16), 200, sizeof(PoolItem16));
+    own_pool_start(self + (uint32_t)offsetof(ThreePools, pool_44), 200, sizeof(PoolItem44));
+    own_pool_start(self + (uint32_t)offsetof(ThreePools, pool_404), 10, sizeof(PoolItem404));
+    guest_thiscall(TABLE_FILL_FROM_RESOURCE_VA, self, 0, NULL);
+    return self;
+}
+
+/* thiscall, no arguments; plain ret; two saved registers; the object */
+void hash_glue_three_pools_construct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = three_pools_construct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the object, as large as its one caller allocates it, and the three blocks: what the filling adds goes into
+ * the table's blocks and the first pool (the resource manager's find writes nothing) */
+int hash_writes_three_pools_construct(GuestRange *out, int max)
+{
+    uint32_t bytes[3] = { 0, 0, THREE_POOLS_POINTERS * (uint32_t)sizeof(uint32_t) }, made[3];
+    table_block_sizes(bytes, THREE_POOLS_PLACES);
+    return memory_alloc_run_writes(out, max, add_write_range(out, max, 0, g_ecx, sizeof(ThreePools)), bytes, 3, made);
+}
+
 /* 0x000A6FD0, 0x000A7010: make a reference to an object: where it is now, its radius and its id.
  * The second is given the position instead of asking for it. */
 typedef struct { uint8_t unknown_0x00[0x44]; uint32_t id; } TargetIdVtable;              /* +0x44: () -> the object's id */
@@ -1218,4 +1468,296 @@ void hash_glue_target_ref_set_at(void)
 int hash_writes_target_ref_set(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(TargetRef));
+}
+
+/* 0x00095640: hash_find (0x0010E290) in a table whose keys are addresses: the search starts at the place
+ * the key gives without its low four bits, which are always 0 in a heap block's address. */
+enum { ADDRESS_KEY_SHIFT = 4 };
+
+static uint32_t hash_find_address(const HashTable *table, uint32_t key)
+{
+    const uint32_t mask = (uint32_t)table->mask;
+    uint32_t slot = (key >> ADDRESS_KEY_SHIFT) & mask;
+    for (int32_t probes = 0; probes <= table->mask; probes++) {
+        const uint32_t state = GUEST(const uint32_t, table->states)[slot];
+        if (state == SLOT_NEVER_USED)
+            break;
+        if (state == SLOT_IN_USE && GUEST(const HashEntry, table->entries)[slot].key == key)
+            return table->entries + slot * (uint32_t)sizeof(HashEntry);
+        slot = (slot + 1) & mask;
+    }
+    return HASH_NOT_FOUND;
+}
+
+/* thiscall (result place, pointer to the key), ret 8; eax = the result place. hash_find_writes. */
+void hash_glue_find_address(void)
+{
+    const uint32_t result = guest_arg(0);
+    GUEST_U32(result) = hash_find_address(GUEST(const HashTable, g_ecx), GUEST_U32(guest_arg(1)));
+    g_eax = result;
+    guest_return(8);
+}
+
+/* 0x000A74D0: offer an object to the place that keeps the nearest one of the current sort: it is taken when nothing is
+ * there yet or it is nearer to the place's point than what is. Not the owner itself, nor what cannot be damaged. */
+#define TARGET_REF_SET_AT_VA   0x000A7010u   /* thiscall (object, position) -> the reference */
+#define TARGET_REF_CLEAR_VA    0x000A6F70u   /* thiscall () -> the reference */
+#define NEAREST_REF_COPY_VA    0x000A7050u   /* thiscall (from) */
+#define NEAREST_AS_TYPE_VA     0x001115C0u   /* ecx = object; -> it, or 0 */
+#define NEAREST_DISTANCE_SQ_VA 0x000D4F40u   /* ecx, edx = points -> float */
+typedef struct {
+    TargetRef   ref;             /* +0x00 */
+    TargetPlace place;           /* +0x14 */
+    TargetPlace facing;          /* +0x20  what the offer's last argument gives */
+    TargetPlace point;           /* +0x2C  distances are taken from here */
+    uint8_t     unknown_0x38[0x0C];
+    float       distance_sq;     /* +0x44 */
+    uint32_t    taken;           /* +0x48  how many times one was taken */
+} NearestTarget;
+typedef struct {
+    uint8_t       unknown_0x00[0x18];
+    uint32_t      owner;         /* +0x18 */
+    uint8_t       unknown_0x1C[0x20];
+    NearestTarget nearest[3];    /* +0x3C */
+    uint32_t      sort;          /* +0x120  which: 1, 2, or the first for all others */
+} NearestTargets;
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t damaged, unknown_0x14, reference; } OfferedVtable;     /* +0x10, +0x18 */
+_Static_assert(sizeof(TargetPlace) == 12 && offsetof(NearestTarget, distance_sq) == 0x44, "NearestTarget layout");
+_Static_assert(sizeof(NearestTarget) == 0x4C, "NearestTarget size");
+_Static_assert(offsetof(NearestTargets, nearest) == 0x3C && offsetof(NearestTargets, sort) == 0x120, "NearestTargets layout");
+_Static_assert(offsetof(OfferedVtable, reference) == 0x18, "OfferedVtable layout");
+
+static uint32_t nearest_target_current(uint32_t targets_va)
+{
+    const uint32_t sort = GUEST(const NearestTargets, targets_va)->sort, i = sort == 1 || sort == 2 ? sort : 0;
+    return targets_va + (uint32_t)(offsetof(NearestTargets, nearest) + i * sizeof(NearestTarget));
+}
+
+/* `ref_va`: room for a reference */
+static void nearest_target_offer(uint32_t targets_va, uint32_t object, uint32_t place_va, uint32_t facing_va, uint32_t ref_va)
+{
+    if (object == GUEST(const NearestTargets, targets_va)->owner)
+        return;
+    const uint32_t nearest_va = nearest_target_current(targets_va);
+    NearestTarget *nearest = GUEST(NearestTarget, nearest_va);
+    const uint32_t damaged = guest_thiscall(GUEST(const OfferedVtable, GUEST_U32(object))->damaged, object, 0, NULL);
+    if (damaged && !guest_thiscall(NEAREST_AS_TYPE_VA, damaged, 0, NULL))
+        return;
+    guest_call(NEAREST_DISTANCE_SQ_VA, nearest_va + (uint32_t)offsetof(NearestTarget, point), place_va, 0, NULL);
+    const double distance_sq = guest_pop_st0();
+    if (nearest->taken && !(distance_sq < nearest->distance_sq))
+        return;
+    nearest->distance_sq = (float)distance_sq;
+    nearest->taken++;
+    nearest->place = *GUEST(const TargetPlace, place_va);
+    nearest->facing = *GUEST(const TargetPlace, facing_va);
+
+    const uint32_t whose = guest_thiscall(GUEST(const OfferedVtable, GUEST_U32(object))->reference, object, 0, NULL);
+    const uint32_t at[2] = { whose, nearest_va + (uint32_t)offsetof(NearestTarget, place) };
+    const uint32_t made = whose ? guest_thiscall(TARGET_REF_SET_AT_VA, ref_va, 2, at)
+                                : guest_thiscall(TARGET_REF_CLEAR_VA, ref_va, 0, NULL);
+    guest_thiscall(NEAREST_REF_COPY_VA, nearest_va, 1, &made);
+}
+
+/* thiscall (object, its place, a direction), ret 0xC; the reference is the 0x14 bytes of locals, above four saved
+ * registers; no caller reads a result */
+void hash_glue_nearest_target_offer(void)
+{
+    const uint32_t entry = g_esp, object = guest_arg(0), place = guest_arg(1), facing = guest_arg(2);
+    g_esp = entry - 0x24u;
+    nearest_target_offer(g_ecx, object, place, facing, entry - (uint32_t)sizeof(TargetRef));
+    g_esp = entry;
+    guest_return(12);
+}
+
+/* the current place; the object's methods in these slots are getters */
+int hash_writes_nearest_target_offer(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, nearest_target_current(g_ecx), sizeof(NearestTarget));
+}
+
+
+/* ---- tables that go away, and the list of objects with a table beside it */
+
+#define COUNTED_TABLE_DESTROY_VA 0x000FC870u  /* thiscall (): release every slot in use, free both arrays */
+
+/* 0x00113960: destroy the table inside an object (CountedTableOwner). */
+static void counted_table_owner_destroy_table(uint32_t self)
+{
+    guest_thiscall(COUNTED_TABLE_DESTROY_VA, self + (uint32_t)offsetof(CountedTableOwner, table), 0, NULL);
+}
+
+void hash_glue_counted_table_owner_destroy_table(void)   /* thiscall, no arguments; its caller uses no result */
+{
+    counted_table_owner_destroy_table(g_ecx);
+    guest_return(0);
+}
+
+/* the count in use, the slots' states, and what freeing the two arrays changes in the heap */
+int hash_writes_counted_table_owner_destroy_table(GuestRange *out, int max)
+{
+    const CountedHashTable *t = &GUEST(const CountedTableOwner, g_ecx)->table;
+    const uint32_t table_va = g_ecx + (uint32_t)offsetof(CountedTableOwner, table);
+    int n = add_write_range(out, max, 0, table_va + (uint32_t)offsetof(CountedHashTable, used), sizeof t->used);
+    if (t->mask >= 0)
+        n = add_write_range(out, max, n, t->states, (uint32_t)sizeof(uint32_t) * ((uint32_t)t->mask + 1u));
+    return n < 0 ? -1 : memory_free_two_writes(out, max, n, t->entries, t->states);
+}
+
+/* 0x00119AC0: delete every object a table holds, and release its slot. The table's arrays stay. */
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t delete_self; } HeldObjectVtable;    /* +0x24: (1) */
+_Static_assert(offsetof(HeldObjectVtable, delete_self) == 0x24, "HeldObjectVtable layout");
+
+static void counted_table_delete_objects(uint32_t table_va)
+{
+    static const uint32_t k_free_too = 1;
+    const CountedHashTable *t = GUEST(const CountedHashTable, table_va);
+    for (int32_t slot = 0; slot <= t->mask; slot++) {
+        const uint32_t index = (uint32_t)slot;
+        if (GUEST(const uint32_t, t->states)[slot] != SLOT_IN_USE)
+            continue;
+        const uint32_t object = GUEST(const HashEntry, t->entries)[slot].value;
+        if (object)
+            guest_thiscall(GUEST(const HeldObjectVtable, GUEST_U32(object))->delete_self, object, 1, &k_free_too);
+        guest_thiscall(SLOT_TABLE_RELEASE_VA, table_va, 1, &index);
+    }
+}
+
+/* thiscall, no arguments; two saved registers; its caller, a destructor, uses no result */
+void hash_glue_counted_table_delete_objects(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    counted_table_delete_objects(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* What a held object's destructor changes is its own business, not known here: checked by trace. */
+
+/* The list at 0x00286778: objects in an array of a fixed size, and the same ones in a table by the key
+ * each answers for itself. */
+#define WORD_ARRAY_ERASE_VA  0x00111BD0u     /* thiscall (first, last) */
+#define WORD_ARRAY_APPEND_VA 0x00110360u     /* thiscall (where its address goes, the word) */
+#define COUNTED_TABLE_FIND_VA   0x0010E290u  /* thiscall (where the entry goes, address of the key) */
+#define COUNTED_TABLE_INSERT_VA 0x00110270u  /* thiscall (where the entry goes, address of the key, value) */
+typedef struct {
+    uint32_t         unknown_0x00;
+    uint32_t         count;      /* +0x04 */
+    uint32_t         capacity;   /* +0x08 */
+    uint32_t         objects;    /* +0x0C  guest pointers */
+    CountedHashTable by_key;     /* +0x10 */
+} KeyedObjects;
+_Static_assert(offsetof(KeyedObjects, objects) == 0x0C, "KeyedObjects layout");
+_Static_assert(offsetof(KeyedObjects, by_key) == 0x10, "KeyedObjects layout");
+typedef struct { uint8_t unknown_0x00[0x44]; uint32_t key; } KeyedObjectVtable;           /* +0x44: () -> its key */
+_Static_assert(offsetof(KeyedObjectVtable, key) == 0x44, "KeyedObjectVtable layout");
+
+/* where the object stands in the array, or the array's end */
+static uint32_t keyed_objects_place(const KeyedObjects *set, uint32_t object)
+{
+    uint32_t i = 0;
+    while (i < set->count && GUEST(const uint32_t, set->objects)[i] != object)
+        i++;
+    return set->objects + i * (uint32_t)sizeof(uint32_t);
+}
+
+static uint32_t keyed_objects_end(const KeyedObjects *set) { return set->objects + set->count * (uint32_t)sizeof(uint32_t); }
+
+static uint32_t keyed_object_key(uint32_t object)
+{
+    return guest_thiscall(GUEST(const KeyedObjectVtable, GUEST_U32(object))->key, object, 0, NULL);
+}
+
+/* 0x001102D0: take an object out, if it is in. `key_va` and `found_va` are room for its key and its entry.
+ * The table is not asked whether it has the key (kept). */
+static void keyed_objects_remove(uint32_t set_va, uint32_t object, uint32_t key_va, uint32_t found_va)
+{
+    KeyedObjects *set = GUEST(KeyedObjects, set_va);
+    const uint32_t table = set_va + (uint32_t)offsetof(KeyedObjects, by_key), place = keyed_objects_place(set, object);
+    if (place == keyed_objects_end(set))
+        return;
+    const uint32_t run[2] = { place, place + (uint32_t)sizeof(uint32_t) }, find[2] = { found_va, key_va };
+    guest_thiscall(WORD_ARRAY_ERASE_VA, set_va, 2, run);
+    GUEST_U32(key_va) = keyed_object_key(object);
+    guest_thiscall(COUNTED_TABLE_FIND_VA, table, 2, find);
+    const uint32_t slot = (uint32_t)((int32_t)(GUEST_U32(found_va) - set->by_key.entries) >> 3);
+    guest_thiscall(SLOT_TABLE_RELEASE_VA, table, 1, &slot);
+}
+
+/* 0x00110430: put an object in, unless it is in or the array is full. `word_va` is room for a word (the
+ * array's answer, then the key) and `entry_va` for the table's. */
+static void keyed_objects_add(uint32_t set_va, uint32_t object, uint32_t word_va, uint32_t entry_va)
+{
+    KeyedObjects *set = GUEST(KeyedObjects, set_va);
+    if (set->count == set->capacity || keyed_objects_place(set, object) != keyed_objects_end(set))
+        return;
+    const uint32_t append[2] = { word_va, object }, insert[3] = { entry_va, word_va, object };
+    guest_thiscall(WORD_ARRAY_APPEND_VA, set_va, 2, append);
+    GUEST_U32(word_va) = keyed_object_key(object);
+    guest_thiscall(COUNTED_TABLE_INSERT_VA, set_va + (uint32_t)offsetof(KeyedObjects, by_key), 3, insert);
+}
+
+/* thiscall, (object); ret 4; one local and two saved registers; the key goes into the argument's own
+ * slot; no result */
+void hash_glue_keyed_objects_remove(void)
+{
+    const uint32_t entry = g_esp, object = guest_arg(0);
+    g_esp = entry - 12u;
+    keyed_objects_remove(g_ecx, object, entry + 4u, entry - 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void hash_glue_keyed_objects_add(void)
+{
+    const uint32_t entry = g_esp, object = guest_arg(0);
+    g_esp = entry - 12u;
+    keyed_objects_add(g_ecx, object, entry + 4u, entry - 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The key methods of the classes there are: all three only read. */
+static bool keyed_object_key_only_reads(uint32_t object)
+{
+    const uint32_t method = GUEST(const KeyedObjectVtable, GUEST_U32(object))->key;
+    return method == 0x00012040u || method == 0x00181320u || method == 0x00043600u;
+}
+
+static int keyed_objects_table_ranges(GuestRange *out, int max, int n, const CountedHashTable *t)
+{
+    return add_write_range(out, max, n, t->states, (uint32_t)sizeof(uint32_t) * ((uint32_t)t->mask + 1u));
+}
+
+/* the count and the table's count, the objects that move down, the argument slot and the slots' states */
+int hash_writes_keyed_objects_remove(GuestRange *out, int max)
+{
+    const KeyedObjects *set = GUEST(const KeyedObjects, g_ecx);
+    const uint32_t object = guest_arg(0), place = keyed_objects_place(set, object), end = keyed_objects_end(set);
+    if (place == end)
+        return 0;
+    if (!keyed_object_key_only_reads(object))
+        return -1;
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(KeyedObjects));
+    n = add_write_range(out, max, n, place, end - place);
+    n = add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+    return keyed_objects_table_ranges(out, max, n, &set->by_key);
+}
+
+/* the counts, the new place in the array, the argument slot, and the table: its states and entries */
+int hash_writes_keyed_objects_add(GuestRange *out, int max)
+{
+    const KeyedObjects *set = GUEST(const KeyedObjects, g_ecx);
+    const uint32_t object = guest_arg(0), end = keyed_objects_end(set);
+    if (set->count == set->capacity || keyed_objects_place(set, object) != end)
+        return 0;
+    if (!keyed_object_key_only_reads(object))
+        return -1;
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(KeyedObjects));
+    n = add_write_range(out, max, n, end, sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+    n = keyed_objects_table_ranges(out, max, n, &set->by_key);
+    return add_write_range(out, max, n, set->by_key.entries,
+                           (uint32_t)sizeof(HashEntry) * ((uint32_t)set->by_key.mask + 1u));
 }

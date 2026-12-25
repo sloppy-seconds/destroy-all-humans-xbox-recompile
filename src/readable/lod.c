@@ -1177,3 +1177,162 @@ void lod_glue_nodes_delete(void)
     g_esp = entry;
     guest_return(4);
 }
+
+/* 0x00086BB0: make the bounds of a character's model, and of the two others that belong to him, at least
+ * 5 m: the sphere's radius and the three half sizes. The models are shared, so this stays. */
+#define BOUNDS_LEAST_VA 0x00225C38u    /* 5.0 */
+enum { BOUNDED_MODELS = 3 };
+typedef struct { uint8_t unknown_0x00[0x38]; float half_size[3]; } ModelBox;             /* +0x38  of a ModelBounds */
+_Static_assert(offsetof(ModelBox, half_size) == 0x38, "ModelBox layout");
+typedef struct {
+    uint8_t  unknown_0x000[0x28];
+    uint32_t instance;               /* +0x028  its first word: the node */
+    uint8_t  unknown_0x02C[0x138];
+    uint32_t other[2];               /* +0x164, +0x168  objects of the same shape as far as +0x28 */
+} BoundedCharacter;
+_Static_assert(offsetof(BoundedCharacter, instance) == 0x28, "BoundedCharacter layout");
+_Static_assert(offsetof(BoundedCharacter, other) == 0x164, "BoundedCharacter layout");
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t model; } BoundedNode;              /* +0x18  LevelModel * */
+
+static uint32_t bounded_model(uint32_t character_va, uint32_t which)
+{
+    const BoundedCharacter *character = GUEST(const BoundedCharacter, character_va);
+    const uint32_t object = which ? character->other[which - 1] : character_va;
+    const uint32_t node = GUEST_U32(GUEST(const BoundedCharacter, object)->instance);
+    return GUEST(const LevelModel, GUEST(const BoundedNode, node)->model)->bounds;
+}
+
+static void raise_to(float *value, float least)
+{
+    if (!(least < *value))           /* a value that is not a number becomes the least one (kept) */
+        *value = least;
+}
+
+static void character_bounds_raise(uint32_t character_va)
+{
+    const float least = *GUEST(const float, BOUNDS_LEAST_VA);
+    for (uint32_t which = 0; which < BOUNDED_MODELS; which++) {
+        const uint32_t bounds = bounded_model(character_va, which);
+        raise_to(&GUEST(ModelBounds, bounds)->radius, least);
+        for (int axis = 0; axis < 3; axis++)
+            raise_to(&GUEST(ModelBox, bounds)->half_size[axis], least);
+    }
+}
+
+void lod_glue_character_bounds_raise(void)   /* thiscall, plain ret; no result */
+{
+    character_bounds_raise(g_ecx);
+    guest_return(0);
+}
+
+int lod_writes_character_bounds_raise(GuestRange *out, int max)
+{
+    int n = 0;
+    for (uint32_t which = 0; which < BOUNDED_MODELS; which++) {
+        const uint32_t bounds = bounded_model(g_ecx, which);
+        n = add_write_range(out, max, n, bounds + (uint32_t)offsetof(ModelBox, half_size), 3u * (uint32_t)sizeof(float));
+        n = add_write_range(out, max, n, bounds + (uint32_t)offsetof(ModelBounds, radius), (uint32_t)sizeof(float));
+    }
+    return n;
+}
+
+
+/* 0x000F31A0: destroy the state of an object with detail levels: the first level's mesh, then every
+ * other that is not the same as the one before it. */
+typedef struct { uint32_t destroy; } LevelMeshDestroyClass;       /* +0x00  (1: free it too) */
+
+static void level_mesh_delete(uint32_t mesh)
+{
+    const uint32_t free_it = 1;
+    guest_thiscall(GUEST(const LevelMeshDestroyClass, GUEST_U32(mesh))->destroy, mesh, 1, &free_it);
+}
+
+static void level_state_destroy(uint32_t state_va)
+{
+    const LevelState *state = GUEST(const LevelState, state_va);
+    GUEST(LodNamed, state_va)->vtable = LEVEL_STATE_VTABLE;
+    if (state->meshes[0])
+        level_mesh_delete(state->meshes[0]);
+    for (int32_t i = 1; i < state->mesh_count; i++)
+        if (state->meshes[i] != state->meshes[i - 1] && state->meshes[i])
+            level_mesh_delete(state->meshes[i]);
+    GUEST(LodNamed, state_va)->vtable = DRAWN_NODE_BASE_VTABLE;
+}
+
+/* thiscall, no arguments; plain ret; no result. The meshes are of many classes: lod_writes_decline. */
+void lod_glue_level_state_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    level_state_destroy(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000F32D0 (slot +0x14 of the vtable 0x00234E6C): the levels found and not found are forgotten, and
+ * the first level's mesh gets the call. */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t method_0x14; } LevelMeshResetClass;   /* +0x14  (argument) */
+_Static_assert(offsetof(LevelMeshResetClass, method_0x14) == 0x14, "LevelMeshResetClass layout");
+
+static void level_state_forget_found(LevelState *state, uint32_t argument)
+{
+    state->ready = 0;
+    state->missing = 0;
+    const uint32_t mesh = state->meshes[0];
+    guest_thiscall(GUEST(const LevelMeshResetClass, GUEST_U32(mesh))->method_0x14, mesh, 1, &argument);
+}
+
+/* thiscall; the original only jumps to the mesh's method, which takes and pops one argument in every
+ * class of mesh state (0x000C7E80 at 0x00234F9C: ret 4); no result. lod_writes_decline, as the mesh
+ * may be of any of them. */
+void lod_glue_level_state_forget_found(void)
+{
+    level_state_forget_found(GUEST(LevelState, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x000F3880: construct a level's model of the class 0x00234EA4 (0x000E9550 makes one). */
+#define LEVEL_PART_MODEL_VTABLE     0x00234EA4u
+#define LEVEL_NAMED_RECORD_VA       0x000E4F90u   /* thiscall (): makes the record at +0x98 */
+#define LEVEL_NAMED_RECORD_BYTES    0xB4u
+typedef struct {
+    uint32_t vtable;
+    uint32_t zero_0x04[3];       /* +0x04 */
+    uint32_t kind;               /* +0x10  8 */
+    uint32_t record;             /* +0x14  the record below */
+    uint16_t zero_0x18;          /* +0x18 */
+    uint8_t  unknown_0x1A[0x7E];
+    uint8_t  own_record[LEVEL_NAMED_RECORD_BYTES];   /* +0x98 */
+} LevelPartModel;
+_Static_assert(offsetof(LevelPartModel, zero_0x18) == 0x18, "LevelPartModel layout");
+_Static_assert(offsetof(LevelPartModel, own_record) == 0x98, "LevelPartModel layout");
+enum { LEVEL_PART_MODEL_KIND = 8 };
+
+static void level_part_model_construct(uint32_t model_va)
+{
+    LevelPartModel *model = GUEST(LevelPartModel, model_va);
+    const uint32_t record = model_va + (uint32_t)offsetof(LevelPartModel, own_record);
+    memset(model->zero_0x04, 0, sizeof model->zero_0x04);
+    model->kind = LEVEL_PART_MODEL_KIND;
+    model->zero_0x18 = 0;
+    model->vtable = LEVEL_PART_MODEL_VTABLE;
+    guest_thiscall(LEVEL_NAMED_RECORD_VA, record, 0, NULL);
+    model->record = record;
+}
+
+/* thiscall, no arguments; plain ret; the result is the model */
+void lod_glue_level_part_model_construct(void)
+{
+    const uint32_t entry = g_esp, model = g_ecx;
+    g_esp = entry - 8u;
+    level_part_model_construct(model);
+    g_esp = entry;
+    g_eax = model;
+    guest_return(0);
+}
+
+int lod_writes_level_part_model_construct(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx, (uint32_t)offsetof(LevelPartModel, unknown_0x1A));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(LevelPartModel, own_record), LEVEL_NAMED_RECORD_BYTES);
+}

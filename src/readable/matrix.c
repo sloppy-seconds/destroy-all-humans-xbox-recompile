@@ -282,6 +282,64 @@ static void vec4_normalize_fast(Quat *v)
 void matrix_glue_vec4_normalize_fast(void) { vec4_normalize_fast(GUEST(Quat, g_ecx)); guest_return(0); }
 int matrix_writes_vec4(GuestRange *out, int max) { if (max < 1) return 0; out[0].va = g_ecx; out[0].len = 16; return 1; }
 
+/* 0x000B8990: turn from one orientation to another, t of the way (0 .. 1), along the shorter arc; nearly
+ * equal ones are mixed straight. The result is made a unit quaternion again. (Where the cosine is 1 or more
+ * the original takes the angle as 0 or pi; after the choice of the shorter arc that cannot happen.) The
+ * second is read again after the first result is stored, so it must not be the output (kept). */
+#define SLERP_STRAIGHT_FROM_VA 0x00228748u   /* 0.999f */
+#define SLERP_HALF_TURN_VA     0x00231084u   /* pi */
+#define SLERP_ACOS_ST0_VA      0x0013ACB4u
+#define VEC4_NORMALIZE_VA      0x000B87B0u
+
+static double slerp_angle(float cosine)
+{
+    if (!(fabsf(cosine) >= 1.0f)) {
+        guest_push_st0((double)cosine);
+        return guest_call_float(SLERP_ACOS_ST0_VA);
+    }
+    return cosine > 0.0f ? 0.0 : (double)*GUEST(const float, SLERP_HALF_TURN_VA);
+}
+
+/* how much of each goes in; `sign` is -1 when the second is taken the other way round */
+static void slerp_weights(float cosine, float sign, float t, float weight[2])
+{
+    if (!(cosine < *GUEST(const float, SLERP_STRAIGHT_FROM_VA))) {
+        weight[0] = (float)x87_sub(1.0, t);
+        weight[1] = (float)x87_mul(sign, t);
+        return;
+    }
+    const double angle = slerp_angle(cosine);
+    const double sine = x87_round(sqrt(x87_sub(1.0, x87_mul(cosine, cosine))));
+    const double over_sine = x87_div(1.0, sine), part = x87_mul(angle, t);
+    weight[0] = (float)x87_mul(x87_fsin(x87_sub(angle, part)), over_sine);
+    weight[1] = (float)x87_mul(x87_mul(x87_fsin(part), over_sine), sign);
+}
+
+static void quat_slerp(uint32_t out_va, const Quat *from, const Quat *to, float t)
+{
+    Quat *out = GUEST(Quat, out_va);
+    const Quat a = *from;
+    const float dot = (a.x * to->x + a.z * to->z) + (a.y * to->y + a.w * to->w);
+    float weight[2];
+    slerp_weights(dot < 0.0f ? -dot : dot, dot < 0.0f ? -1.0f : 1.0f, t, weight);
+    *out = (Quat){ a.x * weight[0], a.y * weight[0], a.z * weight[0], a.w * weight[0] };
+    const Quat b = *to, half = *out;
+    *out = (Quat){ half.x + b.x * weight[1], half.y + b.y * weight[1], half.z + b.z * weight[1], half.w + b.w * weight[1] };
+    guest_thiscall(VEC4_NORMALIZE_VA, out_va, 0, NULL);
+}
+
+/* thiscall on the output (from, to, t); ret 12; its caller (0x0018EC30) reads no result. The frame lies
+ * below a 16-byte boundary, with two saved registers under the locals. */
+void matrix_glue_quat_slerp(void)
+{
+    const uint32_t entry = g_esp, from = guest_arg(0), to = guest_arg(1);
+    const float t = *GUEST(const float, entry + 12u);
+    g_esp = ((entry - 4u) & ~0xFu) - 0x30u;
+    quat_slerp(g_ecx, GUEST(const Quat, from), GUEST(const Quat, to), t);
+    g_esp = entry;
+    guest_return(12);
+}
+
 /* 0x000B8B30: out = (x, y, z, 1) * M with SSE, all aligned: per lane
  *   (row0 x + row1 y) + (row2 z + row3).
  * this = out, arguments M then v. eax is left = M. */
@@ -1768,7 +1826,142 @@ static int placement_cache_writes(GuestRange *out, int max, unsigned first)
 }
 
 int matrix_writes_placement_cache_first(GuestRange *out, int max) { return placement_cache_writes(out, max, 0); }
+
+/* 0x000C1130 and 0x000C1160: read out, or put back, how far a cached placement may be off: the tolerance and
+ * the four radii. */
+typedef struct { uint32_t tolerance, radius[4]; } PlacementLimits;       /* floats, moved as bits */
+
+static void placement_limits_get(const PlacementCache *cache, PlacementLimits *limits)
+{
+    memcpy(limits->radius, cache->radius, sizeof limits->radius);
+    memcpy(&limits->tolerance, &cache->tolerance, sizeof limits->tolerance);
+}
+
+static void placement_limits_set(PlacementCache *cache, const PlacementLimits *limits)
+{
+    memcpy(cache->radius, limits->radius, sizeof limits->radius);
+    memcpy(&cache->tolerance, &limits->tolerance, sizeof limits->tolerance);
+}
+
+/* both: thiscall (limits); ret 4; no caller reads a result */
+void matrix_glue_placement_limits_get(void)
+{
+    placement_limits_get(GUEST(const PlacementCache, g_ecx), GUEST(PlacementLimits, guest_arg(0)));
+    guest_return(4);
+}
+
+void matrix_glue_placement_limits_set(void)
+{
+    placement_limits_set(GUEST(PlacementCache, g_ecx), GUEST(const PlacementLimits, guest_arg(0)));
+    guest_return(4);
+}
+
+int matrix_writes_placement_limits_get(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), (uint32_t)sizeof(PlacementLimits));
+}
+
+int matrix_writes_placement_limits_set(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacementCache, tolerance), sizeof(float));
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(PlacementCache, radius), 4u * (uint32_t)sizeof(float));
+}
 int matrix_writes_placement_cache_second(GuestRange *out, int max) { return placement_cache_writes(out, max, 2); }
+
+/* 0x000C1330 (from the constructor 0x000C1400): how far a turn can move a body's surface, for the cache's
+ * test of the orientation: the squared half diagonal of its shape's box, -1 without a shape. */
+#define IDENTITY_MATRIX_VA 0x0024B6B0u
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t bounds; } BoundedShapeVtable;   /* +0x18  (matrix, margin, box *) */
+typedef struct { Quat low, high; } ShapeBounds;
+_Static_assert(offsetof(BoundedShapeVtable, bounds) == 0x18, "BoundedShapeVtable layout");
+
+static float placement_cache_set_tolerance(PlacementCache *cache, uint32_t shape, uint32_t bounds_va)
+{
+    if (!shape) {
+        cache->tolerance = -1.0f;
+        return cache->tolerance;
+    }
+    const uint32_t args[3] = { IDENTITY_MATRIX_VA, 0, bounds_va };
+    guest_thiscall(GUEST(const BoundedShapeVtable, GUEST_U32(shape))->bounds, shape, 3, args);
+    const ShapeBounds *box = GUEST(const ShapeBounds, bounds_va);
+    const float x = 0.5f * (box->high.x - box->low.x), y = 0.5f * (box->high.y - box->low.y);
+    const float z = 0.5f * (box->high.z - box->low.z);
+    const float xy = y * y + x * x;
+    cache->tolerance = z * z + xy;
+    return cache->tolerance;
+}
+
+/* thiscall (shape); ret 4; the result on the x87 stack (its one caller drops it). The frame lies below a
+ * 16-byte boundary, the box in it. */
+void matrix_glue_placement_cache_set_tolerance(void)
+{
+    const uint32_t entry = g_esp, shape = guest_arg(0), frame = (entry - 4u) & ~0xFu;
+    g_esp = frame - 0x30u;
+    const float tolerance = placement_cache_set_tolerance(GUEST(PlacementCache, g_ecx), shape, frame - 0x20u);
+    g_esp = entry;
+    guest_push_st0(tolerance);
+    guest_return(4);
+}
+
+/* one float: the bounds method of every shape class writes the box it is given and nothing else */
+int matrix_writes_placement_cache_set_tolerance(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacementCache, tolerance), sizeof(float));
+}
+
+/* 0x000C1400 (from 0x000BA240): construct the cache for a body: placements no body can have (every number the
+ * largest float), no turn, and the four radii 0.01, 0.005, 0.1 and 0.2. */
+extern __thread uint32_t g_fs_base;
+#include <float.h>
+#define PLACEMENT_CACHE_VTABLE       0x00231C58u
+#define PLACEMENT_CACHE_HANDLER_VA   0x001AB828u
+#define PLACEMENT_CACHE_TOLERANCE_VA 0x000C1330u      /* thiscall (shape), a float in ST0 */
+typedef struct { uint32_t vtable; uint16_t bytes, uses; } PlacementCacheHead;
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t shape; } PlacementCacheBody;     /* +0x0C */
+_Static_assert(sizeof(PlacementCache) == 0x60, "PlacementCache size");
+_Static_assert(offsetof(PlacementCacheHead, uses) == 6, "PlacementCacheHead layout");
+_Static_assert(offsetof(PlacementCacheBody, shape) == 0x0C, "PlacementCacheBody layout");
+
+static void placement_cache_construct(uint32_t self, const PlacementCacheBody *body)
+{
+    static const Quat k_no_turn = { 0.0f, 0.0f, 0.0f, 1.0f }, k_nowhere = { FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX };
+    PlacementCacheHead *head = GUEST(PlacementCacheHead, self);
+    PlacementCache *cache = GUEST(PlacementCache, self);
+    head->uses = 1;
+    head->vtable = PLACEMENT_CACHE_VTABLE;
+    cache->radius[0] = 0.01f;
+    cache->radius[1] = 0.005f;
+    cache->radius[2] = 0.1f;
+    cache->radius[3] = 0.2f;
+    cache->cached[0] = cache->cached[2] = k_nowhere;
+    cache->cached[1] = cache->cached[3] = k_no_turn;
+    guest_thiscall(PLACEMENT_CACHE_TOLERANCE_VA, self, 1, &body->shape);
+    (void)guest_pop_st0();
+}
+
+/* thiscall (body); ret 4; eax = the object. The frame lies below a 16-byte boundary: an exception record, four
+ * words of its own, one saved register. */
+void matrix_glue_placement_cache_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, body = guest_arg(0), chain = GUEST_U32(g_fs_base);
+    const uint32_t frame = (entry - 4u) & ~0xFu;
+    GUEST_U32(frame - 0x04u) = 0;
+    GUEST_U32(frame - 0x08u) = PLACEMENT_CACHE_HANDLER_VA;
+    GUEST_U32(frame - 0x0Cu) = chain;
+    GUEST_U32(frame - 0x14u) = self;
+    GUEST_U32(g_fs_base) = frame - 0x0Cu;
+    g_esp = frame - 0x20u;
+    placement_cache_construct(self, GUEST(const PlacementCacheBody, body));
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+int matrix_writes_placement_cache_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(PlacementCache));
+}
 
 /* 0x000C1000: advance a body by one step of dt seconds.
  *   the carried position (+0x70) is kept as the previous one, then moves by
@@ -2132,6 +2325,106 @@ void matrix_glue_solid_properties_block_reset(void)
 int matrix_writes_solid_properties_block_reset(GuestRange *out, int max)
 {
     return add_write_range(out, max, 0, g_ecx, sizeof(SolidPropertiesBlock));
+}
+
+/* 0x000C8E20 (from 0x000C9810 and 0x000CAA20): the mass properties of a body made of several solids, each
+ * with its own placement: the masses and volumes summed, the centre of mass, and the inertia about that
+ * centre, for which each solid's is turned into the body's frame and moved by the parallel-axis rule.
+ * Returns whether it failed: no solids, or no mass (the output is then not written). */
+#define POINT_PLACE_VA        0x000B8B30u    /* thiscall (matrix, point) */
+#define MAT3_CHANGE_FRAME_VA  0x000C8380u    /* thiscall (matrix) */
+#define INERTIA_ADD_POINT_VA  0x000C85E0u    /* cdecl (point, mass, rows) */
+#define INERTIA_ROWS_ADD_VA   0x000C81D0u    /* thiscall (rows) */
+enum { SOLIDS_NO_MASS = 1 };
+typedef struct { uint32_t part; int32_t count; } SolidPartList;                       /* SolidPropertiesBlock[] */
+typedef struct {
+    Quat  centre;                /* +0x00  a solid's centre of mass in the body's frame */
+    float unknown_0x10[4];
+    float inertia[3][4];         /* +0x20 */
+} SolidPartWork;
+_Static_assert(offsetof(SolidPartWork, inertia) == 0x20, "SolidPartWork layout");
+_Static_assert(sizeof(SolidPartWork) == 0x50, "SolidPartWork layout");
+
+/* the solid's centre of mass, placed; the solid's address is taken from the list anew each time */
+static const SolidPropertiesBlock *solid_centre_place(const SolidPartList *list, int32_t i, uint32_t work_va)
+{
+    const uint32_t part = list->part + (uint32_t)i * (uint32_t)sizeof(SolidPropertiesBlock);
+    const uint32_t args[2] = { part + (uint32_t)offsetof(SolidPropertiesBlock, second_inertia),
+                               part + (uint32_t)offsetof(SolidPropertiesBlock, solid.centre_of_mass) };
+    guest_thiscall(POINT_PLACE_VA, work_va + (uint32_t)offsetof(SolidPartWork, centre), 2, args);
+    return &GUEST(const SolidPropertiesBlock, list->part)[i];
+}
+
+/* volume, mass, and the sum of the centres times the masses; the sums are rounded to float each time */
+static void solids_sum(const SolidPartList *list, SolidProperties *sum, uint32_t work_va)
+{
+    const Quat *centre = &GUEST(const SolidPartWork, work_va)->centre;
+    memset(sum, 0, sizeof *sum);
+    for (int32_t i = 0; i < list->count; i++) {
+        const SolidProperties *solid = &solid_centre_place(list, i, work_va)->solid;
+        const float mass = solid->mass;
+        sum->mass = (float)x87_add(sum->mass, mass);
+        sum->volume = (float)x87_add(sum->volume, solid->volume);
+        const float placed[4] = { centre->x, centre->y, centre->z, centre->w };
+        for (int lane = 0; lane < 4; lane++)
+            sum->centre_of_mass[lane] = sum->centre_of_mass[lane] + mass * placed[lane];
+    }
+}
+
+/* one solid's inertia about the whole body's centre of mass, added to the body's */
+static void solid_inertia_add(const SolidPartList *list, int32_t i, const float *whole_centre, uint32_t inertia_va,
+                              uint32_t work_va)
+{
+    SolidPartWork *work = GUEST(SolidPartWork, work_va);
+    const uint32_t rows_va = work_va + (uint32_t)offsetof(SolidPartWork, inertia);
+    const uint32_t part = list->part + (uint32_t)i * (uint32_t)sizeof(SolidPropertiesBlock);
+    const uint32_t frame = part + (uint32_t)offsetof(SolidPropertiesBlock, second_inertia);
+    memcpy(work->inertia, GUEST(const SolidPropertiesBlock, part)->solid.inertia, sizeof work->inertia);
+    guest_thiscall(MAT3_CHANGE_FRAME_VA, rows_va, 1, &frame);
+    const SolidPropertiesBlock *solid = solid_centre_place(list, i, work_va);
+    work->centre.x -= whole_centre[0];
+    work->centre.y -= whole_centre[1];
+    work->centre.z -= whole_centre[2];
+    work->centre.w -= whole_centre[3];
+    uint32_t mass_bits;
+    memcpy(&mass_bits, &solid->solid.mass, sizeof mass_bits);
+    const uint32_t point[3] = { work_va + (uint32_t)offsetof(SolidPartWork, centre), mass_bits, rows_va };
+    guest_thiscall(INERTIA_ADD_POINT_VA, 0, 3, point);
+    guest_thiscall(INERTIA_ROWS_ADD_VA, inertia_va, 1, &rows_va);
+}
+
+static uint32_t solids_combine(const SolidPartList *list, uint32_t out_va, uint32_t work_va)
+{
+    SolidProperties *out = GUEST(SolidProperties, out_va);
+    SolidProperties sum;
+    solids_sum(list, &sum, work_va);
+    if (list->count <= 0 || sum.mass <= 0.0f)
+        return SOLIDS_NO_MASS;
+    const float per_mass = (float)x87_div(1.0, sum.mass);
+    out->mass = sum.mass;
+    out->volume = sum.volume;
+    for (int lane = 0; lane < 4; lane++)
+        out->centre_of_mass[lane] = sum.centre_of_mass[lane] = per_mass * sum.centre_of_mass[lane];
+    memset(out->inertia, 0, sizeof out->inertia);
+    for (int32_t i = 0; i < list->count; i++)
+        solid_inertia_add(list, i, sum.centre_of_mass, out_va + (uint32_t)offsetof(SolidProperties, inertia), work_va);
+    return 0;
+}
+
+/* cdecl (list, out); plain ret; the frame lies below a 16-byte boundary, the work area in it */
+void matrix_glue_solids_combine(void)
+{
+    const uint32_t entry = g_esp, list = guest_arg(0), out = guest_arg(1), frame = (entry - 4u) & ~0xFu;
+    g_esp = frame - 0x80u;
+    g_eax = solids_combine(GUEST(const SolidPartList, list), out, frame - 0x50u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the output; the two words in it that are not written are named as well */
+int matrix_writes_solids_combine(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(1), sizeof(SolidProperties));
 }
 
 /* 0x000C2A70: add to the body's accumulator (a vector) the effect of a vector v through its
@@ -4182,3 +4475,106 @@ int matrix_writes_closest_points_of_lines(GuestRange *out, int max)
     n = add_write_range(out, max, n, guest_arg(7), sizeof(Quat));
     return add_write_range(out, max, n, guest_arg(8), sizeof(Quat));
 }
+
+/* 0x000BA340: a body's radius as its motion sees it: half the diagonal of the shape's box, taken with the body at the
+ * origin, plus the distance from the box's middle to the centre of mass. Every length is SSE; the half and the sum
+ * are x87. */
+#define NO_TRANSFORM_VA 0x0024B6B0u
+#define ONE_HALF_VA     0x00225C3Cu
+typedef struct { uint8_t unknown_0x00[0x0C]; float radius; uint8_t unknown_0x10[0x10]; Quat centre_of_mass; } BodyMotion;
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t shape; uint8_t unknown_0x10[0x2C]; uint32_t motion; } ShapedBody;
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t bounds; } ShapeBoundsVtable;  /* (transform, margin, Bounds4 out) */
+_Static_assert(offsetof(BodyMotion, centre_of_mass) == 0x20, "BodyMotion layout");
+_Static_assert(offsetof(ShapedBody, motion) == 0x3C, "ShapedBody layout");
+
+/* the squares are added in this order: x and y, then z */
+static float length_xyz(float x, float y, float z) { return sqrtf(z * z + (y * y + x * x)); }
+
+static void body_radius_update(const ShapedBody *body, uint32_t bounds_va)
+{
+    const uint32_t args[3] = { NO_TRANSFORM_VA, 0, bounds_va };
+    guest_thiscall(GUEST(const ShapeBoundsVtable, GUEST_U32(body->shape))->bounds, body->shape, 3, args);
+
+    const Quat *min = &GUEST(const Bounds4, bounds_va)->min, *max = &GUEST(const Bounds4, bounds_va)->max;
+    BodyMotion *motion = GUEST(BodyMotion, body->motion);
+    const Quat *mass = &motion->centre_of_mass;
+    const float diagonal = length_xyz(max->x - min->x, max->y - min->y, max->z - min->z);
+    const float off_centre = length_xyz(0.5f * (min->x + max->x) - mass->x, 0.5f * (min->y + max->y) - mass->y,
+                                        0.5f * (min->z + max->z) - mass->z);
+    motion->radius = (float)x87_add(x87_mul(diagonal, *GUEST(const float, ONE_HALF_VA)), off_centre);
+}
+
+/* thiscall, no arguments; a frame aligned to 16 whose last 0x20 bytes are the box, with a saved register below it; the
+ * caller reads no result. The shape's own method: objects_writes_decline. */
+void matrix_glue_body_radius_update(void)
+{
+    const uint32_t entry = g_esp, aligned = (entry - 4u) & ~0xFu;
+    g_esp = aligned - 0x40u;
+    body_radius_update(GUEST(const ShapedBody, g_ecx), aligned - 0x20u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000F3630 (slot +0x04 of the vtable 0x00234EA4, before attached_part_place's): load an attached part from
+ * its resource. It is drawn as far as ten times its extra scale from its node: that is its bounding sphere,
+ * round the origin. */
+#define PART_PLACED_LIST_LOAD_VA 0x000E7860u /* thiscall (resource) */
+#define ORIGIN_VEC3_VA           0x00278BECu /* a vector set at start */
+#define PART_REACH_VA            0x002269F0u /* 10.0f */
+
+typedef struct {
+    uint8_t  unknown_0x00[0xB4];
+    float    extra_scale;        /* +0xB4 */
+    uint32_t offset[3];          /* +0xB8 */
+    uint32_t rotation[4];        /* +0xC4 */
+    uint32_t scale[3];           /* +0xD4 */
+    uint32_t words[3];           /* +0xE0 */
+} AttachedPartResource;
+_Static_assert(offsetof(AttachedPartResource, words) == 0xE0, "AttachedPartResource layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t bounds;             /* +0x14  AttachedPartBounds * */
+    uint8_t  unknown_0x18[4];
+    uint32_t words[3];           /* +0x1C */
+    uint32_t offset[3];          /* +0x28  and on as AttachedPart */
+    uint32_t rotation[4];        /* +0x34 */
+    uint32_t scale[3];           /* +0x44 */
+    uint8_t  world[0x40];        /* +0x50 */
+    uint32_t extra_scale;        /* +0x90 */
+    uint8_t  loaded;             /* +0x94 */
+} LoadedPart;
+_Static_assert(offsetof(LoadedPart, rotation) == offsetof(AttachedPart, rotation), "LoadedPart layout");
+_Static_assert(offsetof(LoadedPart, extra_scale) == offsetof(AttachedPart, extra_scale), "LoadedPart layout");
+typedef struct { uint8_t unknown_0x00[0x44]; Vec3 centre; float radius; } AttachedPartBounds;
+_Static_assert(offsetof(AttachedPartBounds, radius) == 0x50, "AttachedPartBounds layout");
+
+static void attached_part_load(uint32_t part_va, uint32_t resource_va)
+{
+    LoadedPart *part = GUEST(LoadedPart, part_va);
+    const AttachedPartResource *resource = GUEST(const AttachedPartResource, resource_va);
+
+    guest_thiscall(PART_PLACED_LIST_LOAD_VA, part_va, 1, &resource_va);
+    memcpy(&part->extra_scale, &resource->extra_scale, sizeof part->extra_scale);
+    memcpy(part->words, resource->words, sizeof part->words);
+    memcpy(part->rotation, resource->rotation, sizeof part->rotation);
+    memcpy(part->offset, resource->offset, sizeof part->offset);
+    memcpy(part->scale, resource->scale, sizeof part->scale);
+    part->loaded = 1;
+    AttachedPartBounds *bounds = GUEST(AttachedPartBounds, part->bounds);
+    const float radius = resource->extra_scale * *GUEST(const float, PART_REACH_VA);
+    bounds->centre = *GUEST(const Vec3, ORIGIN_VEC3_VA);
+    bounds->radius = radius;
+}
+
+/* thiscall (resource); ret 4; two saved registers. A class's load slot: its callers (the object maker) read
+ * no result. The placed list allocates: matrix_writes_decline. */
+void matrix_glue_attached_part_load(void)
+{
+    const uint32_t entry = g_esp, resource = guest_arg(0);
+    g_esp = entry - 8u;
+    attached_part_load(g_ecx, resource);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int matrix_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }

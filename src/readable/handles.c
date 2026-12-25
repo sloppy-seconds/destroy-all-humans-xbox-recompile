@@ -1018,6 +1018,528 @@ void handles_glue_held_entries_resolve(void)
     guest_return(0);
 }
 
+/* 0x000F30C0 (vtable 0x00234C88, the class's second, whose part starts 0x1C into the object): the slot of the
+ * animation store that goes by this skin's name is emptied. A skin without one is not looked for (kept: the
+ * slot number is then -1). */
+#define ANIMATION_STORE_VA   0x002745B4u
+#define SKIN_SLOT_FIND_VA    0x000CE640u     /* thiscall (name): the slot, or -1 */
+#define SKIN_SLOT_CLEAR_VA   0x000CE6C0u     /* thiscall (slot): skin_slot_clear, below */
+typedef struct { uint32_t vtable, name; uint8_t unknown_0x08[0x14]; uint32_t second_vtable; } SkinOfTwoParts;
+_Static_assert(offsetof(SkinOfTwoParts, second_vtable) - offsetof(SkinOfTwoParts, name) == 0x18, "SkinOfTwoParts layout");
+
+static void skin_store_slot_clear(const SkinOfTwoParts *skin)
+{
+    const uint32_t name = skin->name;
+    const uint32_t slot = guest_thiscall(SKIN_SLOT_FIND_VA, GUEST_U32(ANIMATION_STORE_VA), 1, &name);
+    guest_thiscall(SKIN_SLOT_CLEAR_VA, GUEST_U32(ANIMATION_STORE_VA), 1, &slot);
+}
+
+/* thiscall on the second part, no arguments; plain ret. The result register holds leftovers. Checked with
+ * DAH_READABLE=trace, as skin_slot_clear is. */
+void handles_glue_skin_store_slot_clear(void)
+{
+    skin_store_slot_clear(GUEST(const SkinOfTwoParts, g_ecx - (uint32_t)offsetof(SkinOfTwoParts, second_vtable)));
+    guest_return(0);
+}
+
+/* 0x000CE6C0 (from 0x000F08B0, 0x000F30B0 and 0x000F71A0): empty one of the animation store's slots, which
+ * goes by a skin: no name, no rest pose, no table of clips. The clips still in the table have the handles
+ * their tracks hold resolved first (0x000CE9A0). */
+#define TRACK_RESOLVE_VA 0x000CE9A0u         /* thiscall () */
+#define SKIN_SLOT_FREE   0xFFFFFFFFu
+enum { SKIN_SLOTS = 256 };
+typedef struct { uint32_t name, clip; } SkinClip;                                     /* SkinClipTracks * */
+typedef struct { int32_t last; SkinClip clip[]; } SkinClipTable;
+typedef struct {
+    uint8_t  unknown_0x0000[0x2C04];
+    uint32_t name[SKIN_SLOTS];       /* +0x2C04 */
+    uint32_t rest_pose[SKIN_SLOTS];  /* +0x3004 */
+    uint32_t clips[SKIN_SLOTS];      /* +0x3404  SkinClipTable *, or 0 */
+} SkinSlots;
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t tracks;             /* +0x0C  (types/animation.h: AnimClip.texture_tracks)   HeldEntryOwner[] */
+    int32_t  track_count;        /* +0x10 */
+} SkinClipTracks;
+_Static_assert(offsetof(SkinSlots, name) == 0x2C04, "SkinSlots layout");
+_Static_assert(offsetof(SkinSlots, rest_pose) == 0x3004, "SkinSlots layout");
+_Static_assert(offsetof(SkinSlots, clips) == 0x3404, "SkinSlots layout");
+_Static_assert(sizeof(HeldEntryOwner) == 0x50, "HeldEntryOwner layout");
+_Static_assert(offsetof(SkinClipTracks, track_count) == 0x10, "SkinClipTracks layout");
+
+static void skin_clip_resolve(const SkinClipTracks *clip)
+{
+    for (int32_t i = 0; i < clip->track_count; i++)
+        guest_thiscall(TRACK_RESOLVE_VA, clip->tracks + (uint32_t)i * (uint32_t)sizeof(HeldEntryOwner), 0, NULL);
+}
+
+static void skin_slot_clear(SkinSlots *slots, uint32_t index)
+{
+    slots->name[index] = SKIN_SLOT_FREE;
+    slots->rest_pose[index] = 0;
+    if (!slots->clips[index])
+        return;
+    for (int32_t i = 0; i <= GUEST(const SkinClipTable, slots->clips[index])->last; i++) {
+        const SkinClip *entry = &GUEST(const SkinClipTable, slots->clips[index])->clip[i];
+        if (entry->name)
+            skin_clip_resolve(GUEST(const SkinClipTracks, entry->clip));
+    }
+    slots->clips[index] = 0;
+}
+
+/* thiscall (index); ret 4; a local and four saved registers; no caller reads a result. Checked with
+ * DAH_READABLE=trace, as held_entries_resolve is. */
+void handles_glue_skin_slot_clear(void)
+{
+    const uint32_t entry = g_esp, index = guest_arg(0);
+    g_esp = entry - 0x14u;
+    skin_slot_clear(GUEST(SkinSlots, g_ecx), index);
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* Several handles may reach their last use in one call, and one that owns a buffer or a stream gives it
  * back: checked with DAH_READABLE=trace. */
 int handles_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x000E5B50 (slot +0x04 of the vtable 0x002347A0): a copy of a render state's record, with a state of
+ * its own: a new record made from this one, or 0 with no memory. */
+#define RECORD_COPY_CONSTRUCT_VA 0x000E5B70u /* thiscall (from: a record) */
+#define RECORD_DESTROY_VA        0x000E60E0u /* thiscall () */
+int memory_alloc_run_writes(GuestRange *out, int max, int n, const uint32_t *bytes, int count, uint32_t *made);  /* memory.c */
+int memory_free_two_writes(GuestRange *out, int max, int n, uint32_t first, uint32_t second);
+
+static uint32_t state_record_clone(uint32_t record_va)
+{
+    const uint32_t bytes = sizeof(StateRecord);
+    const uint32_t copy = guest_thiscall(STATE_ALLOCATE_VA, 0, 1, &bytes);
+    return copy ? guest_thiscall(RECORD_COPY_CONSTRUCT_VA, copy, 1, &record_va) : 0;
+}
+
+/* thiscall; plain ret; one saved register; the result is the new record */
+void handles_glue_state_record_clone(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = state_record_clone(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the new record and its state, and a use more of each of the state's handles */
+int handles_writes_state_record_clone(GuestRange *out, int max)
+{
+    static const uint32_t bytes[2] = { sizeof(StateRecord), sizeof(OwnedState) };
+    const SharedState *state = GUEST(const SharedState, GUEST(const StateRecord, g_ecx)->state);
+    uint32_t made[2];
+    int n = memory_alloc_run_writes(out, max, 0, bytes, 2, made);
+    for (int i = 0; i < STATE_HANDLES && n >= 0; i++)
+        n = handles_add_use_ranges(out, max, n, (int16_t)state->handles[i]);
+    return n;
+}
+
+/* 0x000E5BE0: the deleting destructor of such records: destroy it (0x000E60E0), then free it if asked.
+ * Returns the record. */
+static uint32_t state_record_delete(uint32_t record_va, uint32_t flags)
+{
+    guest_thiscall(RECORD_DESTROY_VA, record_va, 0, NULL);
+    if (flags & 1u)
+        guest_thiscall(HANDLE_FREE_VA, 0, 1, &record_va);
+    return record_va;
+}
+
+/* thiscall (flags: a byte); ret 4; one saved register */
+void handles_glue_state_record_delete(void)
+{
+    const uint32_t entry = g_esp, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = state_record_delete(g_ecx, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* As handles_writes_state_record_destroy, with the record's own free after the state's. */
+int handles_writes_state_record_delete(GuestRange *out, int max)
+{
+    const StateRecord *record = GUEST(const StateRecord, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
+    n = add_write_range(out, max, n, record->state + (uint32_t)offsetof(SharedState, handles),
+                        STATE_HANDLES * (uint32_t)sizeof(int32_t));
+    n = state_handles_release_ranges(out, max, n, GUEST(const SharedState, record->state));
+    if (n < 0)
+        return -1;
+    return memory_free_two_writes(out, max, n, record->owned ? record->state : 0, guest_arg(0) & 1u ? g_ecx : 0);
+}
+
+/* 0x000E65D0: the texture a handle names is about to be drawn: one whose data is not in memory is asked for,
+ * with the handle's entry waiting for it, at an importance. Reserved handles name none. */
+#define TEXTURE_DATA_ASK_VA        0x0019FDA0u   /* thiscall on the resource handle: (who waits) */
+#define TEXTURE_DATA_IMPORTANCE_VA 0x0019FE30u   /* thiscall on the resource handle: (importance) */
+
+/* An entry from the word before it, a class word: as such it is told when the data has come. The entries are
+ * 20 bytes apart: that word is the last one of the entry before. */
+typedef struct { uint32_t vtable, use_count, object, owner, data; } WaitingEntry;     /* data: the ResourceHandle */
+_Static_assert(sizeof(WaitingEntry) == sizeof(HandleEntry), "WaitingEntry layout");
+_Static_assert(offsetof(WaitingEntry, data) == 0x10, "WaitingEntry layout");
+#define WAITING_ENTRIES_VA         (HANDLE_TABLE_VA - (uint32_t)offsetof(WaitingEntry, use_count))
+
+static void texture_data_ask(int16_t handle, uint32_t importance)
+{
+    if (handle_is_reserved(handle) || handle_object(handle)->field_0x1C)
+        return;
+    const uint32_t waiter = WAITING_ENTRIES_VA + (uint32_t)handle * (uint32_t)sizeof(WaitingEntry);
+    const WaitingEntry *entry = GUEST(const WaitingEntry, waiter);
+    guest_thiscall(TEXTURE_DATA_ASK_VA, entry->data, 1, &waiter);
+    guest_thiscall(TEXTURE_DATA_IMPORTANCE_VA, entry->data, 1, &importance);
+}
+
+/* registers: cx = the handle, edx = the importance; plain ret; two saved registers; the four callers read no
+ * result. The asking queues reads and may tell the entry: handles_writes_decline. */
+void handles_glue_texture_data_ask(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    texture_data_ask((int16_t)g_ecx, g_edx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000E64F0: make the header the graphics library wants for a texture whose data is loaded: a cube's, or a
+ * flat one's by its size. Returns the header; a failed allocation is not tested for (kept). */
+#define TEXTURE_FORMATS_VA      0x00251A48u  /* D3DFORMAT[], by the texture's own format number */
+#define TEXTURE_HEADER_VA       0x001EB3E5u  /* XGSetTextureHeader, nine arguments */
+#define CUBE_TEXTURE_HEADER_VA  0x001EB40Fu  /* the same for a cube, eight arguments */
+#define TEXTURE_REGISTER_VA     0x001DD4C0u  /* (header, data): D3DResource_Register */
+#define TEXTURE_ALLOCATE_VA     0x0006B6F0u  /* (bytes) */
+typedef struct {
+    uint32_t format;             /* +0x00  its place in the table */
+    uint32_t levels;             /* +0x04  mipmaps */
+    uint32_t width, height;      /* +0x08 */
+    uint32_t kind;               /* +0x10  as HandleObject */
+    uint8_t  unknown_0x14[8];
+    uint32_t data;               /* +0x1C */
+    uint8_t  is_cube;            /* +0x20 */
+} TextureSource;
+_Static_assert(offsetof(TextureSource, kind) == offsetof(HandleObject, kind), "TextureSource layout");
+_Static_assert(offsetof(TextureSource, data) == offsetof(HandleObject, field_0x1C), "TextureSource layout");
+_Static_assert(offsetof(TextureSource, is_cube) == 0x20, "TextureSource layout");
+typedef struct { uint32_t common, data, lock, format, size; } TextureHeader;
+
+/* The linear formats, whose last argument (the pitch) is 0; the others are handed 1, which means nothing. */
+static bool texture_format_is_linear(uint32_t format)
+{
+    return format == 0x12 || format == 0x1D || format == 0x10 || format == 0x11 || format == 0x13 || format == 0x20;
+}
+
+static uint32_t texture_header_make(const TextureSource *texture)
+{
+    const uint32_t format = GUEST(const uint32_t, TEXTURE_FORMATS_VA)[texture->format], bytes = (uint32_t)sizeof(TextureHeader);
+    const uint32_t header = guest_thiscall(TEXTURE_ALLOCATE_VA, 0, 1, &bytes);
+
+    memset(GUEST(TextureHeader, header), 0, sizeof(TextureHeader));
+    if (texture->is_cube) {
+        const uint32_t args[8] = { texture->width, texture->levels, 0, format, 0, header, 0, 1 };
+        guest_thiscall(CUBE_TEXTURE_HEADER_VA, 0, 8, args);
+    } else {
+        const uint32_t args[9] = { texture->width, texture->height, texture->levels, 0, format, 0, header, 0,
+                                   texture_format_is_linear(format) ? 0u : 1u };
+        guest_thiscall(TEXTURE_HEADER_VA, 0, 9, args);
+    }
+    const uint32_t args[2] = { header, texture->data };
+    guest_thiscall(TEXTURE_REGISTER_VA, 0, 2, args);
+    return header;
+}
+
+/* thiscall, plain ret; three saved registers; eax = the header */
+void handles_glue_texture_header_make(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    g_eax = texture_header_make(GUEST(const TextureSource, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the header, a new block */
+int handles_writes_texture_header_make(GuestRange *out, int max)
+{
+    const uint32_t bytes = (uint32_t)sizeof(TextureHeader);
+    uint32_t made;
+    return memory_alloc_run_writes(out, max, 0, &bytes, 1, &made);
+}
+
+
+/* ---- textures: made as their data arrive, and asked for by the things that draw ---- */
+
+#define TEXTURE_MAKE_VA            0x000E64F0u   /* thiscall on the texture () -> what Direct3D draws with */
+#define HANDLE_RESOURCE_SYSTEM_VA  0x000DAAF0u   /* () -> the resource manager */
+#define TEXTURE_DATA_TYPE          0x3BE99284u   /* type CRC; the word is not known */
+
+/* 0x000E6770 (the only slot of the vtable 0x002347D4): a texture's data have come: note where they are and make
+ * the texture. The waiter that is told is a handle's entry itself, seen from the word before it, which has
+ * the vtable (the last word of the entry before). */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t name, data; } HandleTexture;       /* +0x18, +0x1C */
+typedef struct {
+    uint32_t vtable, use_count;
+    uint32_t texture;            /* +0x08  HandleTexture * (HandleEntry.object) */
+    uint32_t made;               /* +0x0C  (HandleEntry.owner) */
+} TextureWaiter;
+_Static_assert(offsetof(HandleTexture, data) == offsetof(HandleObject, field_0x1C), "HandleTexture layout");
+_Static_assert(offsetof(TextureWaiter, made) == 0x0C, "TextureWaiter layout");
+
+static void texture_data_ready(TextureWaiter *waiter, uint32_t data)
+{
+    GUEST(HandleTexture, waiter->texture)->data = data;
+    waiter->made = guest_thiscall(TEXTURE_MAKE_VA, waiter->texture, 0, NULL);
+}
+
+/* thiscall (data); ret 4; one saved register; whoever tells a waiter reads no result (resource_touch). Direct3D
+ * writes the new texture: handles_writes_decline. */
+void handles_glue_texture_data_ready(void)
+{
+    const uint32_t entry = g_esp, data = guest_arg(0);
+    g_esp = entry - 4u;
+    texture_data_ready(GUEST(TextureWaiter, g_ecx), data);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000E6790: a handle for a texture: the next free entry of the handle table. When the texture's data are in
+ * memory it is made at once; otherwise the entry keeps the resource handle to ask for them with. Returns the
+ * index, or -1 when no entry is free. */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t find;               /* +0x10  (name, type) -> the data, or 0 */
+    uint32_t unknown_0x14;
+    uint32_t find_handle;        /* +0x18  (name, type) */
+} TextureDataFinder;
+_Static_assert(offsetof(TextureDataFinder, find_handle) == 0x18, "TextureDataFinder layout");
+
+static uint32_t texture_data_find(const HandleTexture *texture, bool handle, uint32_t *manager)
+{
+    const uint32_t wanted[2] = { texture->name, TEXTURE_DATA_TYPE };
+    *manager = guest_call(HANDLE_RESOURCE_SYSTEM_VA, 0, 0, 0, NULL);
+    const TextureDataFinder *finder = GUEST(const TextureDataFinder, GUEST_U32(*manager));
+    return guest_thiscall(handle ? finder->find_handle : finder->find, *manager, 2, wanted);
+}
+
+/* *last: what the last routine called answered */
+static int16_t texture_handle_alloc(uint32_t texture_va, uint32_t *last)
+{
+    uint32_t *free_count = GUEST(uint32_t, HANDLE_FREE_COUNT_VA), manager;
+    HandleTexture *texture = GUEST(HandleTexture, texture_va);
+
+    *last = 0;
+    if (!*free_count)
+        return -1;
+    const uint32_t left = *free_count - 1u;
+    const int16_t index = GUEST(const int16_t, HANDLE_FREE_STACK_VA)[left];
+    HandleEntry *e = &GUEST(HandleEntry, HANDLE_TABLE_VA)[index];
+    *free_count = left;
+    e->object = texture_va;
+    texture->data = texture_data_find(texture, false, &manager);
+    if (texture->data) {
+        *last = e->owner = guest_thiscall(TEXTURE_MAKE_VA, texture_va, 0, NULL);
+        e->field_0x0C = 0;
+    } else {
+        *last = e->field_0x0C = texture_data_find(texture, true, &manager);
+    }
+    e->use_count = 0;
+    return index;
+}
+
+/* registers (texture in ecx); plain ret; three saved registers. The answer is in ax, over the last result.
+ * handles_writes_decline, as above. */
+void handles_glue_texture_handle_alloc(void)
+{
+    const uint32_t entry = g_esp;
+    uint32_t last;
+    g_esp = entry - 12u;
+    const int16_t index = texture_handle_alloc(g_ecx, &last);
+    g_esp = entry;
+    g_eax = (last & 0xFFFF0000u) | (uint16_t)index;
+    guest_return(0);
+}
+
+/* The next four have the textures of what they are about read from the disc, the sooner the higher the number
+ * given: 0x000E65D0 asks for one handle's, if it is not there yet. */
+#define HANDLE_ASK_VA              0x000E65D0u   /* registers: handle, priority */
+#define RESOURCE_ASK_DATA_VA       0x0019FDA0u   /* thiscall on a resource handle (waiter) -> its data, or 0 */
+#define RESOURCE_SET_PRIORITY_VA   0x0019FE30u   /* thiscall on a resource handle (priority) */
+
+/* 0x000E6A90: the four of an owner. */
+static void owner_textures_ask(uint32_t owner_va, uint32_t priority)
+{
+    const HandleOwner *owner = GUEST(const HandleOwner, owner_va);
+
+    for (int i = 0; i < OWNER_HANDLES; i++)
+        guest_call(HANDLE_ASK_VA, (uint16_t)owner->handle[i][0], priority, 0, NULL);
+}
+
+/* thiscall (priority); ret 4; three saved registers; its caller (0x00104331) reads no result. What is told
+ * that its data are in memory may write anything: handles_writes_decline, as for the next three. */
+void handles_glue_owner_textures_ask(void)
+{
+    const uint32_t entry = g_esp, priority = guest_arg(0);
+    g_esp = entry - 12u;
+    owner_textures_ask(g_ecx, priority);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000F0600 (slot +0x2C, after 0x000F0580, of the vtable 0x002341AC): those of every owner in a list, one step less
+ * urgent. The original keeps the lower number in the argument's slot, when the list is not empty (kept). */
+static void owner_list_textures_ask(const OwnerList *list, uint32_t *priority_slot)
+{
+    if (list->owner_count > 0)
+        *priority_slot -= 1u;
+    for (int32_t i = 0; i < list->owner_count; i++)
+        owner_textures_ask(GUEST(const uint32_t, list->owners)[i], *priority_slot);
+}
+
+/* thiscall (unused, priority); ret 8; four saved registers; no result of its own */
+void handles_glue_owner_list_textures_ask(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    owner_list_textures_ask(GUEST(const OwnerList, g_ecx), GUEST(uint32_t, entry + 8u));
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* A mesh asks for its own vertices first: *data is where they are, or 0 until they come. The part of the object
+ * at +0x1C is what is told then. */
+enum { MESH_AS_WAITER = 0x1C };
+
+static void mesh_data_ask(uint32_t mesh_va, const uint32_t *resource_handle, uint32_t *data, uint32_t priority)
+{
+    const uint32_t waiter = mesh_va + MESH_AS_WAITER;
+
+    *data = guest_thiscall(RESOURCE_ASK_DATA_VA, *resource_handle, 1, &waiter);
+    guest_thiscall(RESOURCE_SET_PRIORITY_VA, *resource_handle, 1, &priority);
+}
+
+/* 0x000E6ED0 (slot +0x2C of the vtable 0x00234854): a patch mesh's own data, then, when they are there, the textures
+ * of all its blocks, one step less urgent. The table of owners is chosen as patch_owners_ready does, and is
+ * kept in the first argument's slot too (kept). */
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t handle, parts; } PatchMeshData;    /* +0x48, +0x4C */
+_Static_assert(offsetof(PatchMeshData, parts) == offsetof(PatchMesh, parts), "PatchMeshData layout");
+
+static void patch_textures_ask(uint32_t mesh_va, uint32_t *source_slot, uint32_t priority)
+{
+    const PatchMesh *mesh = GUEST(const PatchMesh, mesh_va);
+    PatchMeshData *data = GUEST(PatchMeshData, mesh_va);
+
+    mesh_data_ask(mesh_va, &data->handle, &data->parts, priority);
+    if (!mesh->parts)
+        return;
+    *source_slot = patch_owner_table(mesh, GUEST(const OwnerSource, *source_slot));
+    for (int32_t p = 0; p < mesh->part_count; p++) {
+        const PatchBlock *block = GUEST(const PatchBlock, GUEST(const PatchPart, mesh->parts)[p].blocks);
+        for (int32_t b = 0; b < GUEST(const PatchPart, mesh->parts)[p].block_count; b++, block++)
+            owner_textures_ask(GUEST(const uint32_t, *source_slot)[block->owner_index], priority - 1u);
+    }
+}
+
+/* thiscall (source by pointer, priority); ret 8; three locals and four saved registers; no result of its own */
+void handles_glue_patch_textures_ask(void)
+{
+    const uint32_t entry = g_esp, priority = guest_arg(1);
+    g_esp = entry - 0x1Cu;
+    patch_textures_ask(g_ecx, GUEST(uint32_t, entry + 4u), priority);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x000F0DD0 (slot +0x2C of the vtable 0x00234220): the same for a skinned mesh. The original keeps the byte offset of
+ * the part in the first argument's slot, once there is a part (kept). */
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t handle, parts; } BlockMeshData;    /* +0x20, +0x24 */
+_Static_assert(offsetof(BlockMeshData, parts) == offsetof(BlockMesh, parts), "BlockMeshData layout");
+
+static void mesh_textures_ask(uint32_t mesh_va, uint32_t *skin_ref_slot, uint32_t priority)
+{
+    const BlockMesh *mesh = GUEST(const BlockMesh, mesh_va);
+    BlockMeshData *data = GUEST(BlockMeshData, mesh_va);
+
+    mesh_data_ask(mesh_va, &data->handle, &data->parts, priority);
+    if (!mesh->parts)
+        return;
+    const MeshSkin *skin = GUEST(const MeshSkin, GUEST_U32(*skin_ref_slot));
+    if (mesh->part_count > 0)
+        *skin_ref_slot = 0;
+    for (int32_t p = 0; p < mesh->part_count; p++) {
+        const MeshPart *part = &GUEST(const MeshPart, mesh->parts)[p];
+        const MeshBlock *block = GUEST(const MeshBlock, part->blocks);
+        for (int32_t b = 0; b < part->block_count; b++, block++)
+            owner_textures_ask(GUEST(const uint32_t, skin->owners)[block->owner_index], priority - 1u);
+        *skin_ref_slot += (uint32_t)sizeof(MeshPart);
+    }
+}
+
+/* thiscall (skin pointer by pointer, priority); ret 8; four locals and four saved registers; no result of its own */
+void handles_glue_mesh_textures_ask(void)
+{
+    const uint32_t entry = g_esp, priority = guest_arg(1);
+    g_esp = entry - 0x20u;
+    mesh_textures_ask(g_ecx, GUEST(uint32_t, entry + 4u), priority);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* ---- models let go: their names leave the table of what has arrived (*0x00250EC4) and the animation store ---- */
+
+#define MODEL_NAMES_VA         0x00250EC4u   /* -> the table */
+#define MODEL_NAME_REMOVE_VA   0x000E3200u   /* thiscall on the table (name) */
+#define NO_SKIN_SLOT           0xFFFFFFFFu
+typedef struct { uint32_t vtable, name; } NamedModel;                                     /* +0x04 */
+
+static void model_name_remove(const NamedModel *model)
+{
+    const uint32_t name = model->name;
+    guest_thiscall(MODEL_NAME_REMOVE_VA, GUEST_U32(MODEL_NAMES_VA), 1, &name);
+}
+
+/* The slot is looked for twice (kept). */
+static void model_store_slot_clear(const NamedModel *model)
+{
+    const uint32_t name = model->name;
+    if (guest_thiscall(SKIN_SLOT_FIND_VA, GUEST_U32(ANIMATION_STORE_VA), 1, &name) == NO_SKIN_SLOT)
+        return;
+    const uint32_t name_again = model->name;
+    const uint32_t slot = guest_thiscall(SKIN_SLOT_FIND_VA, GUEST_U32(ANIMATION_STORE_VA), 1, &name_again);
+    guest_thiscall(SKIN_SLOT_CLEAR_VA, GUEST_U32(ANIMATION_STORE_VA), 1, &slot);
+}
+
+/* 0x000F08B0 (slot +0x08 of the vtable 0x00234C8C: before it is deleted; also called by 0x000F0C80) */
+static void skinned_model_forget(const NamedModel *model)
+{
+    model_store_slot_clear(model);
+    model_name_remove(model);
+}
+
+/* 0x000F7180 (the same slot of the vtable 0x00234CBC): the other way round */
+static void boned_model_forget(const NamedModel *model)
+{
+    model_name_remove(model);
+    model_store_slot_clear(model);
+}
+
+/* both: thiscall, no arguments; plain ret; one saved register; no caller reads a result. Checked with
+ * DAH_READABLE=trace, as skin_slot_clear is. */
+void handles_glue_skinned_model_forget(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    skinned_model_forget(GUEST(const NamedModel, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+void handles_glue_boned_model_forget(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    boned_model_forget(GUEST(const NamedModel, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}

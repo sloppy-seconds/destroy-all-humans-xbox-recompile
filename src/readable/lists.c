@@ -15,6 +15,7 @@
 #include <string.h>
 #include "types/lists.h"
 #include "types/heap.h"
+#include "types/resources.h"
 
 /* 0x000FDB40: append a 20-byte value. The node comes off the free list
  * unchecked (an empty free list faults in the original too). Both counters
@@ -4049,6 +4050,144 @@ int lists_writes_node_cells_place(GuestRange *out, int max)
     return cell_map_place_ranges(out, max, n, map, size, node->span.first, &r);
 }
 
+/* 0x000E53A0: prepare a scene's two maps of cells (+0x44, +0x48) for a list of nodes. The sphere around everything
+ * is worked out first: each node with a thing on it adds the thing's sphere, moved by the node's matrix M:
+ *     centre = v M,   radius = |first row of M| r
+ * Then both maps get ceil(2 R / 30) cells each way from (x - R, y - R) on: one with cells of 30 for 20000
+ * entries, one with cells of 70 for 2000 (the same number of cells, kept). At last every node is put in. */
+#define SCENE_SQRT_VA           0x000D4160u  /* (float), result on the x87 */
+#define SCENE_POINT_MOVE_VA     0x000D68C0u  /* registers: out, v; (matrix) */
+#define SCENE_SPHERE_GROW_VA    0x000D7330u  /* thiscall (sphere): sphere_grow */
+#define SCENE_NODE_PLACE_VA     0x000E2AB0u  /* thiscall (): node_cells_place */
+#define CELL_MAP_CONSTRUCT_VA   0x000F2B20u  /* thiscall (entries, across, down, cell size, origin); not readable yet */
+#define SCENE_CELLS_ALLOCATE_VA 0x0006B6F0u  /* (bytes) */
+#define SCENE_FLOAT_2_VA        0x00226194u
+#define SCENE_CELLS_PER_UNIT_VA 0x0023476Cu  /* 1 / 30 */
+enum { CELL_MAP_BYTES = 0x4C, DRAWN_CELL_ENTRIES = 20000, LAMP_CELL_ENTRIES = 2000 };
+typedef struct { int32_t count; uint32_t unknown_0x04; uint32_t nodes; } SceneNodeList;  /* +0x08  PlacedNode ** */
+typedef struct {
+    uint8_t  unknown_0x00[0x44];
+    uint32_t drawn_cells, lamp_cells;                                         /* +0x44 */
+    PlacedSphere sphere;         /* +0x4C */
+} BoundedScene;
+_Static_assert(offsetof(BoundedScene, sphere) == 0x4C, "BoundedScene layout");
+typedef struct { uint8_t unknown_0x00[4]; float origin[2]; PlacedSphere moved, copy; } SceneBoundsFrame;  /* locals */
+_Static_assert(sizeof(SceneBoundsFrame) == 0x2C, "SceneBoundsFrame size");
+
+static uint32_t scene_float_bits(float value) { uint32_t bits; memcpy(&bits, &value, sizeof bits); return bits; }
+
+/* the thing's sphere in the scene, into the frame, twice (the second is handed on) */
+static void scene_node_sphere(const PlacedNode *node, uint32_t node_va, uint32_t frame_va)
+{
+    SceneBoundsFrame *f = GUEST(SceneBoundsFrame, frame_va);
+    const float x = node->world[0][0], y = node->world[0][1], z = node->world[0][2];
+    const uint32_t square = scene_float_bits(x * x + y * y + z * z), matrix = node_va + (uint32_t)offsetof(PlacedNode, world);
+    const uint32_t sphere_va = GUEST(const PlacedThing, node->thing)->bounds + (uint32_t)offsetof(PlacedBounds, sphere);
+
+    guest_thiscall(SCENE_SQRT_VA, 0, 1, &square);
+    f->moved.radius = (float)x87_mul(guest_pop_st0(), (double)GUEST(const PlacedSphere, sphere_va)->radius);
+    guest_call(SCENE_POINT_MOVE_VA, frame_va + (uint32_t)offsetof(SceneBoundsFrame, moved), sphere_va, 1, &matrix);
+    f->copy = f->moved;
+}
+
+static void scene_bounds_work_out(uint32_t scene_va, const SceneNodeList *list, uint32_t frame_va)
+{
+    const uint32_t copy_va = frame_va + (uint32_t)offsetof(SceneBoundsFrame, copy);
+    bool first = true;
+
+    for (int32_t i = 0; i < list->count; i++) {
+        const uint32_t node_va = GUEST(const uint32_t, list->nodes)[i];
+        const PlacedNode *node = GUEST(const PlacedNode, node_va);
+        if (!node->thing)
+            continue;
+        scene_node_sphere(node, node_va, frame_va);
+        if (first)
+            GUEST(BoundedScene, scene_va)->sphere = GUEST(const SceneBoundsFrame, frame_va)->moved;
+        else
+            guest_thiscall(SCENE_SPHERE_GROW_VA, scene_va + (uint32_t)offsetof(BoundedScene, sphere), 1, &copy_va);
+        first = false;
+    }
+}
+
+static uint32_t scene_cells_across(float radius)
+{
+    const uint32_t cells = scene_float_bits(radius * *GUEST(const float, SCENE_FLOAT_2_VA) * *GUEST(const float, SCENE_CELLS_PER_UNIT_VA));
+    guest_thiscall(CELL_CEIL_VA, 0, 1, &cells);
+    return guest_thiscall(CELL_TO_INTEGER_VA, 0, 0, NULL);       /* takes the ceiling where it is, on the x87 */
+}
+
+static uint32_t scene_cell_map_make(uint32_t entries, uint32_t across, uint32_t down, float cell, uint32_t origin_va)
+{
+    const uint32_t bytes = CELL_MAP_BYTES, how[5] = { entries, across, down, scene_float_bits(cell), origin_va };
+    const uint32_t map = guest_thiscall(SCENE_CELLS_ALLOCATE_VA, 0, 1, &bytes);
+    return map ? guest_thiscall(CELL_MAP_CONSTRUCT_VA, map, 5, how) : 0;
+}
+
+static void scene_cells_prepare(uint32_t scene_va, const SceneNodeList *list, uint32_t frame_va)
+{
+    BoundedScene *scene = GUEST(BoundedScene, scene_va);
+    float *origin = GUEST(SceneBoundsFrame, frame_va)->origin;
+    const uint32_t origin_va = frame_va + (uint32_t)offsetof(SceneBoundsFrame, origin);
+
+    scene_bounds_work_out(scene_va, list, frame_va);
+    const uint32_t across = scene_cells_across(scene->sphere.radius), down = scene_cells_across(scene->sphere.radius);
+    origin[0] = scene->sphere.x - scene->sphere.radius;
+    origin[1] = scene->sphere.y - scene->sphere.radius;
+    scene->drawn_cells = scene_cell_map_make(DRAWN_CELL_ENTRIES, across, down, 30.0f, origin_va);
+    scene->lamp_cells = scene_cell_map_make(LAMP_CELL_ENTRIES, across, down, 70.0f, origin_va);
+    for (int32_t i = 0; i < list->count; i++)
+        guest_thiscall(SCENE_NODE_PLACE_VA, GUEST(const uint32_t, list->nodes)[i], 0, NULL);
+}
+
+/* thiscall (list); ret 4; 0x2C bytes of locals and four saved registers; the one caller reads no result. The two
+ * maps are 240 KB and more: lod_writes_decline. */
+void lists_glue_scene_cells_prepare(void)
+{
+    const uint32_t entry = g_esp, list = guest_arg(0);
+    g_esp = entry - 0x3Cu;
+    scene_cells_prepare(g_ecx, GUEST(const SceneNodeList, list), entry - (uint32_t)sizeof(SceneBoundsFrame));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000FA240: the scene node at a path of names with dots between them, from the node at the owner's +0xC0 down.
+ * 0x000FA1B0 finds each under the one before it, and makes it when it is not there. The path is cut to
+ * 255 characters. */
+#define PATH_COPY_VA        0x000D52A0u      /* registers: to, from; (bytes) */
+#define PATH_FIND_CHAR_VA   0x000D52F0u      /* registers: text, character (low byte) -> where, or 0 */
+#define CHILD_NODE_GET_VA   0x000FA1B0u      /* thiscall (parent, name); not readable yet */
+enum { NODE_PATH_BYTES = 0x100 };
+typedef struct { uint8_t unknown_0x00[0xC0]; uint32_t root[1]; } NodePathOwner;                       /* +0xC0 */
+_Static_assert(offsetof(NodePathOwner, root) == 0xC0, "NodePathOwner layout");
+
+static uint32_t scene_node_at_path(uint32_t owner_va, uint32_t path_va, uint32_t buffer_va)
+{
+    const uint32_t bytes = NODE_PATH_BYTES;
+    uint32_t node = owner_va + (uint32_t)offsetof(NodePathOwner, root), name = buffer_va, dot;
+
+    guest_call(PATH_COPY_VA, buffer_va, path_va, 1, &bytes);
+    do {
+        dot = guest_call(PATH_FIND_CHAR_VA, name, '.', 0, NULL);
+        if (dot)
+            *GUEST(char, dot) = '\0';
+        const uint32_t child[2] = { node, name };
+        node = guest_thiscall(CHILD_NODE_GET_VA, owner_va, 2, child);
+        name = dot + 1u;
+    } while (dot);
+    return node;
+}
+
+/* thiscall (path); ret 4; the buffer and four saved registers. A node made is allocated and hung on its parent:
+ * lod_writes_decline. */
+void lists_glue_scene_node_at_path(void)
+{
+    const uint32_t entry = g_esp, path = guest_arg(0);
+    g_esp = entry - 0x110u;
+    g_eax = scene_node_at_path(g_ecx, path, entry - NODE_PATH_BYTES);
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* 0x000FDAC0: deliver every message waiting in the global queue, oldest first. Each is taken out of
  * the queue, and its node given back, before the object it is for (its first word) hears it in slot
  * +0x10; what that queues in turn is delivered too. */
@@ -4090,4 +4229,3288 @@ void lists_glue_queue_deliver_all(void)
     queue_deliver_all(entry - 20u);
     g_esp = entry;
     guest_return(0);
+}
+
+/* ---- a list with its own pool of nodes: the ring's head, then a Pool75470 and the count of nodes that are
+ * out of it ---- */
+#define HEAP_CONTEXT_VA    0x000D8110u    /* () -> the allocator in use */
+#define POOL_THREAD_FREE_VA 0x000507B0u   /* thiscall (): pool_thread_free_list */
+typedef struct {
+    uint32_t  next, prev;        /* +0x00  the head is a node */
+    uint32_t  unknown_0x08;
+    Pool75470 pool;              /* +0x0C  its first word counts the list's nodes */
+    uint32_t  nodes_out;         /* +0x24 */
+} OwnPoolList;
+_Static_assert(offsetof(OwnPoolList, pool) == 0x0C, "OwnPoolList layout");
+_Static_assert(offsetof(OwnPoolList, nodes_out) == 0x24, "OwnPoolList layout");
+typedef struct { uint32_t unknown_0x00, allocate, free; } HeapClass;     /* +0x04: (bytes, align), +0x08: (block) */
+_Static_assert(offsetof(HeapClass, allocate) == HEAP_ALLOC_SLOT, "HeapClass layout");
+_Static_assert(offsetof(HeapClass, free) == HEAP_FREE_SLOT, "HeapClass layout");
+
+static uint32_t heap_context(void) { return guest_thiscall(HEAP_CONTEXT_VA, 0, 0, NULL); }
+static const HeapClass *heap_class(uint32_t heap) { return GUEST(const HeapClass, GUEST_U32(heap)); }
+
+/* 0x00075430: give back a pool's memory, if it is a block of its own (Pool75470's flag). */
+static void pool_release(uint32_t pool_va)
+{
+    const Pool75470 *pool = GUEST(const Pool75470, pool_va);
+    if (!pool->flag_0x10)
+        return;
+    const uint32_t block = pool->base_0x0C;
+    const uint32_t heap = heap_context();
+    guest_thiscall(heap_class(heap)->free, heap, 1, &block);
+}
+
+/* thiscall, plain ret, one saved register; no result */
+void lists_glue_pool_release(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    pool_release(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the pool itself is not written; it is declared so that every path is compared */
+int lists_writes_pool_release(GuestRange *out, int max)
+{
+    const Pool75470 *pool = GUEST(const Pool75470, g_ecx);
+    const int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof *pool);
+    return pool->flag_0x10 ? memory_free_writes(out, max, n, pool->base_0x0C) : n;
+}
+
+/* 0x00081140: construct such a list, empty, with a block of its own for `count` nodes of three words. */
+enum { POOLED_NODE_BYTES = 12, POOLED_NODE_ALIGN = 16 };
+
+static uint32_t pooled_list_construct(uint32_t list_va, uint32_t count)
+{
+    OwnPoolList *list = GUEST(OwnPoolList, list_va);
+    const uint32_t block[2] = { count * POOLED_NODE_BYTES, POOLED_NODE_ALIGN };
+    list->next = list_va;
+    list->prev = list_va;
+    list->unknown_0x08 = 0;
+    list->pool.field_0x00 = 0;
+    list->pool.count_0x04 = (int32_t)count;
+    list->pool.size_0x08 = POOLED_NODE_BYTES;
+    const uint32_t heap = heap_context();
+    list->pool.base_0x0C = guest_thiscall(heap_class(heap)->allocate, heap, 2, block);
+    list->pool.flag_0x10 = 1;
+    guest_thiscall(POOL_THREAD_FREE_VA, list_va + (uint32_t)offsetof(OwnPoolList, pool), 0, NULL);
+    list->nodes_out = 0;
+    return list_va;
+}
+
+/* thiscall, one argument, ret 4, three saved registers; the list's address */
+void lists_glue_pooled_list_construct(void)
+{
+    const uint32_t entry = g_esp, count = guest_arg(0);
+    g_esp = entry - 12u;
+    g_eax = pooled_list_construct(g_ecx, count);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int lists_writes_pooled_list_construct(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(OwnPoolList));
+    return memory_alloc_16_object_writes(out, max, n, guest_arg(0) * POOLED_NODE_BYTES);
+}
+
+/* 0x000748F0: put a value of four words into a list before a node, and store the new node through the first
+ * argument. Without memory both neighbours are linked to 0 and the count goes up all the same (kept). */
+typedef struct { uint32_t word[4]; } ListValue16;
+typedef struct { uint32_t next, prev; ListValue16 value; } ListNode16;
+_Static_assert(sizeof(ListNode16) == 0x18, "ListNode16 size");
+typedef struct { uint32_t next, prev; int32_t count; } NodeCountList;      /* the head is a node */
+_Static_assert(offsetof(NodeCountList, count) == 0x08, "NodeCountList layout");
+
+static uint32_t list_insert_value16(uint32_t list_va, uint32_t before, uint32_t value_va)
+{
+    const uint32_t bytes = (uint32_t)sizeof(ListNode16);
+    const uint32_t after = GUEST(const ListNode16, before)->prev;
+    const uint32_t node = guest_thiscall(HEAP_ALLOC_16_VA, 0, 1, &bytes);
+    if (node)
+        *GUEST(ListNode16, node) = (ListNode16){ before, after, *GUEST(const ListValue16, value_va) };
+    GUEST(ListNode16, before)->prev = node;
+    GUEST(ListNode16, after)->next = node;
+    GUEST(NodeCountList, list_va)->count++;
+    return node;
+}
+
+/* thiscall (where the node goes, the node after it, the value's address), ret 12, three saved registers;
+ * eax = where it stored */
+void lists_glue_list_insert_value16(void)
+{
+    const uint32_t entry = g_esp, out_va = guest_arg(0), before = guest_arg(1), value = guest_arg(2);
+    g_esp = entry - 12u;
+    GUEST_U32(out_va) = list_insert_value16(g_ecx, before, value);
+    g_eax = out_va;
+    g_esp = entry;
+    guest_return(12);
+}
+
+int lists_writes_list_insert_value16(GuestRange *out, int max)
+{
+    const uint32_t before = guest_arg(1), after = GUEST(const ListNode16, before)->prev;
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+    n = add_write_range(out, max, n, before + (uint32_t)offsetof(ListNode16, prev), sizeof(uint32_t));
+    n = add_write_range(out, max, n, after + (uint32_t)offsetof(ListNode16, next), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(NodeCountList, count), sizeof(int32_t));
+    return memory_alloc_16_object_writes(out, max, n, (uint32_t)sizeof(ListNode16));
+}
+
+/* 0x000709E0: take the nodes from `first` up to `last` out of a list that owns its members: unlink and free
+ * each node, then delete its member. The members' destructors are their own: objects_writes_decline. */
+typedef struct { uint32_t next, prev, member; } OwningNode;
+typedef struct { uint32_t next, prev, unknown_0x08; int32_t count; } OwningList;         /* +0x0C */
+_Static_assert(offsetof(OwningList, count) == 0x0C, "OwningList layout");
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t destroy; } OwnedMemberClass;       /* +0x0C: (1: free it) */
+_Static_assert(offsetof(OwnedMemberClass, destroy) == 0x0C, "OwnedMemberClass layout");
+
+static uint32_t owning_node_remove(OwningList *list, uint32_t node_va)
+{
+    const uint32_t and_free = 1;
+    OwningNode *node = GUEST(OwningNode, node_va);
+    const uint32_t member = node->member, next = node->next, prev = node->prev;
+    GUEST(OwningNode, prev)->next = next;
+    GUEST(OwningNode, next)->prev = prev;
+    node->next = 0;
+    node->prev = 0;
+    game_free(node_va);
+    list->count--;
+    if (member)
+        guest_thiscall(GUEST(const OwnedMemberClass, GUEST_U32(member))->destroy, member, 1, &and_free);
+    return next;
+}
+
+static void owning_list_erase(OwningList *list, uint32_t first, uint32_t last)
+{
+    for (uint32_t node = first; node != last;)
+        node = owning_node_remove(list, node);
+}
+
+/* thiscall, two arguments, ret 8, four saved registers; no result */
+void lists_glue_owning_list_erase(void)
+{
+    const uint32_t entry = g_esp, first = guest_arg(0), last = guest_arg(1);
+    g_esp = entry - 16u;
+    owning_list_erase(GUEST(OwningList, g_ecx), first, last);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x00081380: destroy the object of the class with the vtable at 0x0022D3A8 (a listener with a OwnPoolList of
+ * others and one it owns): take it off the world's three lists, empty its own, delete what it owns, give the
+ * pool's memory back, then the listener's own part. The list is emptied a second time, as its destructor
+ * does. What it calls is other objects' code: objects_writes_decline. */
+#define LISTENER_LIST_VTABLE  0x0022D3A8u
+#define LISTENER_WORLD_VA     0x00286768u
+#define LISTENER_TAKE_OFF_VA  0x0002FB70u    /* thiscall (listener) */
+#define LISTENER_BASE_END_VA  0x00111590u    /* thiscall () */
+#define POOLED_LIST_ERASE_VA  0x0006D510u    /* thiscall (where the end goes, from, to) */
+static const uint32_t k_listened_lists[3] = { 0x30A0, 0x30D8, 0x3148 };                  /* in the world */
+typedef struct {
+    uint32_t   vtable;
+    uint8_t    unknown_0x04[0x0C];
+    OwnPoolList list;             /* +0x10 */
+    uint32_t   owned;            /* +0x38  deleted through its slot +0x24 */
+} ListenerWithList;
+_Static_assert(offsetof(ListenerWithList, list) == 0x10, "ListenerWithList layout");
+_Static_assert(offsetof(ListenerWithList, owned) == 0x38, "ListenerWithList layout");
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t destroy; } OwnedListenerClass;     /* +0x24: (1: free it) */
+_Static_assert(offsetof(OwnedListenerClass, destroy) == 0x24, "OwnedListenerClass layout");
+
+static void pooled_list_empty(uint32_t list_va, uint32_t end_va)
+{
+    const uint32_t all[3] = { end_va, GUEST(const OwnPoolList, list_va)->next, list_va };
+    guest_thiscall(POOLED_LIST_ERASE_VA, list_va, 3, all);
+}
+
+static void listener_with_list_destruct(uint32_t object_va, uint32_t local_va)
+{
+    ListenerWithList *object = GUEST(ListenerWithList, object_va);
+    const uint32_t list_va = object_va + (uint32_t)offsetof(ListenerWithList, list), and_free = 1;
+    object->vtable = LISTENER_LIST_VTABLE;
+    const uint32_t world = GUEST_U32(LISTENER_WORLD_VA);
+    for (int i = 0; i < 3; i++)
+        guest_thiscall(LISTENER_TAKE_OFF_VA, world + k_listened_lists[i], 1, &object_va);
+    pooled_list_empty(list_va, local_va);
+    if (object->owned)
+        guest_thiscall(GUEST(const OwnedListenerClass, GUEST_U32(object->owned))->destroy, object->owned, 1, &and_free);
+    pooled_list_empty(list_va, local_va);
+    pool_release(list_va + (uint32_t)offsetof(OwnPoolList, pool));
+    guest_thiscall(LISTENER_BASE_END_VA, object_va, 0, NULL);
+}
+
+/* thiscall, plain ret; a word of locals and two saved registers; no result */
+void lists_glue_listener_with_list_destruct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    listener_with_list_destruct(g_ecx, entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ---- three keepers of objects that end with the level: each dooms its members, has the world delete what is
+ * doomed, leaves the world's lists of listeners and frees its arrays. Taking a node off a list is written out
+ * where 0x0002FB70 is called elsewhere. */
+#define DOOM_OBJECT_VA       0x00104E90u     /* thiscall on the world (object): world_doom_object, below */
+#define DELETE_DOOMED_VA     0x00105170u     /* thiscall on the world (): delete every doomed object now */
+#define KEEPER_POOL_END_VA   0x00075430u     /* thiscall on a pool () */
+#define KEEPER_LUA_UNREF_VA  0x00139270u     /* thiscall on the Lua state (reference) */
+#define SHARED_POOL_PLACE_VA 0x0025FC80u
+#define POLLED_SET_CLASS     0x0022C248u
+#define POWERUP_KEEPER_CLASS 0x0022E94Cu
+#define CHARACTER_GROUP_CLASS 0x0022EDDCu
+typedef struct { uint32_t next, prev, listener; } WorldListenerNode;
+typedef struct {
+    uint8_t     unknown_0x0000[0x3048];
+    uint32_t    lua;             /* +0x3048 */
+    uint8_t     unknown_0x304C[0x64];
+    OwnPoolList listeners_30b0;  /* +0x30B0 */
+    uint8_t     unknown_0x30D8[0x10];
+    OwnPoolList listeners_30e8;  /* +0x30E8 */
+    uint8_t     unknown_0x3110[0x48];
+    OwnPoolList listeners_3158;  /* +0x3158 */
+} WorldOfListeners;
+_Static_assert(sizeof(OwnPoolList) == 0x28, "OwnPoolList size");
+_Static_assert(offsetof(WorldOfListeners, lua) == 0x3048, "WorldOfListeners layout");
+_Static_assert(offsetof(WorldOfListeners, listeners_30b0) == 0x30B0, "WorldOfListeners layout");
+_Static_assert(offsetof(WorldOfListeners, listeners_30e8) == 0x30E8, "WorldOfListeners layout");
+_Static_assert(offsetof(WorldOfListeners, listeners_3158) == 0x3158, "WorldOfListeners layout");
+typedef struct { uint32_t count, capacity, data; } KeptObjects;            /* data: uint32_t[] of the heap */
+
+static uint32_t listening_world(void) { return GUEST_U32(LISTENER_WORLD_VA); }
+
+static void world_listener_leave(size_t list_offset, uint32_t listener)
+{
+    const uint32_t list_va = listening_world() + (uint32_t)list_offset;
+    OwnPoolList *list = GUEST(OwnPoolList, list_va);
+    uint32_t node_va = list->next;
+    while (node_va != list_va && GUEST(const WorldListenerNode, node_va)->listener != listener)
+        node_va = GUEST(const WorldListenerNode, node_va)->next;
+    if (node_va == list_va)
+        return;
+    WorldListenerNode *node = GUEST(WorldListenerNode, node_va);
+    const uint32_t next = node->next, prev = node->prev;
+    GUEST(WorldListenerNode, prev)->next = next;
+    GUEST(WorldListenerNode, next)->prev = prev;
+    node->next = 0;
+    node->prev = 0;
+    list->pool.field_0x00--;
+    node->next = list->pool.free_0x14;
+    list->pool.free_0x14 = node_va;
+    list->nodes_out--;
+}
+
+static void doomed_delete(void) { guest_thiscall(DELETE_DOOMED_VA, listening_world(), 0, NULL); }
+
+/* count and array are looked up again after each, as the objects told may change them */
+static void kept_objects_doom(const KeptObjects *kept)
+{
+    for (uint32_t place = kept->data; place != kept->data + kept->count * (uint32_t)sizeof(uint32_t);
+         place += (uint32_t)sizeof(uint32_t)) {
+        const uint32_t object = GUEST_U32(place);
+        guest_thiscall(DOOM_OBJECT_VA, listening_world(), 1, &object);
+    }
+}
+
+/* erase all of it (nothing is behind the last to move down) and free the array */
+static void kept_objects_end(KeptObjects *kept)
+{
+    kept->count = 0;
+    game_free(kept->data);
+}
+
+/* 0x00076240: the set of polled objects (0x00076420 constructs it), the pool all share, and its own */
+typedef struct {
+    uint32_t    vtable;
+    uint8_t     unknown_0x04[0x0C];
+    KeptObjects members;         /* +0x10 */
+    Pool75470   elements;        /* +0x1C  the pool's nodes follow */
+} PolledSetKeeper;
+_Static_assert(offsetof(PolledSetKeeper, members) == 0x10, "PolledSetKeeper layout");
+_Static_assert(offsetof(PolledSetKeeper, elements) == 0x1C, "PolledSetKeeper layout");
+
+static void shared_pool_end(void)
+{
+    const uint32_t pool = GUEST_U32(SHARED_POOL_PLACE_VA);
+    if (pool) {
+        guest_thiscall(KEEPER_POOL_END_VA, pool, 0, NULL);
+        game_free(pool);
+    }
+    GUEST_U32(SHARED_POOL_PLACE_VA) = 0;
+}
+
+static void polled_set_destruct(uint32_t set_va)
+{
+    PolledSetKeeper *set = GUEST(PolledSetKeeper, set_va);
+    set->vtable = POLLED_SET_CLASS;
+    kept_objects_doom(&set->members);
+    doomed_delete();
+    world_listener_leave(offsetof(WorldOfListeners, listeners_3158), set_va);
+    world_listener_leave(offsetof(WorldOfListeners, listeners_30b0), set_va);
+    world_listener_leave(offsetof(WorldOfListeners, listeners_30e8), set_va);
+    shared_pool_end();
+    guest_thiscall(KEEPER_POOL_END_VA, set_va + (uint32_t)offsetof(PolledSetKeeper, elements), 0, NULL);
+    kept_objects_end(&set->members);
+    guest_thiscall(LISTENER_BASE_END_VA, set_va, 0, NULL);
+}
+
+/* 0x000894E0: the powerups' keeper (0x000896C0 constructs it), which has a script function too */
+typedef struct {
+    uint32_t    vtable;
+    KeptObjects members;         /* +0x04 */
+    uint32_t    script_function; /* +0x10  a reference, -2 for none */
+    KeptObjects others;          /* +0x14 */
+} PowerupKeeperObject;
+_Static_assert(offsetof(PowerupKeeperObject, others) == 0x14, "PowerupKeeperObject layout");
+
+static void powerup_keeper_destruct(uint32_t keeper_va)
+{
+    PowerupKeeperObject *keeper = GUEST(PowerupKeeperObject, keeper_va);
+    keeper->vtable = POWERUP_KEEPER_CLASS;
+    doomed_delete();
+    kept_objects_doom(&keeper->members);
+    doomed_delete();
+    world_listener_leave(offsetof(WorldOfListeners, listeners_30e8), keeper_va);
+    const uint32_t reference = keeper->script_function;
+    guest_thiscall(KEEPER_LUA_UNREF_VA, GUEST(const WorldOfListeners, listening_world())->lua, 1, &reference);
+    kept_objects_end(&keeper->others);
+    kept_objects_end(&keeper->members);
+}
+
+/* 0x0008D880: the characters' group (0x0008DBB0 constructs it): the list of all, and two of some */
+typedef struct {
+    uint32_t    vtable;
+    KeptObjects lists[3];        /* +0x04  the first has them all */
+} CharacterGroupKeeper;
+_Static_assert(offsetof(CharacterGroupKeeper, lists) == 0x04, "CharacterGroupKeeper layout");
+
+static void character_group_destruct(uint32_t group_va)
+{
+    CharacterGroupKeeper *group = GUEST(CharacterGroupKeeper, group_va);
+    group->vtable = CHARACTER_GROUP_CLASS;
+    kept_objects_doom(&group->lists[0]);
+    doomed_delete();
+    world_listener_leave(offsetof(WorldOfListeners, listeners_30e8), group_va);
+    world_listener_leave(offsetof(WorldOfListeners, listeners_3158), group_va);
+    for (int i = 2; i >= 0; i--)
+        kept_objects_end(&group->lists[i]);
+}
+
+/* thiscall, plain ret (the first ends in a tail jump); four saved registers; the callers, their classes'
+ * deleting destructors, read no result. Other objects' destructors run: lists_writes_decline. */
+void lists_glue_polled_set_destruct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    polled_set_destruct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_powerup_keeper_destruct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    powerup_keeper_destruct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_character_group_destruct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    character_group_destruct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00081420: construct the object 0x00081380 (above) destroys: the session, kept at *0x0025FCEC. It joins the
+ * same three lists of the world, and is put under a name in the table of the world's +0x3050. */
+#define LISTENER_BASE_CONSTRUCT_VA 0x00111620u   /* thiscall () */
+#define LISTENER_LIST_BASE_VTABLE  0x0022F788u
+#define POOLED_LIST_CONSTRUCT_VA   0x00081140u   /* thiscall (nodes): pooled_list_construct */
+#define LISTENER_PUT_ON_VA         0x0009E310u   /* thiscall (listener) */
+#define NAMED_OBJECT_ADD_VA        0x00081280u   /* thiscall (name's hash, object) */
+#define SESSION_NAME               0xF4B454D4u
+enum { SESSION_LIST_NODES = 16 };
+typedef struct { uint8_t unknown_0x0000[0x3050]; uint32_t named_objects; } WorldNamedObjects;    /* +0x3050 */
+_Static_assert(offsetof(WorldNamedObjects, named_objects) == 0x3050, "WorldNamedObjects layout");
+
+static uint32_t listener_with_list_construct(uint32_t object_va)
+{
+    static const uint32_t k_nodes = SESSION_LIST_NODES;
+    ListenerWithList *object = GUEST(ListenerWithList, object_va);
+    guest_thiscall(LISTENER_BASE_CONSTRUCT_VA, object_va, 0, NULL);
+    object->vtable = LISTENER_LIST_BASE_VTABLE;
+    guest_thiscall(POOLED_LIST_CONSTRUCT_VA, object_va + (uint32_t)offsetof(ListenerWithList, list), 1, &k_nodes);
+    object->vtable = LISTENER_LIST_VTABLE;
+    object->owned = 0;
+    const uint32_t world = listening_world();
+    for (int i = 0; i < 3; i++)
+        guest_thiscall(LISTENER_PUT_ON_VA, world + k_listened_lists[i], 1, &object_va);
+    const uint32_t named[2] = { SESSION_NAME, object_va };
+    guest_thiscall(NAMED_OBJECT_ADD_VA, GUEST(const WorldNamedObjects, listening_world())->named_objects, 2, named);
+    return object_va;
+}
+
+/* thiscall, plain ret, two saved registers; the object's address. Memory is taken and the table may grow:
+ * lists_writes_decline. */
+void lists_glue_listener_with_list_construct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = listener_with_list_construct(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0006B080: destroy the object that has the level's landing zones (vtable 0x0022B360; its library is in
+ * script.c): take it off the world's list, have its zones deleted with the list's nodes, give the pool's
+ * memory back, then the listener's own part. */
+#define LANDING_ZONES_VTABLE  0x0022B360u
+#define HELD_LIST_CLEAR_VA    0x001053E0u    /* thiscall on the list () */
+
+static void landing_zones_destruct(uint32_t object_va, uint32_t local_va)
+{
+    const uint32_t list_va = object_va + (uint32_t)offsetof(ListenerWithList, list);
+    GUEST(ListenerWithList, object_va)->vtable = LANDING_ZONES_VTABLE;
+    guest_thiscall(LISTENER_TAKE_OFF_VA, GUEST_U32(LISTENER_WORLD_VA) + k_listened_lists[1], 1, &object_va);
+    guest_thiscall(HELD_LIST_CLEAR_VA, list_va, 0, NULL);
+    pooled_list_empty(list_va, local_va);
+    pool_release(list_va + (uint32_t)offsetof(OwnPoolList, pool));
+    guest_thiscall(LISTENER_BASE_END_VA, object_va, 0, NULL);
+}
+
+/* thiscall, plain ret; a word of locals and two saved registers; the deleting destructor 0x0006B060 reads no
+ * result. The zones are other objects' code: lists_writes_decline. */
+void lists_glue_landing_zones_destruct(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    landing_zones_destruct(g_ecx, entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+
+/* 0x0002FAF0: take the first node with a value out of a list and free it. *out gets the node after it.
+ * When no node has the value, the list's own head is taken out and freed (as written: kept). */
+typedef struct { uint32_t next, prev, value; } ValueNode;                  /* the list's head is a node's first two */
+typedef struct { uint32_t next, prev, unknown_0x08; uint32_t count; } ValueList;           /* +0x0C */
+_Static_assert(offsetof(ValueList, count) == 0x0C, "ValueList layout");
+
+static uint32_t value_list_find(uint32_t list_va, uint32_t value)
+{
+    uint32_t node = GUEST(const ValueList, list_va)->next;
+    while (node != list_va && GUEST(const ValueNode, node)->value != value)
+        node = GUEST(const ValueNode, node)->next;
+    return node;
+}
+
+static uint32_t value_list_remove(uint32_t list_va, uint32_t out, uint32_t value)
+{
+    const uint32_t node_va = value_list_find(list_va, value);
+    ValueNode *node = GUEST(ValueNode, node_va);
+    const uint32_t next = node->next, prev = node->prev;
+    GUEST(ValueNode, prev)->next = next;
+    GUEST(ValueNode, next)->prev = prev;
+    node->next = 0;
+    node->prev = 0;
+    game_free(node_va);
+    GUEST(ValueList, list_va)->count--;
+    GUEST_U32(out) = next;
+    return out;
+}
+
+/* thiscall (out, value), ret 8, two saved registers; out is the result */
+void lists_glue_value_list_remove(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0), value = guest_arg(1);
+    g_esp = entry - 8u;
+    g_eax = value_list_remove(g_ecx, out, value);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* The answer, the count, the links around the node, and the node's free. -1 for a value that is not in
+ * the list: freeing the head of a list corrupts the heap, and what that writes has no bound. */
+int lists_writes_value_list_remove(GuestRange *out, int max)
+{
+    const uint32_t node_va = value_list_find(g_ecx, guest_arg(1));
+    const ValueNode *node = GUEST(const ValueNode, node_va);
+    if (node_va == g_ecx)
+        return -1;
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx, sizeof(ValueList));
+    n = add_write_range(out, max, n, node_va, 2u * (uint32_t)sizeof(uint32_t));
+    n = add_write_range(out, max, n, node->prev, sizeof(uint32_t));
+    n = add_write_range(out, max, n, node->next + (uint32_t)offsetof(ValueNode, prev), sizeof(uint32_t));
+    return memory_free_writes(out, max, n, node_va);
+}
+
+/* 0x0002FDB0: take a character off the world's list of them (at +0x1C of the object at *0x0025AB54). */
+#define VALUE_LIST_REMOVE_VA 0x0002FAF0u     /* thiscall (out, value) */
+typedef struct { uint8_t unknown_0x00[0x1C]; ValueList characters; } CharacterLister;       /* +0x1C */
+_Static_assert(offsetof(CharacterLister, characters) == 0x1C, "CharacterLister layout");
+
+/* the node after it is asked for in `answer_va`, the argument's own place, and not used */
+static void character_list_remove(uint32_t lister, uint32_t character, uint32_t answer_va)
+{
+    const uint32_t arguments[2] = { answer_va, character };
+    guest_thiscall(VALUE_LIST_REMOVE_VA, lister + (uint32_t)offsetof(CharacterLister, characters), 2, arguments);
+}
+
+/* thiscall (character), ret 4; the one caller reads no result */
+void lists_glue_character_list_remove(void)
+{
+    character_list_remove(g_ecx, guest_arg(0), g_esp + 4u);
+    guest_return(4);
+}
+
+/* As lists_writes_value_list_remove, with its -1 for a character that is not in the list. */
+int lists_writes_character_list_remove(GuestRange *out, int max)
+{
+    const uint32_t list_va = g_ecx + (uint32_t)offsetof(CharacterLister, characters);
+    const uint32_t node_va = value_list_find(list_va, guest_arg(0));
+    const ValueNode *node = GUEST(const ValueNode, node_va);
+    if (node_va == list_va)
+        return -1;
+    int n = add_write_range(out, max, 0, list_va, sizeof(ValueList));
+    n = add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+    n = add_write_range(out, max, n, node_va, sizeof(ValueNode));
+    n = add_write_range(out, max, n, node->prev, sizeof(uint32_t));
+    n = add_write_range(out, max, n, node->next + (uint32_t)offsetof(ValueNode, prev), sizeof(uint32_t));
+    return memory_free_writes(out, max, n, node_va);
+}
+
+/* 0x000389A0: copy the nodes first .. last (not included) of another list into this one, before
+ * `position`. *out gets the node after the copies: `position` itself. */
+int memory_alloc_run_writes(GuestRange *out, int max, int n, const uint32_t *bytes, int count, uint32_t *made);
+
+static uint32_t value_node_new(uint32_t next, uint32_t prev, uint32_t value)
+{
+    const uint32_t bytes = (uint32_t)sizeof(ValueNode);
+    const uint32_t node = guest_thiscall(HEAP_ALLOC_16_VA, 0, 1, &bytes);
+    if (node)
+        *GUEST(ValueNode, node) = (ValueNode){ next, prev, value };
+    return node;
+}
+
+/* No memory gives a null node, which is linked in all the same (kept). */
+static void value_list_insert_copies(ValueList *list, uint32_t out, uint32_t position, uint32_t first, uint32_t last)
+{
+    for (uint32_t from = first; from != last; from = GUEST(const ValueNode, from)->next) {
+        const uint32_t value = GUEST(const ValueNode, from)->value, prev = GUEST(const ValueNode, position)->prev;
+        const uint32_t node = value_node_new(position, prev, value);
+        GUEST(ValueNode, position)->prev = node;
+        GUEST(ValueNode, prev)->next = node;
+        list->count++;
+        position = GUEST(const ValueNode, node)->next;
+    }
+    GUEST_U32(out) = position;
+}
+
+/* thiscall (out, position, first, last), ret 16, a local and four saved registers; out is in eax at the
+ * end, and no caller reads it */
+void lists_glue_value_list_insert_copies(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0), position = guest_arg(1), first = guest_arg(2), last = guest_arg(3);
+    g_esp = entry - 0x14u;
+    value_list_insert_copies(GUEST(ValueList, g_ecx), out, position, first, last);
+    g_esp = entry;
+    guest_return(16);
+}
+
+/* The answer, the count, the links around the position, and one allocation a copy, played forward.
+ * -1 past COPIES_NAMED copies, or where the preview has it (its room for changed words, a heap that
+ * must grow). */
+enum { COPIES_NAMED = 64 };
+int lists_writes_value_list_insert_copies(GuestRange *out, int max)
+{
+    uint32_t bytes[COPIES_NAMED], made[COPIES_NAMED];
+    const uint32_t position = guest_arg(1), last = guest_arg(3);
+    int copies = 0;
+    for (uint32_t from = guest_arg(2); from != last; from = GUEST(const ValueNode, from)->next) {
+        if (copies == COPIES_NAMED)
+            return -1;
+        bytes[copies++] = (uint32_t)sizeof(ValueNode);
+    }
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx, sizeof(ValueList));
+    n = add_write_range(out, max, n, position + (uint32_t)offsetof(ValueNode, prev), sizeof(uint32_t));
+    n = add_write_range(out, max, n, GUEST(const ValueNode, position)->prev, sizeof(uint32_t));
+    return n < 0 || !copies ? n : memory_alloc_run_writes(out, max, n, bytes, copies, made);
+}
+
+/* 0x00039590: open a gap in a vector of 24-byte records, each two words and a list of values: as the vectors
+ * of keyed records do it (0x00038A70), but the caller has made the room, and a list is moved by copying its
+ * nodes into an empty one. */
+#define VALUE_RUN_RELEASE_VA  0x0002EB60u    /* thiscall (out, first, last) */
+#define VALUE_RUN_COPY_VA     0x000389A0u    /* thiscall (out, position, first, last) */
+typedef struct { uint32_t word[2]; ValueList list; } ListRecord24;
+typedef struct { uint32_t unknown_0x00, count, capacity, block; } ListRecordVector;
+_Static_assert(sizeof(ListRecord24) == 24, "ListRecord24 layout");
+_Static_assert(offsetof(ListRecordVector, block) == 0x0C, "ListRecordVector layout");
+/* where the callees put the node they end at, which is not used: two words of the frame and one of the
+ * argument's places */
+typedef struct { uint32_t built_va, assigned_va, destroyed_va; } ListRecordAnswers;
+
+static uint32_t list_in_record(uint32_t record_va) { return record_va + (uint32_t)offsetof(ListRecord24, list); }
+
+static void value_list_copy_all(uint32_t to, uint32_t from, uint32_t answer_va)
+{
+    const uint32_t run[4] = { answer_va, GUEST(const ValueList, to)->next, GUEST(const ValueList, from)->next, from };
+    guest_thiscall(VALUE_RUN_COPY_VA, to, 4, run);
+}
+
+static void value_list_release_all(uint32_t list, uint32_t answer_va)
+{
+    const uint32_t run[3] = { answer_va, GUEST(const ValueList, list)->next, list };
+    guest_thiscall(VALUE_RUN_RELEASE_VA, list, 3, run);
+}
+
+static void list_record_build(uint32_t to_va, uint32_t from_va, uint32_t answer_va)
+{
+    ListRecord24 *to = GUEST(ListRecord24, to_va);
+    const uint32_t list = list_in_record(to_va);
+    memcpy(to->word, GUEST(const ListRecord24, from_va)->word, sizeof to->word);
+    to->list = (ValueList){ list, list, 0, 0 };
+    value_list_copy_all(list, list_in_record(from_va), answer_va);
+}
+
+static void list_record_assign(uint32_t to_va, uint32_t from_va, const ListRecordAnswers *answers)
+{
+    memcpy(GUEST(ListRecord24, to_va)->word, GUEST(const ListRecord24, from_va)->word, sizeof(uint32_t[2]));
+    value_list_release_all(list_in_record(to_va), answers->built_va);
+    value_list_copy_all(list_in_record(to_va), list_in_record(from_va), answers->assigned_va);
+}
+
+/* `built` and `assigned` are the arguments' own places, which hold the two counts; the second counts down to
+ * 0 (kept). */
+static void list_record_vector_open_gap(ListRecordVector *v, uint32_t end_of_gap, uint32_t position,
+                                        int32_t *built, int32_t *assigned, const ListRecordAnswers *answers)
+{
+    const uint32_t bytes = (uint32_t)sizeof(ListRecord24);
+    const int32_t gap = (int32_t)(end_of_gap - position) / (int32_t)bytes;
+    const int32_t after = (int32_t)(v->block + v->count * bytes - position) / (int32_t)bytes;
+    const int32_t past_the_end = after > 0 ? gap : 0;
+    uint32_t from = v->count - 1u;
+
+    *assigned = after > 0 ? after - gap : 0;
+    *built = past_the_end;
+    for (int32_t i = 0; i < past_the_end; i++, from--)
+        if (v->block + (from + (uint32_t)gap) * bytes)
+            list_record_build(v->block + (from + (uint32_t)gap) * bytes, v->block + from * bytes, answers->built_va);
+    for (; *assigned > 0; --*assigned, from--)
+        list_record_assign(v->block + (from + (uint32_t)gap) * bytes, v->block + from * bytes, answers);
+    v->count += (uint32_t)gap;
+    for (int32_t i = 0; i < past_the_end; i++)
+        value_list_release_all(list_in_record(v->block + (from + 1u + (uint32_t)i) * bytes), answers->destroyed_va);
+}
+
+/* thiscall (end of the gap, position), ret 8; five words of locals and four saved registers; the one caller
+ * reads no result. The nodes come from the heap and go back to it: objects_writes_decline. */
+void lists_glue_list_record_vector_open_gap(void)
+{
+    const uint32_t entry = g_esp, end_of_gap = guest_arg(0), position = guest_arg(1);
+    const ListRecordAnswers answers = { entry - 4u, entry - 16u, entry + 4u };
+    g_esp = entry - 36u;
+    list_record_vector_open_gap(GUEST(ListRecordVector, g_ecx), end_of_gap, position,
+                                GUEST(int32_t, entry + 4u), GUEST(int32_t, entry + 8u), &answers);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x0003C2A0: empty the part first .. last (not included) of a list of owned blocks: each block's link,
+ * which may lie inside it, is taken out and cleared, and the block is freed. */
+static void intrusive_run_free(IntrusiveList *list, uint32_t first, uint32_t last)
+{
+    while (first != last) {
+        IntrusiveLink *link = GUEST(IntrusiveLink, first);
+        const uint32_t block = link->item, prev = link->prev, next = link->next;
+        GUEST(IntrusiveLink, prev)->next = next;
+        GUEST(IntrusiveLink, next)->prev = prev;
+        *link = (IntrusiveLink){ 0, 0, 0 };
+        list->count--;
+        game_free(block);
+        first = next;
+    }
+}
+
+/* thiscall (first, last), ret 8, four saved registers; the one caller reads no result */
+void lists_glue_intrusive_run_free(void)
+{
+    const uint32_t entry = g_esp, first = guest_arg(0), last = guest_arg(1);
+    g_esp = entry - 16u;
+    intrusive_run_free(GUEST(IntrusiveList, g_ecx), first, last);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* The count, each link, the links on either side of the run, and the frees together. -1 past
+ * RUN_BLOCKS_NAMED blocks. */
+enum { RUN_BLOCKS_NAMED = 128 };
+int lists_writes_intrusive_run_free(GuestRange *out, int max)
+{
+    uint32_t blocks[RUN_BLOCKS_NAMED];
+    const uint32_t first = guest_arg(0), last = guest_arg(1);
+    int count = 0, n = add_write_range(out, max, 0, g_ecx, sizeof(IntrusiveList));
+    for (uint32_t at = first; at != last; at = GUEST(const IntrusiveLink, at)->next) {
+        if (count == RUN_BLOCKS_NAMED)
+            return -1;
+        n = add_write_range(out, max, n, at, sizeof(IntrusiveLink));
+        blocks[count++] = GUEST(const IntrusiveLink, at)->item;
+    }
+    if (n < 0 || !count)
+        return n;
+    n = add_write_range(out, max, n, GUEST(const IntrusiveLink, first)->prev, sizeof(uint32_t));
+    n = add_write_range(out, max, n, last + (uint32_t)offsetof(IntrusiveLink, prev), sizeof(uint32_t));
+    return memory_free_many_writes(out, max, n, blocks, count);
+}
+
+/* 0x0003C410: the deleting destructor of the id timers' list (vtable 0x00228B88): free every entry, empty the
+ * ring once more (there is nothing left in it), free the list. */
+#define INTRUSIVE_RUN_FREE_VA 0x0003C2A0u    /* thiscall (first, last) */
+#define NODE_RUN_ERASE_VA     0x000FACE0u    /* thiscall (out, first, last) */
+
+static uint32_t id_timer_list_delete(uint32_t self, uint32_t flags, uint32_t answer_va)
+{
+    IdTimerList *list = GUEST(IdTimerList, self);
+    const uint32_t ring = self + (uint32_t)offsetof(IdTimerList, ring);
+    list->vtable = VTABLE_228B88;
+    const uint32_t all[2] = { list->ring.ends.next, ring };
+    guest_thiscall(INTRUSIVE_RUN_FREE_VA, ring, 2, all);
+    const uint32_t rest[3] = { answer_va, list->ring.ends.next, ring };
+    guest_thiscall(NODE_RUN_ERASE_VA, ring, 3, rest);
+    return memory_finish_delete(self, flags);
+}
+
+/* thiscall (delete flags), ret 4; a word of locals for the answer nobody uses, two saved registers; the
+ * object is the result */
+void lists_glue_id_timer_list_delete(void)
+{
+    const uint32_t entry = g_esp, flags = guest_arg(0);
+    g_esp = entry - 12u;
+    g_eax = id_timer_list_delete(g_ecx, flags, entry - 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The list, every link, and the frees together (the list's own among them when it is asked for). -1 past
+ * RUN_BLOCKS_NAMED entries. */
+int lists_writes_id_timer_list_delete(GuestRange *out, int max)
+{
+    uint32_t blocks[RUN_BLOCKS_NAMED + 1];
+    const uint32_t ring = g_ecx + (uint32_t)offsetof(IdTimerList, ring);
+    int count = 0, n = add_write_range(out, max, 0, g_ecx, sizeof(IdTimerList));
+    for (uint32_t at = GUEST(const IntrusiveLink, ring)->next; at != ring; at = GUEST(const IntrusiveLink, at)->next) {
+        if (count == RUN_BLOCKS_NAMED)
+            return -1;
+        n = add_write_range(out, max, n, at, sizeof(IntrusiveLink));
+        blocks[count++] = GUEST(const IntrusiveLink, at)->item;
+    }
+    if (guest_arg(0) & DELETE_FREES_OBJECT)
+        blocks[count++] = g_ecx;
+    return n < 0 || !count ? n : memory_free_many_writes(out, max, n, blocks, count);
+}
+
+
+/* 0x0006B410: put a new 28-byte link, with a copy of a 20-byte record, into a ring before the link
+ * `before`; the new link goes to *out. With no memory the ring is given a null link (kept). */
+typedef struct { uint32_t word[5]; } Record20;
+typedef struct { uint32_t next, prev; Record20 record; } RecordLink;
+_Static_assert(sizeof(RecordLink) == 0x1C, "RecordLink size");
+typedef struct { uint32_t next, prev, count; } RecordRing;
+
+static void record_ring_insert(uint32_t ring_va, uint32_t *out, uint32_t before_va, const Record20 *record)
+{
+    const uint32_t bytes = (uint32_t)sizeof(RecordLink);
+    RecordLink *before = GUEST(RecordLink, before_va);
+    const uint32_t prev = before->prev;
+    const uint32_t link = guest_thiscall(HEAP_ALLOC_16_VA, ring_va, 1, &bytes);
+    if (link)
+        *GUEST(RecordLink, link) = (RecordLink){ .next = before_va, .prev = prev, .record = *record };
+    before->prev = link;
+    GUEST(RecordLink, prev)->next = link;
+    GUEST(RecordRing, ring_va)->count++;
+    *out = link;
+}
+
+/* thiscall (out, before, record), ret 0xC, three saved registers; the result is `out` */
+void lists_glue_record_ring_insert(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0), before = guest_arg(1), record = guest_arg(2);
+    g_esp = entry - 12u;
+    record_ring_insert(g_ecx, GUEST(uint32_t, out), before, GUEST(const Record20, record));
+    g_esp = entry;
+    g_eax = out;
+    guest_return(12);
+}
+
+int lists_writes_record_ring_insert(GuestRange *out, int max)
+{
+    const uint32_t before = guest_arg(1);
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+    n = add_write_range(out, max, n, before + (uint32_t)offsetof(RecordLink, prev), sizeof(uint32_t));
+    n = add_write_range(out, max, n, GUEST(const RecordLink, before)->prev, sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(RecordRing, count), sizeof(uint32_t));
+    return memory_alloc_16_object_writes(out, max, n, (uint32_t)sizeof(RecordLink));
+}
+
+/* 0x0006B650: take down the list that 0x0006B470 makes: free its links and the list. */
+#define LINK_RUN_RELEASE_VA 0x000F8B50u      /* thiscall on the ring: (out, first, last) */
+enum { RECORD_LINKS_DECLARED = 64 };
+
+static void record_list_destroy(uint32_t out_va)
+{
+    const uint32_t owner = GUEST_U32(RECORD_LIST_GLOBAL_VA);
+    if (owner) {
+        const uint32_t ring = owner + (uint32_t)offsetof(RecordListOwner, next);
+        const uint32_t all[3] = { out_va, GUEST(const RecordRing, ring)->next, ring };
+        guest_thiscall(LINK_RUN_RELEASE_VA, ring, 3, all);
+        game_free(owner);
+    }
+    GUEST_U32(RECORD_LIST_GLOBAL_VA) = 0;
+}
+
+/* no arguments, plain ret; a local and one saved register; the shutdown 0x0005D3F0 reads no result */
+void lists_glue_record_list_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    record_list_destroy(entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the list, every link's two words, and all the frees; -1 for a longer list */
+int lists_writes_record_list_destroy(GuestRange *out, int max)
+{
+    uint32_t blocks[RECORD_LINKS_DECLARED + 1];
+    int count = 0;
+    const uint32_t owner = GUEST_U32(RECORD_LIST_GLOBAL_VA), ring = owner + (uint32_t)offsetof(RecordListOwner, next);
+    int n = add_write_range(out, max, 0, RECORD_LIST_GLOBAL_VA, sizeof(uint32_t));
+    if (!owner)
+        return n;
+    n = add_write_range(out, max, n, ring, (uint32_t)sizeof(RecordRing));
+    for (uint32_t link = GUEST(const RecordRing, ring)->next; link != ring; link = GUEST(const RecordLink, link)->next) {
+        if (count == RECORD_LINKS_DECLARED)
+            return -1;
+        n = add_write_range(out, max, n, link, 2 * sizeof(uint32_t));
+        blocks[count++] = link;
+    }
+    blocks[count++] = owner;
+    return n < 0 ? -1 : memory_free_many_writes(out, max, n, blocks, count);
+}
+
+/* 0x00061320, 0x00066780, 0x0006D4B0: make an empty list whose nodes (24, 100 and 20 bytes) come from a
+ * pool of its own, with room for `capacity` of them. */
+#define ALLOCATOR_NOW_VA      0x000D8110u    /* () -> the current allocator */
+#define POOL_THREAD_VA        0x000507B0u    /* thiscall on the pool */
+#define NODES_ERASE_VA        0x000F8CF0u    /* thiscall on the list: (out, first, last) */
+enum { POOL_ALIGNMENT = 0x10 };
+typedef struct { uint32_t unknown_0x00, allocate, release; } PoolAllocatorVtable;   /* ; (bytes, alignment); (block) */
+_Static_assert(offsetof(PoolAllocatorVtable, release) == 0x08, "PoolAllocatorVtable layout");
+typedef struct {
+    uint32_t next, prev;         /* the ring's head is the list itself */
+    uint32_t length;             /* +0x08 */
+    uint32_t capacity, node_bytes;       /* +0x0C, +0x10 */
+    uint32_t nodes;              /* +0x14 */
+    uint8_t  owns_nodes;         /* +0x18 */
+    uint8_t  unknown_0x19[3];
+    uint32_t free;               /* +0x1C */
+    uint32_t taken;              /* +0x20 */
+} NodePoolList;
+_Static_assert(offsetof(NodePoolList, length) == offsetof(Pool, unknown_0x00) + 0x08, "NodePoolList layout");
+_Static_assert(offsetof(NodePoolList, nodes) == 0x14, "NodePoolList layout");
+_Static_assert(offsetof(NodePoolList, owns_nodes) == 0x18, "NodePoolList layout");
+_Static_assert(sizeof(NodePoolList) == 0x24, "NodePoolList size");
+typedef struct { uint8_t bytes[24]; } PooledNode24;
+typedef struct { uint8_t bytes[100]; } PooledNode100;
+typedef struct { uint8_t bytes[20]; } PooledNode20;
+
+static const PoolAllocatorVtable *pool_allocator_vtable(uint32_t allocator)
+{
+    return GUEST(const PoolAllocatorVtable, GUEST_U32(allocator));
+}
+
+static void pooled_list_init(uint32_t list_va, uint32_t capacity, uint32_t node_bytes)
+{
+    NodePoolList *list = GUEST(NodePoolList, list_va);
+    const uint32_t request[2] = { capacity * node_bytes, POOL_ALIGNMENT };
+    list->next = list_va;
+    list->prev = list_va;
+    list->length = 0;
+    list->capacity = capacity;
+    list->node_bytes = node_bytes;
+    const uint32_t allocator = guest_call(ALLOCATOR_NOW_VA, 0, 0, 0, NULL);
+    list->nodes = guest_thiscall(pool_allocator_vtable(allocator)->allocate, allocator, 2, request);
+    list->owns_nodes = 1;
+    guest_thiscall(POOL_THREAD_VA, list_va + (uint32_t)offsetof(NodePoolList, length), 0, NULL);
+    list->taken = 0;
+}
+
+/* 0x000F8D40: at the start, make the list behind the global at 0x00285D48 (550 nodes of 16 bytes, 0x000F8C90) and
+ * work out the size of the screen, and 1 / width and 1 / height, as floats from the settings' whole numbers. */
+#define LIST16_INIT_VA       0x000F8C90u     /* thiscall (capacity) -> the list; not readable yet */
+#define NODE_POOL_ALLOCATE_VA 0x0006B6F0u    /* (bytes) */
+#define SCREEN_LIST_GLOBAL_VA 0x00285D48u
+#define SCREEN_SIZE_VA       0x00285D50u     /* ScreenSize */
+#define SCREEN_SETTINGS_GLOBAL_VA 0x00250E60u
+enum { SCREEN_LIST_NODES = 550 };
+typedef struct { uint8_t bytes[16]; } PooledNode16;
+typedef struct { float width, height, per_width, per_height; } ScreenSize;
+typedef struct { uint8_t unknown_0x000[0x228]; int32_t width, height; } ScreenSettings;
+_Static_assert(offsetof(ScreenSettings, width) == 0x228, "ScreenSettings layout");
+
+static void screen_list_and_size_make(uint32_t passing)
+{
+    const uint32_t bytes = sizeof(NodePoolList), nodes = SCREEN_LIST_NODES;
+    const uint32_t list = guest_thiscall(NODE_POOL_ALLOCATE_VA, passing, 1, &bytes);
+    GUEST_U32(SCREEN_LIST_GLOBAL_VA) = list ? guest_thiscall(LIST16_INIT_VA, list, 1, &nodes) : 0;
+
+    const ScreenSettings *settings = GUEST(const ScreenSettings, GUEST_U32(SCREEN_SETTINGS_GLOBAL_VA));
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA);
+    const float width = (float)settings->width, height = (float)settings->height;
+    *GUEST(ScreenSize, SCREEN_SIZE_VA) = (ScreenSize){ width, height, one / width, one / height };
+}
+
+/* no arguments; plain ret; no result is read */
+void lists_glue_screen_list_and_size_make(void)
+{
+    screen_list_and_size_make(g_ecx);
+    guest_return(0);
+}
+
+int lists_writes_screen_list_and_size_make(GuestRange *out, int max)
+{
+    const uint32_t bytes[2] = { sizeof(NodePoolList), SCREEN_LIST_NODES * (uint32_t)sizeof(PooledNode16) };
+    uint32_t made[2];
+    int n = add_write_range(out, max, 0, SCREEN_LIST_GLOBAL_VA, sizeof(uint32_t));
+    n = add_write_range(out, max, n, SCREEN_SIZE_VA, sizeof(ScreenSize));
+    return memory_alloc_run_writes(out, max, n, bytes, 2, made);
+}
+
+/* 0x000FD750: at the start, make the message queue behind the global at 0x00285DC8: 100 nodes of 28 bytes. */
+#define LIST28_INIT_VA 0x000FD6F0u           /* thiscall (capacity) -> the list; not readable yet */
+enum { QUEUE_NODES = 100 };
+typedef struct { uint8_t bytes[28]; } PooledNode28;
+
+static void message_queue_make(uint32_t passing)
+{
+    const uint32_t bytes = sizeof(NodePoolList), nodes = QUEUE_NODES;
+    const uint32_t list = guest_thiscall(NODE_POOL_ALLOCATE_VA, passing, 1, &bytes);
+    GUEST_U32(QUEUE_VA) = list ? guest_thiscall(LIST28_INIT_VA, list, 1, &nodes) : 0;
+}
+
+/* no arguments; plain ret; no result is read */
+void lists_glue_message_queue_make(void)
+{
+    message_queue_make(g_ecx);
+    guest_return(0);
+}
+
+int lists_writes_message_queue_make(GuestRange *out, int max)
+{
+    const uint32_t bytes[2] = { sizeof(NodePoolList), QUEUE_NODES * (uint32_t)sizeof(PooledNode28) };
+    uint32_t made[2];
+    return memory_alloc_run_writes(out, max, add_write_range(out, max, 0, QUEUE_VA, sizeof(uint32_t)), bytes, 2, made);
+}
+
+/* 0x000FEFB0: at the start, get the list of players' controllers ready (the global at 0x00258474, 10 nodes of
+ * 16 bytes), then their records and what is plugged in (0x000FF4F0, which asks the Xbox library). */
+#define CONTROLLER_RECORDS_MAKE_VA 0x000FF4F0u   /* (); not readable yet */
+enum { CONTROLLER_LIST_NODES = 10 };
+
+static void controllers_make(void)
+{
+    const uint32_t list = GUEST_U32(KEY_INDEX_LIST_VA), nodes = CONTROLLER_LIST_NODES;
+    if (list)
+        guest_thiscall(LIST16_INIT_VA, list, 1, &nodes);
+    guest_thiscall(CONTROLLER_RECORDS_MAKE_VA, 0, 0, NULL);
+}
+
+/* no arguments; plain ret, by a tail jump; no result is read. The library keeps state of its own:
+ * lod_writes_decline. */
+void lists_glue_controllers_make(void)
+{
+    controllers_make();
+    guest_return(0);
+}
+
+/* 0x000F86C0: a frame's step of the front end: hand the controllers' changes over (0x000FFE50), then keep the
+ * tree of its parts up to date (0x000FEEA0). */
+#define CONTROLLER_CHANGES_VA 0x000FFE50u    /* (); not readable yet */
+#define FRONT_END_PARTS_VA    0x000FEEA0u    /* (); not readable yet */
+
+static void front_end_step(void)
+{
+    guest_thiscall(CONTROLLER_CHANGES_VA, 0, 0, NULL);
+    guest_thiscall(FRONT_END_PARTS_VA, 0, 0, NULL);
+}
+
+/* no arguments; plain ret, by a tail jump; no result is read. Scripts run from both: lod_writes_decline. */
+void lists_glue_front_end_step(void)
+{
+    front_end_step();
+    guest_return(0);
+}
+
+/* 0x000FBF40: destroy a part of the front end that keeps a script's function and a list of members at +0x44:
+ * delete the members (0x000FBE50), let the function go, and empty the list. */
+#define VTABLE_235104        0x00235104u
+#define MEMBERS_DELETE_VA    0x000FBE50u     /* thiscall on the list (first, last); not readable yet */
+#define SCRIPT_UNREF_VA      0x00139270u     /* thiscall on the script state (reference) */
+#define MEMBERS_ERASE_VA     0x000FACE0u     /* thiscall on the list (where the end goes, first, last) */
+#define SCRIPT_STATE_GLOBAL_VA 0x00285DA4u
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x2C];
+    uint32_t script_reference;   /* +0x30 */
+    uint8_t  unknown_0x34[0x10];
+    uint32_t first_member;       /* +0x44  the list */
+} ScriptedMembers;
+_Static_assert(offsetof(ScriptedMembers, script_reference) == 0x30, "ScriptedMembers layout");
+_Static_assert(offsetof(ScriptedMembers, first_member) == 0x44, "ScriptedMembers layout");
+
+static void scripted_members_destroy(uint32_t self, uint32_t end_out_va)
+{
+    ScriptedMembers *o = GUEST(ScriptedMembers, self);
+    const uint32_t list = self + (uint32_t)offsetof(ScriptedMembers, first_member);
+
+    o->vtable = VTABLE_235104;
+    const uint32_t members[2] = { o->first_member, list };
+    guest_thiscall(MEMBERS_DELETE_VA, list, 2, members);
+    const uint32_t reference = o->script_reference;
+    guest_thiscall(SCRIPT_UNREF_VA, GUEST_U32(SCRIPT_STATE_GLOBAL_VA), 1, &reference);
+    const uint32_t rest[3] = { end_out_va, o->first_member, list };
+    guest_thiscall(MEMBERS_ERASE_VA, list, 3, rest);
+}
+
+/* thiscall, no arguments; plain ret; one local, two saved registers; no result is read. The members are of
+ * any class: lod_writes_decline. */
+void lists_glue_scripted_members_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    scripted_members_destroy(g_ecx, entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* thiscall, one argument, ret 4, three saved registers; the list is the result */
+void lists_glue_pooled_list_init_bytes24(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, capacity = guest_arg(0);
+    g_esp = entry - 12u;
+    pooled_list_init(self, capacity, (uint32_t)sizeof(PooledNode24));
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+void lists_glue_pooled_list_init_bytes100(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, capacity = guest_arg(0);
+    g_esp = entry - 12u;
+    pooled_list_init(self, capacity, (uint32_t)sizeof(PooledNode100));
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+void lists_glue_pooled_list_init_bytes20(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, capacity = guest_arg(0);
+    g_esp = entry - 12u;
+    pooled_list_init(self, capacity, (uint32_t)sizeof(PooledNode20));
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* the list and its nodes' block, whole */
+static int pooled_list_init_writes(GuestRange *out, int max, uint32_t node_bytes)
+{
+    const int n = add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(NodePoolList));
+    return memory_alloc_16_object_writes(out, max, n, guest_arg(0) * node_bytes);
+}
+int lists_writes_pooled_list_init_bytes24(GuestRange *out, int max)
+{
+    return pooled_list_init_writes(out, max, (uint32_t)sizeof(PooledNode24));
+}
+int lists_writes_pooled_list_init_bytes100(GuestRange *out, int max)
+{
+    return pooled_list_init_writes(out, max, (uint32_t)sizeof(PooledNode100));
+}
+int lists_writes_pooled_list_init_bytes20(GuestRange *out, int max)
+{
+    return pooled_list_init_writes(out, max, (uint32_t)sizeof(PooledNode20));
+}
+
+/* 0x00061920: take down three such lists that lie together, from the last to the first: give back every
+ * node, and free the nodes' block when it is the list's own. */
+enum { LISTS_TOGETHER = 3, POOLED_NODES_DECLARED = 64 };
+
+static void pooled_lists_destroy(uint32_t lists_va, uint32_t out_va)
+{
+    for (uint32_t i = LISTS_TOGETHER; i-- > 0; ) {
+        const uint32_t list_va = lists_va + i * (uint32_t)sizeof(NodePoolList);
+        const NodePoolList *list = GUEST(const NodePoolList, list_va);
+        const uint32_t all[3] = { out_va, list->next, list_va };
+        guest_thiscall(NODES_ERASE_VA, list_va, 3, all);
+        if (list->owns_nodes) {
+            const uint32_t allocator = guest_call(ALLOCATOR_NOW_VA, 0, 0, 0, NULL);
+            guest_thiscall(pool_allocator_vtable(allocator)->release, allocator, 1, &list->nodes);
+        }
+    }
+}
+
+/* thiscall, plain ret; a local and two saved registers; its caller 0x000619C0 reads no result */
+void lists_glue_pooled_lists_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    pooled_lists_destroy(g_ecx, entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the three lists, the two links of every node in them, and the frees; -1 for longer lists */
+int lists_writes_pooled_lists_destroy(GuestRange *out, int max)
+{
+    uint32_t blocks[LISTS_TOGETHER];
+    int count = 0, nodes = 0;
+    int n = add_write_range(out, max, 0, g_ecx, LISTS_TOGETHER * (uint32_t)sizeof(NodePoolList));
+    for (uint32_t i = 0; i < LISTS_TOGETHER; i++) {
+        const uint32_t list_va = g_ecx + i * (uint32_t)sizeof(NodePoolList);
+        const NodePoolList *list = GUEST(const NodePoolList, list_va);
+        for (uint32_t node = list->next; node != list_va; node = GUEST_U32(node)) {
+            if (++nodes > POOLED_NODES_DECLARED)
+                return -1;
+            n = add_write_range(out, max, n, node, 2 * sizeof(uint32_t));
+        }
+        if (list->owns_nodes)
+            blocks[count++] = list->nodes;
+    }
+    return n < 0 ? -1 : memory_free_many_writes(out, max, n, blocks, count);
+}
+
+/* 0x0006D560: a list of marked objects (at +0x38 of its owner, each with the hash of its name): the one
+ * with this name is not marked any more; its own sub-object is told, and it leaves the list. */
+#define MARK_NAME_HASH_VA 0x000D54A0u        /* registers: string, starting value */
+typedef struct { uint32_t next, prev, object, name_hash; } MarkNode;                            /* +0x08, +0x0C */
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t told_vtable;        /* +0x14  a sub-object */
+    uint8_t  unknown_0x18[0xA8];
+    uint8_t  marked;             /* +0xC0 */
+} MarkedObject;
+_Static_assert(offsetof(MarkedObject, told_vtable) == 0x14, "MarkedObject layout");
+_Static_assert(offsetof(MarkedObject, marked) == 0xC0, "MarkedObject layout");
+typedef struct { uint8_t unknown_0x00[0x38]; NodePoolList marks; } MarksOwner;                   /* +0x38 */
+_Static_assert(offsetof(MarksOwner, marks) == 0x38, "MarksOwner layout");
+
+static uint32_t mark_node_find(uint32_t list_va, uint32_t name_hash)
+{
+    for (uint32_t node = GUEST(const NodePoolList, list_va)->next; node != list_va; node = GUEST(const MarkNode, node)->next)
+        if (GUEST(const MarkNode, node)->name_hash == name_hash)
+            return node;
+    return 0;
+}
+
+static void pooled_list_give_back(NodePoolList *list, uint32_t node_va)
+{
+    MarkNode *node = GUEST(MarkNode, node_va);
+    const uint32_t next = node->next, prev = node->prev;
+    GUEST(MarkNode, prev)->next = next;
+    GUEST(MarkNode, next)->prev = prev;
+    node->prev = 0;
+    list->length--;
+    node->next = list->free;
+    list->free = node_va;
+    list->taken--;
+}
+
+static void marked_object_release(uint32_t owner_va, uint32_t name)
+{
+    static const uint32_t off = 0;
+    const uint32_t list_va = owner_va + (uint32_t)offsetof(MarksOwner, marks);
+    const uint32_t node_va = mark_node_find(list_va, guest_call(MARK_NAME_HASH_VA, name, 0, 0, NULL));
+    if (!node_va)
+        return;
+    const MarkNode *node = GUEST(const MarkNode, node_va);
+    GUEST(MarkedObject, node->object)->marked = 0;
+    const uint32_t told = node->object + (uint32_t)offsetof(MarkedObject, told_vtable);
+    guest_thiscall(GUEST_U32(GUEST_U32(told)), told, 1, &off);
+    pooled_list_give_back(GUEST(NodePoolList, list_va), node_va);
+}
+
+/* thiscall (name), ret 4, two saved registers; its caller reads no result. The sub-object's method:
+ * objects_writes_decline. */
+void lists_glue_marked_object_release(void)
+{
+    const uint32_t entry = g_esp, name = guest_arg(0);
+    g_esp = entry - 8u;
+    marked_object_release(g_ecx, name);
+    g_esp = entry;
+    guest_return(4);
+}
+
+
+/* 0x000E5270: undo set_release_links_of_kind (0x000E5220) for the members of a kind: take the mark off
+ * and put each back into the cells its sphere touches (0x000E2AB0). */
+#define NODE_CELLS_PLACE_VA 0x000E2AB0u      /* thiscall () */
+
+static void set_place_kind(const MemberSetHolder *holder, int32_t kind)
+{
+    uint32_t member_va = GUEST(const MemberSet, holder->set)->first_member;
+
+    while (member_va) {
+        SetMember *m = GUEST(SetMember, member_va);
+        if (member_has_kind(m, kind)) {
+            m->flags &= ~MEMBER_LINKS_RELEASED;
+            guest_thiscall(NODE_CELLS_PLACE_VA, member_va, 0, NULL);
+        }
+        member_va = m->next;
+    }
+}
+
+/* thiscall (kind); ret 4; two saved registers; its callers use no result. Several members take cells
+ * from one pool in turn, which is not worked out here: lod_writes_decline. */
+void lists_glue_set_place_kind(void)
+{
+    const uint32_t entry = g_esp;
+    const int32_t kind = (int32_t)guest_arg(0);
+    g_esp = entry - 8u;
+    set_place_kind(GUEST(const MemberSetHolder, g_ecx), kind);
+    g_esp = entry;
+    guest_return(4);
+}
+
+
+/* 0x000F8C40: take a callback off the global list at 0x002583D0 that callback_list_append puts it on; a
+ * callback that is not on the list is passed over. */
+static void callback_list_remove(uint32_t callback)
+{
+    CallbackNode *list = GUEST(CallbackNode, CALLBACK_LIST_VA);
+    uint32_t node_va = list->next;
+    while (node_va != CALLBACK_LIST_VA && GUEST(const CallbackNode, node_va)->value != callback)
+        node_va = GUEST(const CallbackNode, node_va)->next;
+    if (node_va == CALLBACK_LIST_VA)
+        return;
+
+    CallbackNode *node = GUEST(CallbackNode, node_va);
+    const uint32_t next = node->next, prev = node->prev;
+    GUEST(CallbackNode, prev)->next = next;
+    GUEST(CallbackNode, next)->prev = prev;
+    node->next = 0;
+    node->prev = 0;
+    game_free(node_va);
+    list->value--;
+}
+
+/* the callback comes in ecx; plain ret; what eax holds depends on the path and no caller reads it */
+void lists_glue_callback_list_remove(void)
+{
+    callback_list_remove(g_ecx);
+    guest_return(0);
+}
+
+/* the list, the node, its neighbours' links to it, and the free of the node */
+int lists_writes_callback_list_remove(GuestRange *out, int max)
+{
+    const uint32_t callback = g_ecx;
+    int n = add_write_range(out, max, 0, CALLBACK_LIST_VA, (uint32_t)sizeof(CallbackNode));
+    uint32_t node = GUEST(const CallbackNode, CALLBACK_LIST_VA)->next;
+    while (node != CALLBACK_LIST_VA && GUEST(const CallbackNode, node)->value != callback)
+        node = GUEST(const CallbackNode, node)->next;
+    if (node == CALLBACK_LIST_VA)
+        return n;
+    n = add_write_range(out, max, n, node, (uint32_t)sizeof(CallbackNode));
+    n = add_write_range(out, max, n, GUEST(const CallbackNode, node)->next, (uint32_t)sizeof(CallbackNode));
+    n = add_write_range(out, max, n, GUEST(const CallbackNode, node)->prev, (uint32_t)sizeof(CallbackNode));
+    return memory_free_writes(out, max, n, node);
+}
+
+/* 0x000F8C90, 0x000FD6F0, 0x001030D0: an empty list with a store of its own for a fixed number of nodes,
+ * all of them threaded on the free list. The three differ only in the size of a node: 0x10 for the pair
+ * set, 0x1C for the message queue, 0x20 for the pieces of a text. The store comes from the allocator in
+ * force (slot +0x04), and the list remembers that it is its own to give back. */
+#define NODE_STORE_CONTEXT_VA 0x000D8110u        /* () -> the allocator in force */
+#define NODE_STORE_THREAD_VA  0x000507B0u        /* thiscall () */
+enum { NODE_STORE_ALIGNMENT = 0x10, PAIR_NODE_BYTES = 0x10, QUEUE_NODE_BYTES = 0x1C, TEXT_PIECE_NODE_BYTES = 0x20 };
+typedef struct { uint32_t unknown_0x00, allocate; } NodeStoreAllocator;                  /* +0x04  (bytes, alignment) */
+typedef struct {
+    uint32_t used;               /* +0x00 */
+    uint32_t capacity;           /* +0x04 */
+    uint32_t node_bytes;         /* +0x08 */
+    uint32_t nodes;              /* +0x0C */
+    uint8_t  owned;              /* +0x10 */
+    uint8_t  unknown_0x11[3];
+    uint32_t free_list;          /* +0x14  set by the threading */
+} NodeStore;
+typedef struct {
+    uint32_t  next, prev;        /* +0x00  itself when it is empty */
+    NodeStore store;             /* +0x08 */
+    uint32_t  count;             /* +0x20 */
+} StoredList;
+_Static_assert(offsetof(StoredList, store.owned) == 0x18, "StoredList layout");
+_Static_assert(offsetof(StoredList, count) == 0x20, "StoredList layout");
+_Static_assert(sizeof(StoredList) == 0x24, "StoredList size");
+
+static uint32_t stored_list_construct(uint32_t list_va, uint32_t capacity, uint32_t node_bytes)
+{
+    StoredList *list = GUEST(StoredList, list_va);
+    const uint32_t request[2] = { capacity * node_bytes, NODE_STORE_ALIGNMENT };
+    list->next = list_va;
+    list->prev = list_va;
+    list->store.capacity = capacity;
+    list->store.used = 0;
+    list->store.node_bytes = node_bytes;
+    const uint32_t context = guest_thiscall(NODE_STORE_CONTEXT_VA, 0, 0, NULL);
+    list->store.nodes = guest_thiscall(GUEST(const NodeStoreAllocator, GUEST_U32(context))->allocate, context, 2, request);
+    list->store.owned = 1;
+    guest_thiscall(NODE_STORE_THREAD_VA, list_va + (uint32_t)offsetof(StoredList, store), 0, NULL);
+    list->count = 0;
+    return list_va;
+}
+
+static uint32_t pair_list_construct(uint32_t list_va, uint32_t capacity)
+{
+    return stored_list_construct(list_va, capacity, PAIR_NODE_BYTES);
+}
+
+static uint32_t queue_list_construct(uint32_t list_va, uint32_t capacity)
+{
+    return stored_list_construct(list_va, capacity, QUEUE_NODE_BYTES);
+}
+
+static uint32_t text_piece_list_construct(uint32_t list_va, uint32_t capacity)
+{
+    return stored_list_construct(list_va, capacity, TEXT_PIECE_NODE_BYTES);
+}
+
+/* all three: thiscall (capacity); ret 4; eax = the list */
+void lists_glue_pair_list_construct(void)
+{
+    g_eax = pair_list_construct(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+void lists_glue_queue_list_construct(void)
+{
+    g_eax = queue_list_construct(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+void lists_glue_text_piece_list_construct(void)
+{
+    g_eax = text_piece_list_construct(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+/* The list, the allocation and the nodes. -1 when the allocator would refuse: the threading would then
+ * store at the bottom of memory. */
+int memory_alloc_run_writes(GuestRange *out, int max, int n, const uint32_t *bytes, int count, uint32_t *made);
+static int stored_list_ranges(GuestRange *out, int max, uint32_t node_bytes)
+{
+    const uint32_t bytes = guest_arg(0) * node_bytes;
+    uint32_t nodes = 0;
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(StoredList));
+    n = memory_alloc_run_writes(out, max, n, &bytes, 1, &nodes);
+    return nodes ? n : -1;
+}
+
+int lists_writes_pair_list_construct(GuestRange *out, int max) { return stored_list_ranges(out, max, PAIR_NODE_BYTES); }
+int lists_writes_queue_list_construct(GuestRange *out, int max) { return stored_list_ranges(out, max, QUEUE_NODE_BYTES); }
+int lists_writes_text_piece_list_construct(GuestRange *out, int max)
+{
+    return stored_list_ranges(out, max, TEXT_PIECE_NODE_BYTES);
+}
+
+/* 0x000F2B20: make a map of square cells with a pool of links for the objects in them: every link free and
+ * chained to the next one, every cell empty. The chain is ended one link early, so the pool's last link is
+ * never handed out; and the counters are 16 bits wide, so more than 0x10000 links or cells would never end
+ * (both kept). */
+typedef struct {
+    uint32_t links;              /* +0x00  LinkEntry[] */
+    uint32_t bucket_tails;       /* +0x04  uint16_t[columns x rows] */
+    int32_t  columns, rows;      /* +0x08 */
+    uint16_t free_head;          /* +0x10 */
+    uint16_t unknown_0x12;
+    float    cell_size;          /* +0x14 */
+    float    cells_per_unit;     /* +0x18 */
+    float    origin_x, origin_y; /* +0x1C */
+    uint32_t last_rect[4];       /* +0x24  no cells yet: -1 each */
+} NewCellMap;
+_Static_assert(offsetof(NewCellMap, cell_size) == 0x14, "NewCellMap layout");
+_Static_assert(offsetof(NewCellMap, last_rect) == 0x24, "NewCellMap layout");
+_Static_assert(sizeof(NewCellMap) == 0x34, "NewCellMap size");
+typedef struct { int32_t links, columns, rows; float cell_size; uint32_t origin; } CellMapPlan;       /* the arguments */
+
+static uint32_t cell_links_make(int32_t count)
+{
+    const uint32_t bytes = (uint32_t)count * (uint32_t)sizeof(LinkEntry);
+    const uint32_t links_va = guest_thiscall(HEAP_ALLOC_16_VA, 0, 1, &bytes);
+    for (int32_t i = 0; links_va && i < count; i++)
+        GUEST(LinkEntry, links_va)[i] = (LinkEntry){ LINK_NONE, LINK_NONE, LINK_NONE, -1, 0 };
+    return links_va;
+}
+
+static void cell_links_chain(uint32_t links_va, int32_t count)
+{
+    const int32_t last = count - 1;
+    uint16_t link = 0;
+    LinkEntry *links = GUEST(LinkEntry, links_va);
+    while (link < last) {
+        links[link].chain = (uint16_t)(link + 1);
+        link++;
+    }
+    links[(int32_t)link - 1].chain = LINK_NONE;
+}
+
+static uint32_t cell_map_construct(uint32_t map_va, const CellMapPlan *plan)
+{
+    NewCellMap *map = GUEST(NewCellMap, map_va);
+    const float *origin = GUEST(const float, plan->origin);
+    const int32_t cells = plan->columns * plan->rows;
+    const uint32_t tail_bytes = (uint32_t)cells * (uint32_t)sizeof(uint16_t);
+
+    map->links = cell_links_make(plan->links);
+    map->bucket_tails = guest_thiscall(HEAP_ALLOC_16_VA, 0, 1, &tail_bytes);
+    map->rows = plan->rows;
+    map->columns = plan->columns;
+    map->free_head = 0;
+    map->cell_size = plan->cell_size;
+    map->cells_per_unit = *GUEST(const float, GAME_FLOAT_1_VA) / plan->cell_size;
+    map->origin_x = origin[0];
+    map->origin_y = origin[1];
+    for (int i = 0; i < 4; i++)
+        map->last_rect[i] = UINT32_MAX;
+    cell_links_chain(map->links, plan->links);
+    for (uint16_t cell = 0; cell < cells; cell++)
+        GUEST(uint16_t, map->bucket_tails)[cell] = LINK_NONE;
+    return map_va;
+}
+
+/* thiscall (links, columns, rows, cell size, origin); ret 0x14; eax = the map */
+void lists_glue_cell_map_construct(void)
+{
+    const uint32_t map = g_ecx;
+    CellMapPlan plan;
+    memcpy(&plan, GUEST(const void, g_esp + 4u), sizeof plan);
+    g_eax = cell_map_construct(map, &plan);
+    guest_return(sizeof plan);
+}
+
+/* The map and both blocks. -1 for a pool of one link or none, whose chain would be ended in front of the
+ * block, and when the allocator refuses. A map of 20000 links is 240 KB: more than the harness holds. */
+int lists_writes_cell_map_construct(GuestRange *out, int max)
+{
+    const uint32_t bytes[2] = { guest_arg(0) * (uint32_t)sizeof(LinkEntry),
+                                guest_arg(1) * guest_arg(2) * (uint32_t)sizeof(uint16_t) };
+    uint32_t made[2] = { 0, 0 };
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(NewCellMap));
+    if ((int32_t)guest_arg(0) < 2)
+        return -1;
+    n = memory_alloc_run_writes(out, max, n, bytes, 2, made);
+    return made[0] && made[1] ? n : -1;
+}
+
+/* 0x00105400: erase the nodes [first, last) of a list whose nodes come from its own store, and have the
+ * object each one holds taken care of (slot +0x24, with 1). A node goes back to the store before its
+ * object is told; a node without an object is only given back. */
+typedef struct {
+    uint32_t next, prev, unknown_0x08;               /* +0x00 */
+    uint32_t count;              /* +0x0C */
+    uint8_t  unknown_0x10[0x10];
+    uint32_t free_list;          /* +0x20 */
+    uint32_t taken;              /* +0x24 */
+} HeldObjectList;
+_Static_assert(offsetof(HeldObjectList, free_list) == 0x20, "HeldObjectList layout");
+typedef struct { uint32_t unknown_0x00[2], delete_self; } HeldObjectClass;               /* +0x08  (flags) */
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t let_go; } HeldPartClass;           /* +0x24  (flags) */
+_Static_assert(offsetof(HeldPartClass, let_go) == 0x24, "HeldPartClass layout");
+
+static void held_object_list_erase(uint32_t list_va, uint32_t first, uint32_t last)
+{
+    HeldObjectList *list = GUEST(HeldObjectList, list_va);
+    const uint32_t flags = 1;
+    uint32_t node_va = first;
+    while (node_va != last) {
+        EntryNode *node = GUEST(EntryNode, node_va);
+        const uint32_t object = node->entry, next = node->next, prev = node->prev;
+        GUEST(EntryNode, prev)->next = next;
+        GUEST(EntryNode, next)->prev = prev;
+        node->next = 0;
+        node->prev = 0;
+        list->count--;
+        node->next = list->free_list;
+        list->free_list = node_va;
+        list->taken--;
+        if (object)
+            guest_thiscall(GUEST(const HeldPartClass, GUEST_U32(object))->let_go, object, 1, &flags);
+        node_va = next;
+    }
+}
+
+/* thiscall (first, last); ret 8; no result: no caller reads one. The objects are of many classes:
+ * lists_writes_decline. */
+void lists_glue_held_object_list_erase(void)
+{
+    held_object_list_erase(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+/* 0x000FBE50: erase the links [first, last) of an intrusive list and delete the object each belongs to
+ * (slot +0x08). The link is cleared before its object is deleted; an empty link is only taken off. */
+static void intrusive_list_delete_range(uint32_t list_va, uint32_t first, uint32_t last)
+{
+    IntrusiveList *list = GUEST(IntrusiveList, list_va);
+    const uint32_t flags = 1;
+    uint32_t link_va = first;
+    while (link_va != last) {
+        IntrusiveLink *link = GUEST(IntrusiveLink, link_va);
+        const uint32_t object = link->item, next = link->next, prev = link->prev;
+        GUEST(IntrusiveLink, prev)->next = next;
+        GUEST(IntrusiveLink, next)->prev = prev;
+        link->next = 0;
+        link->prev = 0;
+        link->item = 0;
+        list->count--;
+        if (object)
+            guest_thiscall(GUEST(const HeldObjectClass, GUEST_U32(object))->delete_self, object, 1, &flags);
+        link_va = next;
+    }
+}
+
+/* thiscall (first, last); ret 8; no result: both callers go on to something else. Whatever the objects'
+ * destructors write: lists_writes_decline. */
+void lists_glue_intrusive_list_delete_range(void)
+{
+    intrusive_list_delete_range(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+/* 0x00104E90: put an object on the world's list of objects to be deleted when the step ends (0x00105170
+ * empties it), once: the first time, the object is told first (slot +0x04). */
+#define LIST_ADD_ONCE_VA 0x0009E310u             /* thiscall (value); the list is at +0x10 of what it is given */
+typedef struct { uint32_t unknown_0x00, leaving; } DoomedObjectClass;                    /* +0x04  () */
+typedef struct {
+    uint8_t   unknown_0x00[0x3064];
+    uint8_t   doomed_holder[0x10];                   /* +0x3064 */
+    EntryNode doomed;            /* +0x3074  the list's head */
+} WorldDoomed;
+_Static_assert(offsetof(WorldDoomed, doomed_holder) == 0x3064, "WorldDoomed layout");
+_Static_assert(offsetof(WorldDoomed, doomed) == 0x3074, "WorldDoomed layout");
+
+static void world_doom_object(uint32_t world_va, uint32_t object)
+{
+    const uint32_t head = world_va + (uint32_t)offsetof(WorldDoomed, doomed);
+    uint32_t node = GUEST(const EntryNode, head)->next;
+    while (node != head && GUEST(const EntryNode, node)->entry != object)
+        node = GUEST(const EntryNode, node)->next;
+    if (node != head)
+        return;
+    guest_thiscall(GUEST(const DoomedObjectClass, GUEST_U32(object))->leaving, object, 0, NULL);
+    guest_thiscall(LIST_ADD_ONCE_VA, world_va + (uint32_t)offsetof(WorldDoomed, doomed_holder), 1, &object);
+}
+
+/* thiscall (object); ret 4; no result. What an object does when it leaves is its own affair:
+ * lists_writes_decline. */
+void lists_glue_world_doom_object(void)
+{
+    world_doom_object(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int lists_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x000FFE50: hand the player's object what his controller holds at the moment, as messages on the
+ * global queue, all delivered at the end: one for each entry of the controller's record (or of all
+ * four, while no record is the player's), two settings, the numbers 0..3, and a last one. */
+#define CONTROL_FOCUS_PTR_VA    0x00258548u  /* -> ControlFocus */
+#define CONTROL_RECORD_KEY      0x540EBAEDu
+#define CONTROL_RECORD_FIND_VA  0x000FEF00u  /* ecx = key -> the record's handle, or 0 */
+#define CONTROL_HANDLE_INDEX_VA 0x000FF100u  /* thiscall (): the record's number */
+#define CONTROL_RECORD_VA       0x000FF250u  /* ecx = number -> the record */
+#define CONTROL_ENTRY_COUNT_VA  0x000FF1A0u  /* thiscall () */
+#define CONTROL_ENTRY_VA        0x000FF1C0u  /* thiscall (i) */
+#define CONTROL_SETTING_VA      0x000FF270u  /* ecx = which -> its value */
+#define QUEUE_DELIVER_ALL_VA    0x000FDAC0u
+enum { CONTROL_RECORDS = 4, CONTROL_NUMBERS = 4 };
+enum { CONTROL_ENTRY_ONCE = 2, CONTROL_ENTRY_LAST_VALUED = 4 };
+enum { CONTROL_KIND_LAST = 0x0F, CONTROL_KIND_SETTING = 0x10, CONTROL_KIND_NUMBER = 0x11 };
+enum { CONTROL_SETTING_FIRST = 8, CONTROL_SETTING_SECOND = 9 };
+
+typedef struct {
+    uint32_t object;             /* +0x00  who the messages are for */
+    uint8_t  once_is_enough;     /* +0x04 */
+} ControlFocus;
+typedef struct { uint32_t unknown_0x00; uint8_t listens; } ControlledObject;              /* +0x04 */
+typedef struct { uint32_t name, kind, value; } ControlEntry;
+typedef struct { uint32_t subject, kind; FlagWord flag; uint32_t value, name; } ControlMessage;
+_Static_assert(sizeof(ControlMessage) == sizeof(QueueMessage), "ControlMessage size");
+
+static const ControlFocus *control_focus(void)
+{
+    return GUEST(const ControlFocus, GUEST_U32(CONTROL_FOCUS_PTR_VA));
+}
+
+/* only the low byte of the flag word is set, as in 0x000FDF40 (kept) */
+static void control_message_push(uint32_t message_va, uint32_t kind, bool flag, uint32_t value, uint32_t name)
+{
+    ControlMessage *m = GUEST(ControlMessage, message_va);
+    m->subject = control_focus()->object;
+    m->kind = kind;
+    m->flag.flag = flag;
+    m->value = value;
+    m->name = name;
+    guest_thiscall(QUEUE_PUSH_TRACKED_VA, message_va, 0, NULL);
+}
+
+/* An entry of the kind 2 is told only the first time while one is enough. */
+static void control_record_tell(uint32_t message_va, uint32_t record_va)
+{
+    bool told = false;
+    for (uint32_t i = 0; i < guest_thiscall(CONTROL_ENTRY_COUNT_VA, record_va, 0, NULL); i++) {
+        const ControlEntry *entry = GUEST(const ControlEntry, guest_thiscall(CONTROL_ENTRY_VA, record_va, 1, &i));
+        const int32_t kind = (int32_t)entry->kind;
+        const bool once = kind == CONTROL_ENTRY_ONCE;
+        const uint32_t value = kind >= CONTROL_ENTRY_ONCE && kind <= CONTROL_ENTRY_LAST_VALUED ? entry->value : 0;
+        if (told && once)
+            continue;
+        control_message_push(message_va, (uint32_t)kind, true, value, entry->name);
+        if (control_focus()->once_is_enough && once)
+            told = true;
+    }
+}
+
+static void control_state_tell(uint32_t message_va)
+{
+    const uint32_t object = control_focus()->object;
+    if (object && GUEST(const ControlledObject, object)->listens) {
+        const uint32_t handle = guest_thiscall(CONTROL_RECORD_FIND_VA, CONTROL_RECORD_KEY, 0, NULL);
+        for (uint32_t i = 0; i < CONTROL_RECORDS; i++)
+            if (!handle || guest_thiscall(CONTROL_HANDLE_INDEX_VA, handle, 0, NULL) == i)
+                control_record_tell(message_va, guest_thiscall(CONTROL_RECORD_VA, i, 0, NULL));
+        for (uint32_t which = CONTROL_SETTING_FIRST; which <= CONTROL_SETTING_SECOND; which++)
+            control_message_push(message_va, CONTROL_KIND_SETTING, true, guest_thiscall(CONTROL_SETTING_VA, which, 0, NULL), 0);
+        for (uint32_t number = 0; number < CONTROL_NUMBERS; number++)
+            control_message_push(message_va, CONTROL_KIND_NUMBER, true, number, 0);
+        control_message_push(message_va, CONTROL_KIND_LAST, false, 0, 0);
+    }
+    guest_thiscall(QUEUE_DELIVER_ALL_VA, 0, 0, NULL);
+}
+
+/* no arguments, not even ecx; plain ret; no result. The message is the frame's last 0x14 bytes. What
+ * the object does on hearing them has no bound: lists_writes_decline. */
+void lists_glue_control_state_tell(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x30u;
+    control_state_tell(entry - (uint32_t)sizeof(ControlMessage));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000FFD90: delete the object the messages above are for, and then the queue. */
+#define QUEUE_DESTROY_VA 0x000FE6B0u         /* (): the global queue and its peak */
+typedef struct { uint32_t unknown_0x00[2], destroy; } ControlledObjectClass;              /* +0x08  (1: free it too) */
+
+static void control_focus_delete(void)
+{
+    const uint32_t object = control_focus()->object, free_it = 1;
+    if (object) {
+        guest_thiscall(GUEST(const ControlledObjectClass, GUEST_U32(object))->destroy, object, 1, &free_it);
+        GUEST(ControlFocus, GUEST_U32(CONTROL_FOCUS_PTR_VA))->object = 0;
+    }
+    guest_thiscall(QUEUE_DESTROY_VA, 0, 0, NULL);      /* leaves whatever is in ecx there: not used */
+}
+
+/* no arguments; the original ends by jumping to the queue's, which takes none; no result. An object
+ * destroyed has no bound: lists_writes_decline. */
+void lists_glue_control_focus_delete(void)
+{
+    control_focus_delete();
+    guest_return(0);
+}
+
+
+/* ------------------------------------------------- pools filled eight objects at a time
+ *
+ * The parts of the running effects come from pools like ObjectPool. A pool that is out of free
+ * objects takes a block of eight from the level's own heap, up to its limit. An object keeps, after
+ * its own fields, the next one in the pool and its place in the block it came with (0 to 7), so the
+ * block can be found again when the pool is emptied. The pools differ in the object only. */
+#define CURRENT_MANAGER_VA   0x000DAAF0u   /* () -> the resource manager */
+#define RESOURCE_MANAGER_HOLDER_VA 0x00250B6Cu  /* -> ResourceManagerHolder */
+#define CONTEXT_PUSH_VA      0x000D8120u   /* thiscall (): makes this heap the current one */
+#define CONTEXT_POP_VA       0x000D8160u   /* () */
+#define PUSHING_CONSTRUCT_VA 0x001210B0u   /* thiscall () */
+#define PUSHING_DESTROY_VA   0x00121100u   /* thiscall () */
+#define PART_CONSTRUCT_A_VA  0x00121810u   /* thiscall () */
+#define PART_CONSTRUCT_B_VA  0x00121A70u   /* thiscall () */
+#define PLACED_OBJECT_CLASS_VA 0x00236798u
+
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t live;               /* +0x04  the ones in use */
+    uint32_t free;               /* +0x08 */
+    int32_t  made;               /* +0x0C  objects in all the blocks */
+    int32_t  free_count;         /* +0x10 */
+    int32_t  limit;              /* +0x14  no more blocks past this many; 0: no limit */
+} BlockPool;
+_Static_assert(offsetof(BlockPool, live) == offsetof(ObjectPool, live), "BlockPool layout");
+_Static_assert(offsetof(BlockPool, free_count) == offsetof(ObjectPool, released), "BlockPool layout");
+_Static_assert(sizeof(BlockPool) == 0x18, "BlockPool layout");
+
+enum { POOL_BLOCK_OBJECTS = 8 };
+typedef struct { uint32_t next; uint8_t place; uint8_t unknown[3]; } PoolTail;
+typedef struct { uint8_t object[0x08]; PoolTail tail; } Pooled10;    /* an EffectPushing (emitters.c), or a small one */
+typedef struct { uint8_t object[0x2C]; PoolTail tail; } Pooled34;
+typedef struct { uint8_t object[0x44]; PoolTail tail; } Pooled4C;
+typedef struct { uint8_t object[0xC0]; PoolTail tail; } PooledC8;
+_Static_assert(sizeof(Pooled10) == 0x10 && sizeof(Pooled34) == 0x34, "pooled object sizes");
+_Static_assert(sizeof(Pooled4C) == 0x4C && sizeof(PooledC8) == 0xC8, "pooled object sizes");
+
+/* What the pools differ in: the object's size, where its PoolTail is, and what makes a new one. */
+typedef struct { uint32_t bytes, tail; void (*construct)(uint32_t object_va); } PooledKind;
+
+/* The object of the pool 0x00118030 (what 0x001047C0 in objects.c places; 0x0011B980 sets the rest): a class,
+ * an empty list and an index of -1. */
+typedef struct {
+    uint32_t vtable;
+    uint32_t next, prev;         /* +0x04  the list's sentinel */
+    uint32_t field_0x0C;
+    uint16_t index;              /* +0x10 */
+} PooledPlacedObject;
+_Static_assert(offsetof(PooledPlacedObject, index) == 0x10, "PooledPlacedObject layout");
+
+static void pooled_leave_as_is(uint32_t object_va) { (void)object_va; }
+static void pushing_construct(uint32_t object_va) { guest_thiscall(PUSHING_CONSTRUCT_VA, object_va, 0, NULL); }
+static void part_construct_a(uint32_t object_va)  { guest_thiscall(PART_CONSTRUCT_A_VA, object_va, 0, NULL); }
+static void part_construct_b(uint32_t object_va)  { guest_thiscall(PART_CONSTRUCT_B_VA, object_va, 0, NULL); }
+
+static void placed_object_construct(uint32_t object_va)
+{
+    PooledPlacedObject *o = GUEST(PooledPlacedObject, object_va);
+    const uint32_t list_va = object_va + (uint32_t)offsetof(PooledPlacedObject, next);
+    o->vtable = PLACED_OBJECT_CLASS_VA;
+    o->field_0x0C = 0;
+    o->next = list_va;
+    o->prev = list_va;
+    o->index = 0xFFFFu;
+}
+
+static const PooledKind k_pooled_pushing = { sizeof(Pooled10), offsetof(Pooled10, tail), pushing_construct };
+static const PooledKind k_pooled_small   = { sizeof(Pooled10), offsetof(Pooled10, tail), pooled_leave_as_is };
+static const PooledKind k_pooled_34      = { sizeof(Pooled34), offsetof(Pooled34, tail), pooled_leave_as_is };
+static const PooledKind k_pooled_part_a  = { sizeof(Pooled4C), offsetof(Pooled4C, tail), part_construct_a };
+static const PooledKind k_pooled_part_b  = { sizeof(Pooled4C), offsetof(Pooled4C, tail), part_construct_b };
+static const PooledKind k_pooled_placed  = { sizeof(PooledC8), offsetof(PooledC8, tail), placed_object_construct };
+
+static PoolTail *pool_tail(uint32_t object_va, const PooledKind *kind) { return GUEST(PoolTail, object_va + kind->tail); }
+
+typedef struct { uint8_t unknown_0x000[0x3F0]; uint32_t heap; } LevelWithHeap;             /* +0x3F0 */
+typedef struct { uint32_t unknown_0x00, take, give_back; } LevelHeapClass;                 /* +0x04 (bytes, align), (block) */
+_Static_assert(offsetof(LevelWithHeap, heap) == 0x3F0, "LevelWithHeap layout");
+_Static_assert(offsetof(LevelHeapClass, give_back) == 0x08, "LevelHeapClass layout");
+
+static uint32_t level_heap_of(uint32_t manager_va)
+{
+    return GUEST(const LevelWithHeap, GUEST(const ResourceManager, manager_va)->level_va)->heap;
+}
+
+static uint32_t level_heap_take(uint32_t bytes)
+{
+    const uint32_t manager = guest_thiscall(CURRENT_MANAGER_VA, 0, 0, NULL), args[2] = { bytes, 0x10u };
+    guest_thiscall(CONTEXT_PUSH_VA, level_heap_of(manager), 0, NULL);
+    const uint32_t heap = level_heap_of(manager);
+    const uint32_t block = guest_thiscall(GUEST(const LevelHeapClass, GUEST_U32(heap))->take, heap, 2, args);
+    guest_thiscall(CONTEXT_POP_VA, 0, 0, NULL);
+    return block;
+}
+
+/* An object for use: a free one, or the last of a new block whose others become free ones. 0 when the
+ * pool may not grow, or the heap has no room. */
+static uint32_t block_pool_take(BlockPool *pool, const PooledKind *kind)
+{
+    uint32_t object = pool->free;
+    if (object) {
+        pool->free = pool_tail(object, kind)->next;
+        pool_tail(object, kind)->next = pool->live;
+        pool->free_count--;
+        pool->live = object;
+        return object;
+    }
+    if (pool->limit && pool->made >= pool->limit)
+        return 0;
+    object = level_heap_take(POOL_BLOCK_OBJECTS * kind->bytes);
+    if (!object)
+        return 0;
+    for (uint8_t place = 0; place < POOL_BLOCK_OBJECTS - 1; place++, object += kind->bytes) {
+        kind->construct(object);
+        pool_tail(object, kind)->place = place;
+        pool_tail(object, kind)->next = pool->free;
+        pool->free = object;
+        pool->free_count++;
+    }
+    kind->construct(object);
+    pool_tail(object, kind)->next = pool->live;
+    pool_tail(object, kind)->place = POOL_BLOCK_OBJECTS - 1;
+    pool->made += POOL_BLOCK_OBJECTS;
+    pool->live = object;
+    return object;
+}
+
+/* 0x001171C0: something that pushes particles about (EffectPushing in emitters.c), for 0x001173B0. */
+static uint32_t pushing_pool_take(uint32_t pool_va) { return block_pool_take(GUEST(BlockPool, pool_va), &k_pooled_pushing); }
+
+/* 0x001175E0, 0x001176A0: a part of an effect, of the class 0x00236F48 or 0x00236F78, for 0x00117ED0. */
+static uint32_t part_pool_a_take(uint32_t pool_va) { return block_pool_take(GUEST(BlockPool, pool_va), &k_pooled_part_a); }
+static uint32_t part_pool_b_take(uint32_t pool_va) { return block_pool_take(GUEST(BlockPool, pool_va), &k_pooled_part_b); }
+
+/* 0x00118030: an object of the class 0x00236798, for 0x001184A0. */
+static uint32_t placed_object_pool_take(uint32_t pool_va) { return block_pool_take(GUEST(BlockPool, pool_va), &k_pooled_placed); }
+
+/* 0x0011A420: a particle's place in an emitter (0x34 bytes, Particle in emitters.c), as they come from
+ * the heap, for the chains 0x0011A540 makes. */
+static uint32_t source_pool_take(uint32_t pool_va) { return block_pool_take(GUEST(BlockPool, pool_va), &k_pooled_34); }
+
+/* 0x0011CCE0: a link of a chain (0x0011D170 makes them), as it comes from the heap. */
+static uint32_t chain_link_pool_take(uint32_t pool_va) { return block_pool_take(GUEST(BlockPool, pool_va), &k_pooled_small); }
+
+/* thiscall, no arguments; eax = the object or 0; two or three registers saved before the calls */
+void lists_glue_pushing_pool_take(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    g_eax = pushing_pool_take(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_part_pool_a_take(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    g_eax = part_pool_a_take(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_part_pool_b_take(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    g_eax = part_pool_b_take(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_placed_object_pool_take(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    g_eax = placed_object_pool_take(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_source_pool_take(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = source_pool_take(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_chain_link_pool_take(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = chain_link_pool_take(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The heap every pool here takes from, found as the calls find it. */
+static uint32_t level_heap_now(void)
+{
+    return level_heap_of(GUEST(const ResourceManagerHolder, GUEST_U32(RESOURCE_MANAGER_HOLDER_VA))->manager_va);
+}
+
+static int context_stack_ranges(GuestRange *out, int max, int n)
+{
+    return add_write_range(out, max, n, context_owner() + (uint32_t)offsetof(ContextStack, entries),
+                           (uint32_t)(sizeof(ContextStack) - offsetof(ContextStack, entries)));
+}
+
+/* The pool, and either the free object's link, or the stack of current heaps, what the heap changes to
+ * hand out the block, and the block. -1 only when the heap would have to grow (memory.c). */
+static int block_pool_take_ranges(GuestRange *out, int max, const PooledKind *kind)
+{
+    const BlockPool *pool = GUEST(const BlockPool, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(BlockPool));
+    if (pool->free)
+        return add_write_range(out, max, n, pool->free + kind->tail, sizeof(uint32_t));
+    if (pool->limit && pool->made >= pool->limit)
+        return n;
+    n = context_stack_ranges(out, max, n);
+    return memory_heap_take_writes(out, max, n, level_heap_now(), POOL_BLOCK_OBJECTS * kind->bytes);
+}
+
+int lists_writes_pushing_pool_take(GuestRange *out, int max) { return block_pool_take_ranges(out, max, &k_pooled_pushing); }
+int lists_writes_part_pool_take(GuestRange *out, int max)    { return block_pool_take_ranges(out, max, &k_pooled_part_a); }
+int lists_writes_placed_object_pool_take(GuestRange *out, int max)  { return block_pool_take_ranges(out, max, &k_pooled_placed); }
+int lists_writes_source_pool_take(GuestRange *out, int max)  { return block_pool_take_ranges(out, max, &k_pooled_34); }
+
+/* ---- emptying them: every object must have been released */
+
+/* The first object of every block, from the free ones, chained in the order found. `leave`, if any, is
+ * called for each free object. */
+static uint32_t pool_blocks_collect(const BlockPool *pool, const PooledKind *kind, void (*leave)(uint32_t object_va))
+{
+    uint32_t first = 0, last = 0, next;
+    for (uint32_t object = pool->free; object; object = next) {
+        PoolTail *tail = pool_tail(object, kind);
+        next = tail->next;
+        if (tail->place == 0) {
+            if (first)
+                pool_tail(last, kind)->next = object;
+            else
+                first = object;
+            last = object;
+            tail->next = 0;
+        }
+        if (leave)
+            leave(object);
+    }
+    return first;
+}
+
+static void block_pool_empty(BlockPool *pool, const PooledKind *kind, void (*leave)(uint32_t object_va))
+{
+    uint32_t block = pool_blocks_collect(pool, kind, leave), next;
+    const uint32_t manager = guest_thiscall(CURRENT_MANAGER_VA, 0, 0, NULL);
+    guest_thiscall(CONTEXT_PUSH_VA, level_heap_of(manager), 0, NULL);
+    for (; block; block = next) {
+        const uint32_t heap = level_heap_of(manager);
+        next = pool_tail(block, kind)->next;
+        guest_thiscall(GUEST(const LevelHeapClass, GUEST_U32(heap))->give_back, heap, 1, &block);
+    }
+    guest_thiscall(CONTEXT_POP_VA, 0, 0, NULL);
+    pool->free = 0;
+    pool->made = 0;
+    pool->free_count = 0;
+}
+
+static void pushing_destroy(uint32_t object_va) { guest_thiscall(PUSHING_DESTROY_VA, object_va, 0, NULL); }
+
+/* 0x00116770, 0x00116820, 0x001168A0, 0x00117D50: give the blocks of a pool back to the level's heap, as
+ * the last step of its destruction: the pools of 0x00118030, 0x0011A420, 0x0011CCE0 and 0x001171C0. The
+ * last one's objects are destroyed first. */
+static void placed_object_pool_empty(uint32_t pool_va)     { block_pool_empty(GUEST(BlockPool, pool_va), &k_pooled_placed, NULL); }
+static void source_pool_empty(uint32_t pool_va)     { block_pool_empty(GUEST(BlockPool, pool_va), &k_pooled_34, NULL); }
+static void chain_link_pool_empty(uint32_t pool_va) { block_pool_empty(GUEST(BlockPool, pool_va), &k_pooled_small, NULL); }
+static void pushing_pool_empty(uint32_t pool_va)    { block_pool_empty(GUEST(BlockPool, pool_va), &k_pooled_pushing, pushing_destroy); }
+
+/* thiscall, no arguments; the callers, destructors, use no result; four registers saved (and one local
+ * in the last) */
+void lists_glue_placed_object_pool_empty(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    placed_object_pool_empty(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_source_pool_empty(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    source_pool_empty(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_chain_link_pool_empty(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    chain_link_pool_empty(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_pushing_pool_empty(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 20u;
+    pushing_pool_empty(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+int memory_free_many_writes(GuestRange *, int, int, const uint32_t *blocks, int count);     /* memory.c */
+
+/* The pool, the stack of current heaps, the free objects' links and classes that change, and what giving
+ * back the blocks changes in the heap. */
+static int block_pool_empty_ranges(GuestRange *out, int max, const PooledKind *kind, uint32_t destroyed_bytes)
+{
+    enum { MOST_BLOCKS = 256 };
+    uint32_t blocks[MOST_BLOCKS];
+    const uint32_t heap = level_heap_now();
+    int count = 0, n = add_write_range(out, max, 0, g_ecx, sizeof(BlockPool));
+
+    if (GUEST(const LevelHeapClass, GUEST_U32(heap))->give_back != HEAP_FREE_VA)
+        return -1;                       /* neither of the heap classes there are */
+    n = context_stack_ranges(out, max, n);
+    for (uint32_t object = GUEST(const BlockPool, g_ecx)->free; object && n >= 0; object = pool_tail(object, kind)->next) {
+        n = add_write_range(out, max, n, object, destroyed_bytes);
+        if (pool_tail(object, kind)->place != 0)
+            continue;
+        if (count == MOST_BLOCKS)
+            return -1;
+        blocks[count++] = object;
+        n = add_write_range(out, max, n, object + kind->tail, sizeof(uint32_t));
+    }
+    return n < 0 ? -1 : memory_free_many_writes(out, max, n, blocks, count);
+}
+
+int lists_writes_placed_object_pool_empty(GuestRange *out, int max)     { return block_pool_empty_ranges(out, max, &k_pooled_placed, 0); }
+int lists_writes_source_pool_empty(GuestRange *out, int max)     { return block_pool_empty_ranges(out, max, &k_pooled_34, 0); }
+int lists_writes_chain_link_pool_empty(GuestRange *out, int max) { return block_pool_empty_ranges(out, max, &k_pooled_small, 0); }
+int lists_writes_pushing_pool_empty(GuestRange *out, int max)    { return block_pool_empty_ranges(out, max, &k_pooled_pushing, sizeof(uint32_t)); }
+
+/* ------------------------------------------------- the 128 records at 0x00286798
+ *
+ * A Pool (above) of 128-byte records, with how many are in use, and a table entry found once. What
+ * 0x0010C790 starts takes a record each. */
+#define HEAP_IN_USE_VA        0x000D8110u     /* () -> the current heap */
+#define POOL_THREAD_VA        0x000507B0u     /* thiscall () */
+#define USED_RECORD_CONSTRUCT_VA 0x00113B50u  /* thiscall () -> the record */
+#define SUBJECT_TABLE_VA       0x00278A50u     /* -> the hash table 0x0010E3F0 looks in */
+#define TABLE_VALUE_VA        0x0010E3F0u     /* thiscall (key) -> the value, or 0 */
+enum { USED_POOL_RECORDS = 0x80, USED_RECORD_BYTES = 0x80 };
+typedef struct {
+    int32_t  used;               /* +0x00 */
+    int32_t  count;              /* +0x04 */
+    uint32_t element_size;       /* +0x08 */
+    uint32_t base;               /* +0x0C */
+    uint8_t  owns_base;          /* +0x10 */
+    uint8_t  unknown_0x11[3];
+    uint32_t free;               /* +0x14  each free record starts with the next one */
+    uint32_t subject_entry;       /* +0x18  the table's value for the key of the world's subject, once looked for and found */
+} UsedPool;
+_Static_assert(offsetof(UsedPool, count) == offsetof(Pool, count), "UsedPool layout");
+_Static_assert(offsetof(UsedPool, base) == offsetof(Pool, base), "UsedPool layout");
+_Static_assert(offsetof(UsedPool, free) == offsetof(Pool, free), "UsedPool layout");
+_Static_assert(sizeof(UsedPool) == 0x1C, "UsedPool size");
+
+/* 0x00113B10: construct it. A refused allocation is not looked for (kept). */
+static void used_pool_construct(uint32_t pool_va)
+{
+    UsedPool *pool = GUEST(UsedPool, pool_va);
+    const uint32_t args[2] = { USED_POOL_RECORDS * USED_RECORD_BYTES, 0x10u };
+    pool->used = 0;
+    pool->count = USED_POOL_RECORDS;
+    pool->element_size = USED_RECORD_BYTES;
+    const uint32_t heap = guest_thiscall(HEAP_IN_USE_VA, 0, 0, NULL);
+    pool->base = guest_thiscall(GUEST(const LevelHeapClass, GUEST_U32(heap))->take, heap, 2, args);
+    pool->owns_base = 1;
+    guest_thiscall(POOL_THREAD_VA, pool_va, 0, NULL);
+    pool->subject_entry = 0;
+}
+
+/* thiscall, no arguments; one saved register; the result is the pool */
+void lists_glue_used_pool_construct(void)
+{
+    const uint32_t entry = g_esp, pool = g_ecx;
+    g_esp = entry - 4u;
+    used_pool_construct(pool);
+    g_esp = entry;
+    g_eax = pool;
+    guest_return(0);
+}
+
+/* the pool, what the allocation changes, and the block; -1 only when the heap would have to grow */
+int lists_writes_used_pool_construct(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(UsedPool));
+    return memory_alloc_16_object_writes(out, max, n, USED_POOL_RECORDS * USED_RECORD_BYTES);
+}
+
+/* 0x00113DA0: a record for use, constructed, or 0 when all are in use. */
+static uint32_t used_pool_take(UsedPool *pool)
+{
+    if (pool->used == pool->count)
+        return 0;
+    const uint32_t record = pool->free;
+    pool->used++;
+    pool->free = GUEST_U32(record);
+    return guest_thiscall(USED_RECORD_CONSTRUCT_VA, record, 0, NULL);
+}
+
+void lists_glue_used_pool_take(void)   /* thiscall, no arguments; the record or 0 */
+{
+    g_eax = used_pool_take(GUEST(UsedPool, g_ecx));
+    guest_return(0);
+}
+
+/* the count, the free list's head, and the record: its construction stays in it */
+int lists_writes_used_pool_take(GuestRange *out, int max)
+{
+    const UsedPool *pool = GUEST(const UsedPool, g_ecx);
+    if (pool->used == pool->count)
+        return 0;
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(UsedPool));
+    return add_write_range(out, max, n, pool->free, USED_RECORD_BYTES);
+}
+
+/* 0x00113AE0: the table's value for the key that what the world keeps at +0x3050 has, looked for until it is found and then kept. */
+typedef struct { uint8_t unknown_0x0000[0x3050]; uint32_t subject; } SubjectWorld;     /* +0x3050  a word: KeyedSubject * */
+typedef struct { uint32_t unknown_0x00, key; } KeyedSubject;                          /* +0x04 */
+_Static_assert(offsetof(SubjectWorld, subject) == 0x3050, "SubjectWorld layout");
+
+static uint32_t used_pool_subject_entry(UsedPool *pool)
+{
+    if (!pool->subject_entry) {
+        const uint32_t subject = GUEST_U32(GUEST(const SubjectWorld, world_va())->subject);
+        const uint32_t key = GUEST(const KeyedSubject, subject)->key;
+        pool->subject_entry = guest_thiscall(TABLE_VALUE_VA, GUEST_U32(SUBJECT_TABLE_VA), 1, &key);
+    }
+    return pool->subject_entry;
+}
+
+/* thiscall, no arguments; one saved register; the value or 0 */
+void lists_glue_used_pool_subject_entry(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = used_pool_subject_entry(GUEST(UsedPool, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+int lists_writes_used_pool_subject_entry(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(UsedPool, subject_entry), sizeof(uint32_t));
+}
+
+/* 0x00110820: take a node out of a binary search tree and free it. Where it had two children, the next
+ * node in order takes its place. When that next node is the node's own right child and has nothing to
+ * its right, the node's right link is empty by then and a parent link is stored at address 8 (kept). */
+typedef struct { uint32_t left, right, parent; } OrderedNode;
+typedef struct {
+    uint32_t root;               /* +0x00 */
+    uint8_t  unknown_0x04[0x28];
+    int32_t  count;              /* +0x2C */
+} OrderedTree;
+_Static_assert(offsetof(OrderedNode, parent) == 0x08, "OrderedNode layout");
+_Static_assert(offsetof(OrderedTree, count) == 0x2C, "OrderedTree layout");
+
+static OrderedNode *ordered_node(uint32_t node_va) { return GUEST(OrderedNode, node_va); }
+
+static uint32_t ordered_tree_leftmost(uint32_t node)
+{
+    while (ordered_node(node)->left)
+        node = ordered_node(node)->left;
+    return node;
+}
+
+/* the node's successor, lifted out of its own place and given the node's links */
+static uint32_t ordered_tree_lift_next(uint32_t node)
+{
+    const uint32_t next = ordered_tree_leftmost(ordered_node(node)->right), below = ordered_node(next)->right;
+    if (below)
+        ordered_node(below)->parent = ordered_node(next)->parent;
+    OrderedNode *above = ordered_node(ordered_node(next)->parent);
+    if (above->left == next)
+        above->left = below;
+    else
+        above->right = below;
+    ordered_node(next)->parent = ordered_node(node)->parent;
+    ordered_node(next)->left = ordered_node(node)->left;
+    ordered_node(next)->right = ordered_node(node)->right;
+    ordered_node(ordered_node(node)->left)->parent = next;
+    ordered_node(ordered_node(node)->right)->parent = next;
+    return next;
+}
+
+static void ordered_tree_remove(OrderedTree *tree, uint32_t node)
+{
+    const uint32_t left = ordered_node(node)->left, right = ordered_node(node)->right;
+    const uint32_t parent = ordered_node(node)->parent;
+    uint32_t heir = left ? left : right;
+    if (left && right)
+        heir = ordered_tree_lift_next(node);
+    else if (heir)
+        ordered_node(heir)->parent = parent;
+    if (node == tree->root)
+        tree->root = heir;
+    else if (left && right) {               /* both links are asked about here, only the left one below */
+        if (ordered_node(parent)->left == node)
+            ordered_node(parent)->left = heir;
+        if (ordered_node(parent)->right == node)
+            ordered_node(parent)->right = heir;
+    } else if (ordered_node(parent)->left == node)
+        ordered_node(parent)->left = heir;
+    else
+        ordered_node(parent)->right = heir;
+    tree->count--;
+    game_free(node);
+}
+
+/* thiscall, (node); ret 4; two saved registers; its caller uses no result */
+void lists_glue_ordered_tree_remove(void)
+{
+    const uint32_t entry = g_esp, node = guest_arg(0);
+    g_esp = entry - 8u;
+    ordered_tree_remove(GUEST(OrderedTree, g_ecx), node);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the tree, the node and those next to it, the successor and those next to that, and the free */
+int lists_writes_ordered_tree_remove(GuestRange *out, int max)
+{
+    const uint32_t node = guest_arg(0);
+    const OrderedNode *o = ordered_node(node);
+    uint32_t touched[6] = { node, o->parent, o->left, o->right, 0, 0 };
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(OrderedTree));
+    if (o->left && o->right) {
+        const uint32_t next = ordered_tree_leftmost(o->right);
+        const OrderedNode *lifted = ordered_node(next);
+        touched[4] = lifted->right;
+        touched[5] = lifted->parent;
+        n = add_write_range(out, max, n, next, sizeof(OrderedNode));
+        if (next == o->right && !lifted->right)
+            n = add_write_range(out, max, n, (uint32_t)offsetof(OrderedNode, parent), sizeof(uint32_t));
+    }
+    for (int i = 0; i < 6; i++)
+        if (touched[i])
+            n = add_write_range(out, max, n, touched[i], sizeof(OrderedNode));
+    return n < 0 ? -1 : memory_free_writes(out, max, n, node);
+}
+
+/* 0x001109F0: tell the first listed object whose kind has the key to finish, with no time given
+ * (0x0011D6D0, classes.c). The 0 is left in the argument (kept). Nothing when no listed object has that kind. */
+#define LISTED_OBJECT_FINISH_VA 0x0011D6D0u   /* thiscall (seconds) */
+
+static void listed_kind_finish(const ListedObjects *list, uint32_t *argument)
+{
+    const uint32_t key = *argument;
+    for (int32_t i = 0; i < list->count; i++) {
+        const uint32_t object = GUEST(const uint32_t, list->objects)[i];
+        const ObjectKindRef *ref = GUEST(const ObjectKindRef, GUEST(const ListedObject, object)->kind_ref);
+        if (GUEST(const ObjectKind, ref->kind)->key == key) {
+            *argument = 0;
+            guest_thiscall(LISTED_OBJECT_FINISH_VA, object, 1, argument);
+            return;
+        }
+    }
+}
+
+/* thiscall, (key); ret 4: a tail jump on the reused argument slot; no result */
+void lists_glue_listed_kind_finish(void)
+{
+    listed_kind_finish(GUEST(const ListedObjects, g_ecx), GUEST(uint32_t, g_esp + 4u));
+    guest_return(4);
+}
+
+
+/* 0x0006D860: the destructor of the marked things (vtable 0x0022B848): off the world's list, the members of
+ * the first list deleted, then the three lists emptied from the last to the first, each with its nodes'
+ * block given back when it is its own. */
+#define MARKED_THINGS_CLASS       0x0022B848u
+#define MARKED_WORLD_LIST         0x30D8u
+#define MARKED_MEMBERS_DELETE_VA  0x00105400u   /* thiscall on the list: (first, last) */
+typedef struct {
+    uint32_t     vtable;
+    uint8_t      unknown_0x04[0x0C];
+    OwnPoolList  members;        /* +0x10 */
+    NodePoolList second;         /* +0x38 */
+    NodePoolList third;          /* +0x5C */
+} MarkedThingLists;
+_Static_assert(offsetof(MarkedThingLists, second) == 0x38, "MarkedThingLists layout");
+_Static_assert(offsetof(MarkedThingLists, third) == 0x5C, "MarkedThingLists layout");
+
+static void node_pool_list_destroy(uint32_t list_va, uint32_t end_va)
+{
+    const NodePoolList *list = GUEST(const NodePoolList, list_va);
+    const uint32_t all[3] = { end_va, list->next, list_va };
+    guest_thiscall(NODES_ERASE_VA, list_va, 3, all);
+    if (!list->owns_nodes)
+        return;
+    const uint32_t nodes = list->nodes, heap = heap_context();
+    guest_thiscall(heap_class(heap)->free, heap, 1, &nodes);
+}
+
+/* `local_va`: where each emptying leaves the list's end, which nothing reads */
+static void marked_things_destroy(uint32_t self, uint32_t local_va)
+{
+    MarkedThingLists *o = GUEST(MarkedThingLists, self);
+    const uint32_t members = self + (uint32_t)offsetof(MarkedThingLists, members);
+    o->vtable = MARKED_THINGS_CLASS;
+    guest_thiscall(LISTENER_TAKE_OFF_VA, GUEST_U32(LISTENER_WORLD_VA) + MARKED_WORLD_LIST, 1, &self);
+    const uint32_t all[2] = { o->members.next, members };
+    guest_thiscall(MARKED_MEMBERS_DELETE_VA, members, 2, all);
+    node_pool_list_destroy(self + (uint32_t)offsetof(MarkedThingLists, third), local_va);
+    node_pool_list_destroy(self + (uint32_t)offsetof(MarkedThingLists, second), local_va);
+    pooled_list_empty(members, local_va);
+    pool_release(members + (uint32_t)offsetof(OwnPoolList, pool));
+    guest_thiscall(LISTENER_BASE_END_VA, self, 0, NULL);
+}
+
+/* thiscall, plain ret; a word of locals and three saved registers; its caller, the deleting destructor
+ * 0x0006DB80, reads no result. The members' destructors: objects_writes_decline. */
+void lists_glue_marked_things_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    marked_things_destroy(g_ecx, entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00070CF0: take down an object that owns a list of members and one object more. When a byte says that it
+ * is the current one, the global that names the current one is cleared. The list is emptied a second time,
+ * as its destructor does. What the class is for is not known. */
+#define CURRENT_70CF0_VA          0x0025FC6Cu
+#define OWNING_LIST_ERASE_VA      0x000709E0u   /* thiscall on the list: (first, last) */
+#define OWNING_LIST_RELEASE_VA    0x0002EB60u   /* thiscall on the list: (where the end goes, first, last) */
+typedef struct {
+    uint32_t   unknown_0x00;
+    uint32_t   owned;            /* +0x04  deleted through its slot +0x24 */
+    uint32_t   unknown_0x08;
+    uint8_t    is_current;       /* +0x0C */
+    uint8_t    unknown_0x0D[0x53];
+    OwningList list;             /* +0x60 */
+} MemberOwner;
+_Static_assert(offsetof(MemberOwner, is_current) == 0x0C, "MemberOwner layout");
+_Static_assert(offsetof(MemberOwner, list) == 0x60, "MemberOwner layout");
+
+static void member_owner_destroy(uint32_t self, uint32_t local_va)
+{
+    static const uint32_t and_free = 1;
+    const MemberOwner *o = GUEST(const MemberOwner, self);
+    const uint32_t list_va = self + (uint32_t)offsetof(MemberOwner, list);
+    if (o->is_current)
+        GUEST_U32(CURRENT_70CF0_VA) = 0;
+    const uint32_t all[2] = { o->list.next, list_va };
+    guest_thiscall(OWNING_LIST_ERASE_VA, list_va, 2, all);
+    if (o->owned)
+        guest_thiscall(GUEST(const OwnedListenerClass, GUEST_U32(o->owned))->destroy, o->owned, 1, &and_free);
+    const uint32_t rest[3] = { local_va, o->list.next, list_va };
+    guest_thiscall(OWNING_LIST_RELEASE_VA, list_va, 3, rest);
+}
+
+/* thiscall, plain ret; a word of locals and two saved registers; the callers free the object and read no
+ * result. The members' destructors: objects_writes_decline. */
+void lists_glue_member_owner_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    member_owner_destroy(g_ecx, entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+
+/* ---- pools that grow by eight: the effects' own (0x00118A30's object, [0x002867E8]). Their elements are
+ * chained through a link of their own; a block of eight comes from the level's heap, and its first element
+ * (index 0) is the block's address, which is how the blocks are found again. */
+#define EFFECT_POOL_MANAGER_VA 0x000DAAF0u   /* () -> the object that knows the level */
+#define CURRENT_HEAP_PUSH_VA   0x000D8120u   /* registers: heap: context_push */
+#define CURRENT_HEAP_POP_VA    0x000D8160u   /* (): context_pop */
+enum { POOL_BLOCK_ELEMENTS = 8, POOL_BLOCK_ALIGNMENT = 16 };
+typedef struct {
+    uint32_t vtable;
+    uint32_t live;               /* +0x04 */
+    uint32_t free;               /* +0x08 */
+    int32_t  made;               /* +0x0C  elements in all blocks */
+    uint32_t free_count;         /* +0x10 */
+    int32_t  most;               /* +0x14  no more blocks once this many are made; 0: no limit */
+} GrowingPool;
+_Static_assert(offsetof(GrowingPool, most) == 0x14, "GrowingPool layout");
+typedef struct { uint32_t next; uint8_t index; } BlockLink;                 /* index: its place in its block */
+typedef struct { uint32_t unknown_0x00, allocate, release; } LevelHeapVtable;                /* (bytes, alignment); (block) */
+_Static_assert(offsetof(LevelHeapVtable, release) == 0x08, "LevelHeapVtable layout");
+
+/* What a pool holds: the size of an element, where its link is, and how one is made. */
+typedef struct { uint32_t bytes, link_at; void (*construct)(uint32_t element); } PoolElementKind;
+
+static BlockLink *pool_link(uint32_t element, uint32_t link_at) { return GUEST(BlockLink, element + link_at); }
+
+static const LevelHeapVtable *level_heap_vtable(uint32_t heap) { return GUEST(const LevelHeapVtable, GUEST_U32(heap)); }
+
+static uint32_t pool_block_allocate(uint32_t bytes)
+{
+    const uint32_t manager = guest_thiscall(EFFECT_POOL_MANAGER_VA, 0, 0, NULL);
+    const uint32_t args[2] = { bytes, POOL_BLOCK_ALIGNMENT };
+    guest_thiscall(CURRENT_HEAP_PUSH_VA, level_heap_of(manager), 0, NULL);
+    const uint32_t heap = level_heap_of(manager);
+    const uint32_t block = guest_thiscall(level_heap_vtable(heap)->allocate, heap, 2, args);
+    guest_thiscall(CURRENT_HEAP_POP_VA, 0, 0, NULL);
+    return block;
+}
+
+/* Seven of the block's elements go on the free list; the last one is taken. */
+static uint32_t pool_block_fill(GrowingPool *pool, const PoolElementKind *kind, uint32_t block)
+{
+    uint32_t element = block;
+    for (uint8_t i = 0; i < POOL_BLOCK_ELEMENTS - 1; i++, element += kind->bytes) {
+        kind->construct(element);
+        BlockLink *link = pool_link(element, kind->link_at);
+        link->index = i;
+        link->next = pool->free;
+        pool->free = element;
+        pool->free_count++;
+    }
+    kind->construct(element);
+    BlockLink *link = pool_link(element, kind->link_at);
+    link->next = pool->live;
+    link->index = POOL_BLOCK_ELEMENTS - 1;
+    pool->made += POOL_BLOCK_ELEMENTS;
+    pool->live = element;
+    return element;
+}
+
+/* Take an element: a free one, or else the last of a new block; 0 at the limit or without memory. A free one
+ * comes as it was left. */
+static uint32_t pool_take_or_grow(GrowingPool *pool, const PoolElementKind *kind)
+{
+    const uint32_t element = pool->free;
+    if (element) {
+        BlockLink *link = pool_link(element, kind->link_at);
+        pool->free = link->next;
+        link->next = pool->live;
+        pool->live = element;
+        pool->free_count--;
+        return element;
+    }
+    if (pool->most && pool->made >= pool->most)
+        return 0;
+    const uint32_t block = pool_block_allocate(POOL_BLOCK_ELEMENTS * kind->bytes);
+    return block ? pool_block_fill(pool, kind, block) : 0;
+}
+
+/* 0x00116B80: take an effect group (vtable 0x002369D4). */
+#define EFFECT_GROUP_MAKE_VA 0x0011B7A0u     /* thiscall (): its constructor */
+typedef struct { uint8_t object[0x120]; BlockLink link; uint8_t unknown_0x128[8]; } PooledEffectGroup;
+_Static_assert(sizeof(PooledEffectGroup) == 0x130, "PooledEffectGroup size");
+
+static void effect_group_make(uint32_t element) { guest_thiscall(EFFECT_GROUP_MAKE_VA, element, 0, NULL); }
+
+static uint32_t effect_group_take(GrowingPool *pool)
+{
+    static const PoolElementKind kind = { sizeof(PooledEffectGroup), offsetof(PooledEffectGroup, link), effect_group_make };
+    return pool_take_or_grow(pool, &kind);
+}
+
+/* 0x00116E20, 0x00116F20: take a stream of particles, of those drawn as squares (vtable 0x00236740) and of
+ * those drawn as solid models (0x00236724). */
+#define PARTICLE_STREAM_MAKE_VA 0x0011EDC0u  /* thiscall (): the constructor both share */
+#define QUAD_STREAM_VTABLE      0x00236740u
+#define SOLID_STREAM_VTABLE     0x00236724u
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x004[0x12C];
+    uint32_t source_number;      /* +0x130  which of the emitter's places comes next */
+    uint8_t  unknown_0x134[0x0C];
+    BlockLink link;               /* +0x140 */
+    uint8_t  unknown_0x148[8];
+} PooledStream;
+_Static_assert(offsetof(PooledStream, source_number) == 0x130, "PooledStream layout");
+_Static_assert(offsetof(PooledStream, link) == 0x140, "PooledStream layout");
+_Static_assert(sizeof(PooledStream) == 0x150, "PooledStream size");
+
+static void particle_stream_make(uint32_t element, uint32_t vtable)
+{
+    guest_thiscall(PARTICLE_STREAM_MAKE_VA, element, 0, NULL);
+    GUEST(PooledStream, element)->vtable = vtable;
+    GUEST(PooledStream, element)->source_number = 0;
+}
+
+static void quad_stream_make(uint32_t element) { particle_stream_make(element, QUAD_STREAM_VTABLE); }
+static void solid_stream_make(uint32_t element) { particle_stream_make(element, SOLID_STREAM_VTABLE); }
+
+static uint32_t quad_stream_take(GrowingPool *pool)
+{
+    static const PoolElementKind kind = { sizeof(PooledStream), offsetof(PooledStream, link), quad_stream_make };
+    return pool_take_or_grow(pool, &kind);
+}
+
+static uint32_t solid_stream_take(GrowingPool *pool)
+{
+    static const PoolElementKind kind = { sizeof(PooledStream), offsetof(PooledStream, link), solid_stream_make };
+    return pool_take_or_grow(pool, &kind);
+}
+
+/* All three: thiscall, plain ret; eax = the element or 0. Two saved registers, and a third while the first
+ * seven are made (one word less here). A new block is an allocation and eight constructors:
+ * objects_writes_decline. The original's test of each new element for address 0 is left out: the block is
+ * not at 0. */
+void lists_glue_effect_group_take(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = effect_group_take(GUEST(GrowingPool, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_quad_stream_take(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = quad_stream_take(GUEST(GrowingPool, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_solid_stream_take(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = solid_stream_take(GUEST(GrowingPool, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00117810, 0x00117A00: empty a pool of emitters: destroy every one on its free list (when this runs all of
+ * them are there), and give the blocks back to the level's heap. The live list's head is not touched (kept).
+ * The first is for the longer emitters (link at +0x5C: vtable 0x00236EE8), the second for those with it at +0x44. */
+#define EMITTER_END_VA 0x0011D2C0u           /* thiscall (): the destructor of all emitters */
+
+/* Destroys the elements and chains the firsts of the blocks to one another, through the same links. */
+static uint32_t pool_elements_destroy(const GrowingPool *pool, uint32_t link_at)
+{
+    uint32_t blocks = 0, last = 0, next;
+    for (uint32_t element = pool->free; element; element = next) {
+        BlockLink *link = pool_link(element, link_at);
+        next = link->next;
+        if (link->index == 0) {
+            if (blocks)
+                pool_link(last, link_at)->next = element;
+            else
+                blocks = element;
+            last = element;
+            link->next = 0;
+        }
+        guest_thiscall(EMITTER_END_VA, element, 0, NULL);
+    }
+    return blocks;
+}
+
+static void pool_blocks_release(uint32_t blocks, uint32_t link_at)
+{
+    const uint32_t manager = guest_thiscall(EFFECT_POOL_MANAGER_VA, 0, 0, NULL);
+    uint32_t next;
+    guest_thiscall(CURRENT_HEAP_PUSH_VA, level_heap_of(manager), 0, NULL);
+    for (uint32_t block = blocks; block; block = next) {
+        const uint32_t heap = level_heap_of(manager);
+        next = pool_link(block, link_at)->next;
+        guest_thiscall(level_heap_vtable(heap)->release, heap, 1, &block);
+    }
+    guest_thiscall(CURRENT_HEAP_POP_VA, 0, 0, NULL);
+}
+
+static void emitter_pool_empty(GrowingPool *pool, uint32_t link_at)
+{
+    pool_blocks_release(pool_elements_destroy(pool, link_at), link_at);
+    pool->free = 0;
+    pool->made = 0;
+    pool->free_count = 0;
+}
+
+typedef struct { uint8_t emitter[0x5C]; BlockLink link; } PooledEmitter5C;
+typedef struct { uint8_t emitter[0x44]; BlockLink link; } PooledEmitter44;
+
+static void long_emitter_pool_empty(GrowingPool *pool) { emitter_pool_empty(pool, offsetof(PooledEmitter5C, link)); }
+static void short_emitter_pool_empty(GrowingPool *pool) { emitter_pool_empty(pool, offsetof(PooledEmitter44, link)); }
+
+/* Both: thiscall, plain ret, a local and four saved registers; no caller reads a result. The emitters'
+ * destructors: objects_writes_decline. */
+void lists_glue_long_emitter_pool_empty(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    long_emitter_pool_empty(GUEST(GrowingPool, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_short_emitter_pool_empty(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    short_emitter_pool_empty(GUEST(GrowingPool, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00117760, 0x001178A0, 0x00117950, 0x00117C10, 0x00117CC0: empty five more of the effect manager's pools:
+ * every free element is destroyed, each in its class's own way, and the blocks go back to the level's heap. */
+#define FIGURE_EMITTER_END_VA   0x0011A7D0u  /* thiscall (): the emitter with the vtable 0x00236970 */
+#define BONE_EMITTER_END_VA     0x00120170u  /* thiscall (): the emitter that sits on a model's bones */
+#define TURNED_STREAM_END_VA    0x00120520u  /* thiscall (): the stream with the vtable 0x00236E88 */
+#define PUSHING_AT_END_VA       0x00120FA0u  /* thiscall (): what has the vtable 0x00236EB0 */
+#define EFFECT_GROUP_END_VA     0x0011B900u  /* thiscall (): effect_group_destroy */
+#define BONE_EMITTER_CONSTRUCT_VA 0x00120120u /* thiscall () */
+typedef struct { uint8_t object[0x200]; PoolTail tail; } PooledFigureEmitter;
+typedef struct { uint8_t object[0xC8]; PoolTail tail; } PooledBoneEmitter;
+typedef struct { uint8_t object[0x150]; PoolTail tail; uint8_t unknown_0x158[8]; } PooledTurnedStream;
+typedef struct { uint8_t object[0x14]; PoolTail tail; } PooledPushingAt;
+_Static_assert(sizeof(PooledFigureEmitter) == 0x208 && sizeof(PooledBoneEmitter) == 0xD0, "pooled effect sizes");
+_Static_assert(sizeof(PooledTurnedStream) == 0x160 && sizeof(PooledPushingAt) == 0x1C, "pooled effect sizes");
+
+static void pooled_group_end(uint32_t element)          { guest_thiscall(EFFECT_GROUP_END_VA, element, 0, NULL); }
+static void pooled_figure_emitter_end(uint32_t element) { guest_thiscall(FIGURE_EMITTER_END_VA, element, 0, NULL); }
+static void pooled_bone_emitter_end(uint32_t element)   { guest_thiscall(BONE_EMITTER_END_VA, element, 0, NULL); }
+static void pooled_turned_stream_end(uint32_t element)  { guest_thiscall(TURNED_STREAM_END_VA, element, 0, NULL); }
+static void pooled_pushing_at_end(uint32_t element)     { guest_thiscall(PUSHING_AT_END_VA, element, 0, NULL); }
+static void bone_emitter_make(uint32_t element)         { guest_thiscall(BONE_EMITTER_CONSTRUCT_VA, element, 0, NULL); }
+
+static const PooledKind k_pooled_group          = { sizeof(PooledEffectGroup), offsetof(PooledEffectGroup, link), effect_group_make };
+static const PooledKind k_pooled_figure_emitter = { sizeof(PooledFigureEmitter), offsetof(PooledFigureEmitter, tail), NULL };
+static const PooledKind k_pooled_bone_emitter   = { sizeof(PooledBoneEmitter), offsetof(PooledBoneEmitter, tail), bone_emitter_make };
+static const PooledKind k_pooled_turned_stream  = { sizeof(PooledTurnedStream), offsetof(PooledTurnedStream, tail), NULL };
+static const PooledKind k_pooled_pushing_at     = { sizeof(PooledPushingAt), offsetof(PooledPushingAt, tail), NULL };
+
+static void effect_group_pool_empty(uint32_t pool_va)
+{
+    block_pool_empty(GUEST(BlockPool, pool_va), &k_pooled_group, pooled_group_end);
+}
+
+static void figure_emitter_pool_empty(uint32_t pool_va)
+{
+    block_pool_empty(GUEST(BlockPool, pool_va), &k_pooled_figure_emitter, pooled_figure_emitter_end);
+}
+
+static void bone_emitter_pool_empty(uint32_t pool_va)
+{
+    block_pool_empty(GUEST(BlockPool, pool_va), &k_pooled_bone_emitter, pooled_bone_emitter_end);
+}
+
+static void turned_stream_pool_empty(uint32_t pool_va)
+{
+    block_pool_empty(GUEST(BlockPool, pool_va), &k_pooled_turned_stream, pooled_turned_stream_end);
+}
+
+static void pushing_at_pool_empty(uint32_t pool_va)
+{
+    block_pool_empty(GUEST(BlockPool, pool_va), &k_pooled_pushing_at, pooled_pushing_at_end);
+}
+
+/* All five: thiscall, plain ret, a local and four saved registers; the callers, destructors, read no result.
+ * What the elements' destructors change has no bound here: lists_writes_decline. */
+void lists_glue_effect_group_pool_empty(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    effect_group_pool_empty(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_figure_emitter_pool_empty(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    figure_emitter_pool_empty(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_bone_emitter_pool_empty(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    bone_emitter_pool_empty(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_turned_stream_pool_empty(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    turned_stream_pool_empty(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void lists_glue_pushing_at_pool_empty(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x14u;
+    pushing_at_pool_empty(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00116D40: take an emitter that sits on a model's bones from its pool. */
+static uint32_t bone_emitter_pool_take(uint32_t pool_va) { return block_pool_take(GUEST(BlockPool, pool_va), &k_pooled_bone_emitter); }
+
+/* thiscall, plain ret; eax = the emitter or 0; two saved registers, and a third while the first seven are made */
+void lists_glue_bone_emitter_pool_take(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = bone_emitter_pool_take(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the constructor writes inside the element only (emitters_writes_bone_emitter_construct) */
+int lists_writes_bone_emitter_pool_take(GuestRange *out, int max) { return block_pool_take_ranges(out, max, &k_pooled_bone_emitter); }
+
+/* 0x00117330: a new stream of particles of a kind, taken from the manager's pool for it and started for an
+ * emitter with the stream's definition; 0 when there is no such kind or its pool gives none. */
+#define QUAD_STREAM_TAKE_VA    0x00116E20u   /* all three: thiscall on the pool () -> stream, or 0 */
+#define SOLID_STREAM_TAKE_VA   0x00116F20u
+#define TURNED_STREAM_TAKE_VA  0x00117020u
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t start; } PooledStreamClass;         /* +0x10  (emitter, definition) */
+_Static_assert(offsetof(PooledStreamClass, start) == 0x10, "PooledStreamClass layout");
+
+static uint32_t effect_stream_take(uint32_t kind)
+{
+    switch (kind) {
+    case POOL_KEY_D: return guest_thiscall(QUAD_STREAM_TAKE_VA, GUEST_U32(MANAGER_GLOBAL_VA) + POOL_AT(6), 0, NULL);
+    case POOL_KEY_E: return guest_thiscall(SOLID_STREAM_TAKE_VA, GUEST_U32(MANAGER_GLOBAL_VA) + POOL_AT(7), 0, NULL);
+    case POOL_KEY_F: return guest_thiscall(TURNED_STREAM_TAKE_VA, GUEST_U32(MANAGER_GLOBAL_VA) + POOL_AT(8), 0, NULL);
+    default:         return 0;
+    }
+}
+
+static uint32_t effect_stream_of_kind(uint32_t kind, uint32_t emitter, uint32_t definition)
+{
+    const uint32_t stream = effect_stream_take(kind), args[2] = { emitter, definition };
+    if (stream)
+        guest_thiscall(GUEST(const PooledStreamClass, GUEST_U32(stream))->start, stream, 2, args);
+    return stream;
+}
+
+/* ecx = the kind, edx = the emitter, (definition); ret 4; two saved registers; eax = the stream or 0. Starting
+ * one hangs it in the scene and finds its model: lists_writes_decline. */
+void lists_glue_effect_stream_of_kind(void)
+{
+    const uint32_t entry = g_esp, definition = guest_arg(0);
+    g_esp = entry - 8u;
+    g_eax = effect_stream_of_kind(g_ecx, g_edx, definition);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x001173B0: the same for what changes an effect's particles as they fly: taken from the pool for its kind and
+ * given its definition. */
+#define PUSHING_AT_TAKE_VA     0x00117100u   /* both: thiscall on the pool () -> object, or 0 */
+#define PUSHING_TAKE_VA        0x001171C0u
+#define EFFECT_DEFINITION_SET_VA 0x00121CB0u /* thiscall (definition) */
+
+static uint32_t effect_pushing_take(uint32_t kind)
+{
+    switch (kind) {
+    case POOL_KEY_A: return guest_thiscall(PUSHING_TAKE_VA, GUEST_U32(MANAGER_GLOBAL_VA) + POOL_AT(10), 0, NULL);
+    case POOL_KEY_B: return guest_thiscall(PUSHING_TAKE_VA, GUEST_U32(MANAGER_GLOBAL_VA) + POOL_AT(11), 0, NULL);
+    case POOL_KEY_C: return guest_thiscall(PUSHING_AT_TAKE_VA, GUEST_U32(MANAGER_GLOBAL_VA) + POOL_AT(9), 0, NULL);
+    default:         return 0;
+    }
+}
+
+static uint32_t effect_pushing_make(uint32_t kind, uint32_t definition)
+{
+    const uint32_t pushing = effect_pushing_take(kind);
+    if (pushing)
+        guest_thiscall(EFFECT_DEFINITION_SET_VA, pushing, 1, &definition);
+    return pushing;
+}
+
+/* ecx = the kind, edx = the definition; plain ret; two saved registers; eax = the object or 0. A pool may take a
+ * new block and construct eight: lists_writes_decline. */
+void lists_glue_effect_pushing_make(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    g_eax = effect_pushing_make(g_ecx, g_edx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00116270: make the effect manager's grid ([0x002867E8] +0x10) over the level: square cells of the size the
+ * manager asks for, enough to cover the scene's bounding sphere seen from above, from its low corner.
+ *   across = down = ceil(2 x radius / cell size),  corner = centre - radius */
+#define EFFECT_GRID_CONSTRUCT_VA 0x0019F9E0u /* thiscall (places, columns, rows, cell size, corner *) */
+#define EFFECT_GRID_DESTROY_VA   0x0019FB50u /* thiscall () */
+#define EFFECT_GRID_ALLOC_VA     0x0006B6F0u /* cdecl (bytes) */
+#define EFFECT_GRID_FREE_VA      0x0006B710u /* cdecl (block) */
+#define GRID_CAMERA_GLOBAL_VA    0x00250E60u /* -> the shared camera (types/camera.h) */
+enum { EFFECT_GRID_BYTES = 0x58 };
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x004[0x0C];
+    uint32_t grid;               /* +0x010 */
+    float    cell_size;          /* +0x014 */
+    uint32_t grid_places;        /* +0x018 */
+    uint8_t  unknown_0x01C[0x2A4];
+    uint32_t resource_manager;   /* +0x2C0 */
+    uint8_t  unknown_0x2C4[0x14];
+    uint32_t unknown_0x2D8;      /* +0x2D8 */
+} EffectManager;
+typedef struct { uint8_t unknown_0x00[0xF0]; uint32_t scene; } GridCamera;                 /* +0xF0 */
+typedef struct { uint8_t unknown_0x00[0x4C]; float centre[3], radius; } GridScene;         /* +0x4C */
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t delete_self; } EffectManagerClass;   /* +0x24  (1) */
+_Static_assert(offsetof(EffectManager, grid) == 0x10, "EffectManager layout");
+_Static_assert(offsetof(EffectManager, resource_manager) == 0x2C0, "EffectManager layout");
+_Static_assert(offsetof(EffectManager, unknown_0x2D8) == 0x2D8, "EffectManager layout");
+_Static_assert(offsetof(GridScene, radius) == 0x58, "GridScene layout");
+
+static uint32_t effect_grid_cells_across(const EffectManager *manager, const GridScene *scene)
+{
+    const double across = x87_div(x87_add(scene->radius, scene->radius), manager->cell_size);
+    return (uint32_t)cell_line((float)across, CELL_CEIL_VA);
+}
+
+static void effect_grid_make(EffectManager *manager, uint32_t corner_va)
+{
+    const uint32_t bytes = EFFECT_GRID_BYTES;
+    guest_thiscall(CURRENT_HEAP_PUSH_VA, level_heap_of(manager->resource_manager), 0, NULL);
+    const GridScene *scene = GUEST(const GridScene, GUEST(const GridCamera, GUEST_U32(GRID_CAMERA_GLOBAL_VA))->scene);
+    const uint32_t columns = effect_grid_cells_across(manager, scene);
+    const uint32_t rows = effect_grid_cells_across(manager, scene);
+    float *corner = GUEST(float, corner_va);
+    corner[0] = (float)x87_sub(scene->centre[0], scene->radius);
+    corner[1] = (float)x87_sub(scene->centre[1], scene->radius);
+    const uint32_t grid = guest_thiscall(EFFECT_GRID_ALLOC_VA, 0, 1, &bytes);
+    if (grid) {
+        uint32_t args[5] = { manager->grid_places, columns, rows, 0, corner_va };
+        memcpy(&args[3], &manager->cell_size, sizeof(float));
+        guest_thiscall(EFFECT_GRID_CONSTRUCT_VA, grid, 5, args);
+    }
+    manager->grid = grid;
+    guest_thiscall(CURRENT_HEAP_POP_VA, 0, 0, NULL);
+}
+
+/* thiscall, plain ret; the corner is a local under the return address, four saved registers below it; its one
+ * caller (0x00122600) reads no result. Three allocations: lists_writes_decline. */
+void lists_glue_effect_grid_make(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x18u;
+    effect_grid_make(GUEST(EffectManager, g_ecx), entry - 8u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00116920: close the effect manager down: its grid freed, then itself deleted, on the level's heap. */
+static EffectManager *effect_manager(void) { return GUEST(EffectManager, GUEST_U32(MANAGER_GLOBAL_VA)); }
+
+static void effect_manager_close(void)
+{
+    static const uint32_t k_free_too = 1;
+    guest_thiscall(CURRENT_HEAP_PUSH_VA, level_heap_of(effect_manager()->resource_manager), 0, NULL);
+    if (effect_manager()->unknown_0x2D8)
+        effect_manager()->unknown_0x2D8 = 0;
+    const uint32_t grid = effect_manager()->grid;
+    if (grid) {
+        guest_thiscall(EFFECT_GRID_DESTROY_VA, grid, 0, NULL);
+        guest_thiscall(EFFECT_GRID_FREE_VA, 0, 1, &grid);
+        effect_manager()->grid = 0;
+    }
+    const uint32_t manager = GUEST_U32(MANAGER_GLOBAL_VA);
+    guest_thiscall(GUEST(const EffectManagerClass, GUEST_U32(manager))->delete_self, manager, 1, &k_free_too);
+    GUEST_U32(MANAGER_GLOBAL_VA) = 0;
+}
+
+/* no arguments; one saved register from the second step on; ends in a tail jump that makes the last heap current
+ * again (plain ret); its caller reads no result. The manager's destructor: lists_writes_decline. */
+void lists_glue_effect_manager_close(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    effect_manager_close();
+    g_esp = entry;
+    guest_thiscall(CURRENT_HEAP_POP_VA, 0, 0, NULL);
+    guest_return(0);
+}
+
+/* 0x0011A540, 0x0011D170: fill an owner's chain (chain_release_all and chain_release_to_pool undo it) with
+ * `count` nodes from a pool: the places an emitter sends its particles from, and an effect's parts. False when
+ * the pool gives out first; the nodes taken so far stay on the chain. A count of 0 takes all there are (kept). */
+#define EMITTER_PLACE_TAKE_VA 0x0011A420u    /* thiscall on the pool: () -> node, or 0 */
+#define EFFECT_PART_TAKE_VA   0x0011CCE0u    /* the same */
+
+static bool chain_fill(ChainOwner *owner, uint32_t pool, uint32_t count, uint32_t take_va, uint32_t next_at)
+{
+    owner->pool = pool;
+    uint32_t node = guest_thiscall(take_va, pool, 0, NULL);
+    if (!node)
+        return false;
+    owner->head = node;
+    owner->current = node;
+    while (--count) {
+        node = guest_thiscall(take_va, owner->pool, 0, NULL);
+        *chain_next(owner->current, next_at) = node;
+        if (!node)
+            return false;
+        owner->current = node;
+    }
+    *chain_next(owner->current, next_at) = 0;
+    return true;
+}
+
+static bool emitter_places_take(ChainOwner *owner, uint32_t pool, uint32_t count)
+{
+    return chain_fill(owner, pool, count, EMITTER_PLACE_TAKE_VA, offsetof(ChainNode, chain_next));
+}
+
+static bool effect_parts_take(ChainOwner *owner, uint32_t pool, uint32_t count)
+{
+    return chain_fill(owner, pool, count, EFFECT_PART_TAKE_VA, offsetof(ChainNode04, chain_next));
+}
+
+/* Both: thiscall (pool, count), ret 8; the callers read al or nothing. Two saved registers (one at the first
+ * call). The pool may take a new block: objects_writes_decline. */
+void lists_glue_emitter_places_take(void)
+{
+    const uint32_t entry = g_esp, pool = guest_arg(0), count = guest_arg(1);
+    g_esp = entry - 8u;
+    const bool filled = emitter_places_take(GUEST(ChainOwner, g_ecx), pool, count);
+    g_eax = (g_eax & ~0xFFu) | (filled ? 1u : 0u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+void lists_glue_effect_parts_take(void)
+{
+    const uint32_t entry = g_esp, pool = guest_arg(0), count = guest_arg(1);
+    g_esp = entry - 8u;
+    const bool filled = effect_parts_take(GUEST(ChainOwner, g_ecx), pool, count);
+    g_eax = (g_eax & ~0xFFu) | (filled ? 1u : 0u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x00110960: start the first listed animation whose kind has the key (ListedObjects, above) at the time its
+ * marks give for a name, or at its beginning when it has no such mark. */
+#define MARK_TIME_VA           0x000CEEE0u   /* thiscall on the marks: (name, from) -> seconds or -1: scale_lookup */
+#define LISTED_START_AT_VA     0x0011D6D0u   /* thiscall (seconds) */
+typedef struct { uint8_t unknown_0x00[0xC0]; uint32_t data; } ListedAnimation;                /* +0xC0 */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t marks[2]; } ListedAnimationData;        /* +0x1C */
+_Static_assert(offsetof(ListedAnimation, data) == 0xC0, "ListedAnimation layout");
+_Static_assert(offsetof(ListedAnimationData, marks) == 0x1C, "ListedAnimationData layout");
+
+static uint32_t listed_object_with_key(const ListedObjects *list, uint32_t key)
+{
+    for (int32_t i = 0; i < list->count; i++) {
+        const uint32_t object = GUEST(const uint32_t, list->objects)[i];
+        const uint32_t kind = GUEST(const ObjectKindRef, GUEST(const ListedObject, object)->kind_ref)->kind;
+        if (GUEST(const ObjectKind, kind)->key == key)
+            return object;
+    }
+    return 0;
+}
+
+/* `*slot`: the key; the start time is worked out in its place */
+static void listed_animation_start_at_mark(const ListedObjects *list, uint32_t *slot, uint32_t name)
+{
+    const uint32_t object = listed_object_with_key(list, *slot);
+    const uint32_t from_the_start[2] = { name, 0 };
+    if (!object)
+        return;
+    guest_thiscall(MARK_TIME_VA, GUEST(const ListedAnimation, object)->data + (uint32_t)offsetof(ListedAnimationData, marks),
+                   2, from_the_start);
+    const double mark = guest_pop_st0();
+    const float start = mark < 0.0 ? 0.0f : (float)mark;
+    memcpy(slot, &start, sizeof start);
+    guest_thiscall(LISTED_START_AT_VA, object, 1, slot);
+}
+
+/* thiscall (key, name), ret 8, three saved registers; its caller reads no result. Starting it tells its
+ * listeners: objects_writes_decline. */
+void lists_glue_listed_animation_start_at_mark(void)
+{
+    const uint32_t entry = g_esp, name = guest_arg(1);
+    g_esp = entry - 12u;
+    listed_animation_start_at_mark(GUEST(const ListedObjects, g_ecx), GUEST(uint32_t, entry + 4u), name);
+    g_esp = entry;
+    guest_return(8);
+}
+
+
+/* ---- the queue of a file reader: files being opened and pieces being read ----
+ *
+ * The object NamedPool and NodePoolOwner describe: one reader with two pools, the open files (+0x08 to
+ * +0x13BF) and the reads (from +0x13C0). A thread of its own serves it, so every method takes its lock. */
+#define READER_LOCK_VA      0x0019F210u      /* thiscall on a local: (critical section): enter */
+#define READER_UNLOCK_VA    0x0019F230u      /* thiscall on that local: leave */
+#define READER_WAKE_VA      0x000DA910u      /* thiscall on the event */
+#define READER_FILE_ADD_VA  0x000DF0B0u      /* thiscall (name, who asked, a value of theirs) */
+#define READER_READ_ADD_VA  0x000DF010u      /* thiscall, seven values */
+#define READER_FILE_DROP_VA 0x000DED30u      /* thiscall (file number) */
+#define READER_NOTHING_VA   0x00029B30u
+#define READER_EVENT        0x08u
+#define READER_LOCK         0x19ECu
+
+static void reader_lock(uint32_t reader_va, uint32_t lock_va)
+{
+    const uint32_t section = reader_va + READER_LOCK;
+    guest_thiscall(READER_LOCK_VA, lock_va, 1, &section);
+}
+
+/* A request put in one of the pools, if there is room; then the reader's thread is woken. */
+static bool reader_request_add(uint32_t reader_va, uint32_t routine, unsigned nargs, const uint32_t *args, uint32_t lock_va)
+{
+    reader_lock(reader_va, lock_va);
+    const bool added = guest_thiscall(routine, reader_va, nargs, args) != 0;
+    if (added)
+        guest_thiscall(READER_WAKE_VA, reader_va + READER_EVENT, 0, NULL);
+    guest_thiscall(READER_UNLOCK_VA, lock_va, 0, NULL);
+    return added;
+}
+
+/* 0x000DD4A0: ask for a file to be opened. Says whether there was room for one more. */
+static bool reader_open_file(uint32_t reader_va, const uint32_t *args, uint32_t lock_va)
+{
+    return reader_request_add(reader_va, READER_FILE_ADD_VA, 3, args, lock_va);
+}
+
+/* 0x000DD540: ask for a piece of an open file. Says whether there was room for one more. */
+static bool reader_read(uint32_t reader_va, const uint32_t *args, uint32_t lock_va)
+{
+    return reader_request_add(reader_va, READER_READ_ADD_VA, 7, args, lock_va);
+}
+
+/* 0x000DD500: a file is no longer wanted: it and what is still to be read of it are marked. Says whether it
+ * was open. */
+static bool reader_drop_file(uint32_t reader_va, uint32_t file, uint32_t lock_va)
+{
+    reader_lock(reader_va, lock_va);
+    const bool found = guest_thiscall(READER_FILE_DROP_VA, reader_va, 1, &file) != 0;
+    guest_thiscall(READER_UNLOCK_VA, lock_va, 0, NULL);
+    return found;
+}
+
+/* These three: thiscall; the first local holds the lock; al. The lock and the event are the kernel's objects:
+ * lists_writes_decline. This one: three arguments, ret 0xC, one saved register. */
+void lists_glue_reader_open_file(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t args[3] = { guest_arg(0), guest_arg(1), guest_arg(2) };
+    g_esp = entry - 8u;
+    const bool added = reader_open_file(g_ecx, args, entry - 4u);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (added ? 1u : 0u);
+    guest_return(12);
+}
+
+/* seven arguments, ret 0x1C, one saved register */
+void lists_glue_reader_read(void)
+{
+    const uint32_t entry = g_esp;
+    uint32_t args[7];
+    for (unsigned i = 0; i < 7; i++)
+        args[i] = guest_arg(i);
+    g_esp = entry - 8u;
+    const bool added = reader_read(g_ecx, args, entry - 4u);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (added ? 1u : 0u);
+    guest_return(28);
+}
+
+/* one argument, ret 4, two saved registers */
+void lists_glue_reader_drop_file(void)
+{
+    const uint32_t entry = g_esp, file = guest_arg(0);
+    g_esp = entry - 12u;
+    const bool found = reader_drop_file(g_ecx, file, entry - 4u);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (found ? 1u : 0u);
+    guest_return(4);
+}
+
+/* 0x000DEDF0: tell those who asked what the reader's thread has finished, and give the finished requests back
+ * to their pools. Anything still to be done wakes the thread again. */
+enum { READER_FILE_ASKED = 0, READER_FILE_FAILED = 1, READER_FILE_OPENED = 2, READER_FILE_OPEN = 3,
+       READER_FILE_DROPPED = 4, READER_FILE_CLOSED = 5 };
+enum { READER_READ_DONE = 2, READER_READ_FAILED = 3, READER_READ_DROPPED = 4 };
+#define READER_NO_RESULT 0xFFFFFFFFu
+typedef struct {
+    uint32_t next_free;          /* +0x000  the class word while in use */
+    uint32_t state;              /* +0x004  READER_FILE_... */
+    char     name[0x104];        /* +0x008 */
+    uint32_t user;               /* +0x10C  who asked: told through its first method; 0 once told */
+    uint32_t user_value;         /* +0x110 */
+    uint8_t  unknown_0x114[0x0C];
+    uint32_t number;             /* +0x120 */
+    uint32_t bytes;              /* +0x124  not certain: the second thing the user is told */
+} ReaderFile;
+_Static_assert(offsetof(ReaderFile, user) == 0x10C, "ReaderFile layout");
+_Static_assert(offsetof(ReaderFile, number) == 0x120, "ReaderFile layout");
+typedef struct {
+    uint32_t state;              /* +0x00  READER_READ_...; the next free one while it is free */
+    uint32_t file, value_0x08;   /* +0x04 */
+    uint32_t unknown_0x0C[3];
+    uint32_t result;             /* +0x18 */
+    uint32_t user, user_value;   /* +0x1C */
+} ReaderRead;
+_Static_assert(offsetof(ReaderRead, result) == offsetof(PoolNode, cleared_0x18), "ReaderRead layout");
+_Static_assert(offsetof(ReaderRead, user) == offsetof(PoolNode, value_5), "ReaderRead layout");
+typedef struct { uint32_t tell; } ReaderUserVtable;                                        /* +0x00  four arguments */
+
+static void reader_user_tell(uint32_t user, uint32_t first, uint32_t second, uint32_t third, uint32_t value)
+{
+    const uint32_t args[4] = { first, second, third, value };
+    guest_thiscall(GUEST(const ReaderUserVtable, GUEST_U32(user))->tell, user, 4, args);
+}
+
+/* Take the finished request at `link_va` off its list; returns the link after it. The first word of a free
+ * request names the next one. */
+static uint32_t reader_request_free(uint32_t *in_use, uint32_t *free_one, uint32_t request_va, uint32_t *count, uint32_t link_va)
+{
+    IntrusiveLink *link = GUEST(IntrusiveLink, link_va);
+    --*in_use;
+    GUEST_U32(request_va) = *free_one;
+    *free_one = request_va;
+    const uint32_t before = link->prev, after = link->next;
+    GUEST(IntrusiveLink, before)->next = after;
+    GUEST(IntrusiveLink, after)->prev = before;
+    link->next = 0;
+    link->prev = 0;
+    link->item = 0;
+    --*count;
+    return after;
+}
+
+/* Returns whether some file is still to be opened, or closed. */
+static bool reader_files_report(uint32_t reader_va)
+{
+    NamedPool *files = GUEST(NamedPool, reader_va);
+    const uint32_t head = reader_va + (uint32_t)offsetof(NamedPool, ring);
+    bool more = false;
+
+    for (uint32_t link = files->ring.first; link != head;) {
+        const uint32_t file_va = GUEST(const IntrusiveLink, link)->item, name = file_va + (uint32_t)offsetof(ReaderFile, name);
+        ReaderFile *file = GUEST(ReaderFile, file_va);
+        const uint32_t state = file->state;
+        if (state == READER_FILE_FAILED)
+            reader_user_tell(file->user, name, READER_NO_RESULT, 0, file->user_value);
+        if (state == READER_FILE_FAILED || state == READER_FILE_CLOSED) {
+            link = reader_request_free(&files->used, &files->free_slot, file_va, &files->ring.count, link);
+            continue;
+        }
+        if (state == READER_FILE_OPENED) {
+            reader_user_tell(file->user, name, file->number, file->bytes, file->user_value);
+            file->user = 0;
+            file->state = READER_FILE_OPEN;
+        } else if (state == READER_FILE_ASKED || state == READER_FILE_DROPPED) {
+            more = true;
+        }
+        link = GUEST(const IntrusiveLink, link)->next;
+    }
+    return more;
+}
+
+/* The same for the reads. */
+static bool reader_reads_report(uint32_t reader_va)
+{
+    NodePoolOwner *reads = GUEST(NodePoolOwner, reader_va);
+    const uint32_t head = reader_va + (uint32_t)offsetof(NodePoolOwner, live);
+    bool more = false;
+
+    for (uint32_t link = reads->live.next; link != head;) {
+        const uint32_t read_va = GUEST(const IntrusiveLink, link)->item;
+        const ReaderRead *read = GUEST(const ReaderRead, read_va);
+        const uint32_t state = read->state;
+        if (state != READER_READ_DONE && state != READER_READ_FAILED && state != READER_READ_DROPPED) {
+            link = GUEST(const IntrusiveLink, link)->next;
+            more = true;
+            continue;
+        }
+        if (state != READER_READ_DROPPED)
+            reader_user_tell(read->user, read->file, read->value_0x08,
+                             state == READER_READ_DONE ? read->result : READER_NO_RESULT, read->user_value);
+        link = reader_request_free(GUEST(uint32_t, reader_va + (uint32_t)offsetof(NodePoolOwner, taken)), &reads->free_nodes,
+                                   read_va, &reads->live.count, link);
+    }
+    return more;
+}
+
+static void reader_report(uint32_t reader_va, uint32_t lock_va)
+{
+    reader_lock(reader_va, lock_va);
+    guest_thiscall(READER_NOTHING_VA, reader_va, 0, NULL);
+    const bool files = reader_files_report(reader_va), reads = reader_reads_report(reader_va);
+    if (files || reads)
+        guest_thiscall(READER_WAKE_VA, reader_va + READER_EVENT, 0, NULL);
+    guest_thiscall(READER_UNLOCK_VA, lock_va, 0, NULL);
+}
+
+/* thiscall, plain ret; two locals, the lock the upper one, and four saved registers; its caller reads no
+ * result. Those who are told may do anything: lists_writes_decline. */
+void lists_glue_reader_report(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x18u;
+    reader_report(g_ecx, entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+
+/* 0x000FBD90: the part of the front end at a path from another: names with dots between them, each looked for among
+ * the parts of the one before. A path that starts with | is from the outermost part, and each < then goes one
+ * outwards. 0 when there is none. */
+#define PART_PATH_COPY_VA    0x000D52A0u     /* registers: to, from; (bytes) */
+#define PART_PATH_WORD_VA    0x000D53D0u     /* registers: the string, or 0 to go on; what divides it -> word or 0 */
+#define PART_PATH_DOT_VA     0x00235100u     /* "." */
+#define PART_NAME_HASH_VA    0x000D54A0u     /* registers: string, seed */
+enum { PART_PATH_BYTES = 0x100 };
+typedef struct { uint8_t unknown_0x00[8]; uint32_t parent; } PathPart;                                /* +0x08 */
+
+static uint32_t part_parent(uint32_t part) { return GUEST(const PathPart, part)->parent; }
+
+static uint32_t part_at_path(uint32_t part, uint32_t path_va, uint32_t buffer_va)
+{
+    static const uint32_t bytes = PART_PATH_BYTES;
+    uint32_t text = buffer_va;
+
+    guest_call(PART_PATH_COPY_VA, buffer_va, path_va, 1, &bytes);
+    if (*GUEST(const char, text) == '|') {
+        for (uint32_t parent = part_parent(part); parent; parent = part_parent(part))
+            part = parent;
+        text++;
+    }
+    for (; *GUEST(const char, text) == '<'; text++) {
+        part = part_parent(part);
+        if (!part)
+            return 0;
+    }
+    for (uint32_t word = guest_call(PART_PATH_WORD_VA, text, PART_PATH_DOT_VA, 0, NULL); word;
+         word = guest_call(PART_PATH_WORD_VA, 0, PART_PATH_DOT_VA, 0, NULL)) {
+        part = list_44_find_2c_by_owner(part, guest_call(PART_NAME_HASH_VA, word, 0, 0, NULL));
+        if (!part)
+            return 0;
+    }
+    return part;
+}
+
+/* thiscall (path); ret 4; the buffer and one saved register. The C library keeps its place in the string:
+ * lod_writes_decline. */
+void lists_glue_part_at_path(void)
+{
+    const uint32_t entry = g_esp, path = guest_arg(0), buffer = entry - PART_PATH_BYTES;
+    g_esp = buffer - 4u;
+    g_eax = part_at_path(g_ecx, path, buffer);
+    g_esp = entry;
+    guest_return(4);
 }

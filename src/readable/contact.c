@@ -4,6 +4,9 @@
  */
 #include "readable.h"
 #include "types/camera.h"
+#include "types/simulation.h"
+
+#include "types/heap.h"
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -657,6 +660,178 @@ int contact_writes_tell_side(GuestRange *out, int max)
     (void)out;
     (void)max;
     return -1;
+}
+
+/* 0x0005E100, 0x0005E150: two methods of a class with vtable 0x0022A820 (or one that has its slots): it keeps two
+ * lists of bodies in itself. The first hands every body of one list on to 0x0012B2F0. The second asks each body of
+ * the other list what it meets (0x001242E0 fills in a contact) and tells of what it met: a weapon through
+ * 0x0005DDE0, any other body's owner with the message 6CDE767B. */
+#define BODY_TAKE_VA            0x0012B2F0u      /* thiscall on a body: (handed on) */
+#define BODY_FIND_CONTACT_VA    0x001242E0u      /* thiscall on a body: (contact) -> al */
+#define CONTACT_TELL_SIDE_VA    0x0005D910u      /* registers: message id, contact; (second side): contact_tell_side */
+#define CONTACT_TELL_FIRST_VA   0x0005DDE0u      /* (body, other body, contact): contact_tell_first */
+#define MESSAGE_MET             0x6CDE767Bu
+#define BODY_KIND_WEAPON        0x1DE7E3DAu
+typedef struct {
+    uint8_t  unknown_0x0000[0x38E4];
+    int32_t  asked_count;        /* +0x38E4 */
+    uint32_t asked[100];         /* +0x38E8 */
+    int32_t  taking_count;       /* +0x3A78 */
+    uint32_t taking[1];          /* +0x3A7C  as many as there are */
+} BodyLists;
+_Static_assert(offsetof(BodyLists, asked) == 0x38E8, "BodyLists layout");
+_Static_assert(offsetof(BodyLists, taking) == 0x3A7C, "BodyLists layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x48];
+    uint32_t owner;              /* +0x48  () */
+    uint8_t  unknown_0x4C[0x2C];
+    uint32_t kind;               /* +0x78  () -> id */
+} ListedBodyVtable;
+_Static_assert(offsetof(ListedBodyVtable, owner) == 0x48, "ListedBodyVtable layout");
+_Static_assert(offsetof(ListedBodyVtable, kind) == 0x78, "ListedBodyVtable layout");
+/* A ContactEvent as it is before it is asked for: all but the place and the normal set to 0. */
+typedef struct {
+    float    place[3], normal[3];
+    uint32_t unknown_0x18;
+    uint32_t body[2];            /* +0x1C */
+    uint16_t unknown_0x24;       /* the two bytes after it are left as they are */
+    uint32_t unknown_0x28[4];
+} EmptyContact;
+_Static_assert(offsetof(EmptyContact, body) == offsetof(ContactEvent, body), "EmptyContact layout");
+_Static_assert(sizeof(EmptyContact) == sizeof(ContactEvent), "EmptyContact layout");
+
+static void bodies_take(uint32_t self, uint32_t handed_on)
+{
+    const BodyLists *lists = GUEST(const BodyLists, self);
+    for (int32_t i = 0; i != lists->taking_count; i++)
+        guest_thiscall(BODY_TAKE_VA, lists->taking[i], 1, &handed_on);
+}
+
+/* thiscall, one argument, ret 4, three saved registers; a method whose callers are not known, and nothing is left as
+ * a result. What the bodies do with it is not bounded: contact_writes_decline. */
+void contact_glue_bodies_take(void)
+{
+    const uint32_t entry = g_esp, handed_on = guest_arg(0);
+    g_esp = entry - 12u;
+    bodies_take(g_ecx, handed_on);
+    g_esp = entry;
+    guest_return(4);
+}
+
+static uint32_t listed_body_kind(uint32_t body)
+{
+    return guest_thiscall(GUEST(const ListedBodyVtable, GUEST_U32(body))->kind, body, 0, NULL);
+}
+
+static void contact_make_empty(EmptyContact *contact)
+{
+    contact->unknown_0x18 = 0;
+    memset(contact->body, 0, sizeof contact->body);
+    contact->unknown_0x24 = 0;
+    memset(contact->unknown_0x28, 0, sizeof contact->unknown_0x28);
+}
+
+/* The owners of both bodies are asked for although nothing is done with them, and only the first side is told
+ * (both kept). */
+static void body_tell_met(uint32_t body, uint32_t contact_va, uint32_t copy_va)
+{
+    const uint32_t first_side = 0;
+    guest_thiscall(CONTACT_COPY_VA, copy_va, 1, &contact_va);
+    const uint32_t other = GUEST(const EmptyContact, contact_va)->body[1];
+    guest_thiscall(GUEST(const ListedBodyVtable, GUEST_U32(body))->owner, body, 0, NULL);
+    guest_thiscall(GUEST(const ListedBodyVtable, GUEST_U32(other))->owner, other, 0, NULL);
+    GUEST(EmptyContact, copy_va)->body[1] = other;
+    guest_call(CONTACT_TELL_SIDE_VA, MESSAGE_MET, copy_va, 1, &first_side);
+}
+
+static void bodies_ask_contacts(uint32_t self, uint32_t contact_va, uint32_t copy_va)
+{
+    const BodyLists *lists = GUEST(const BodyLists, self);
+    const EmptyContact *contact = GUEST(const EmptyContact, contact_va);
+    for (int32_t i = 0; i != lists->asked_count; i++) {
+        contact_make_empty(GUEST(EmptyContact, contact_va));
+        const uint32_t found = guest_thiscall(BODY_FIND_CONTACT_VA, lists->asked[i], 1, &contact_va);
+        if (!(found & 0xFFu) || !contact->body[1])
+            continue;
+        if (listed_body_kind(lists->asked[i]) == BODY_KIND_WEAPON) {
+            const uint32_t arguments[3] = { lists->asked[i], contact->body[1], contact_va };
+            guest_thiscall(CONTACT_TELL_FIRST_VA, self, 3, arguments);
+        } else {
+            body_tell_met(lists->asked[i], contact_va, copy_va);
+        }
+    }
+}
+
+/* thiscall, plain ret; two contacts are the frame, with four saved registers below; a method whose callers are not
+ * known, and nothing is left as a result. Those told write what they write: contact_writes_decline. */
+void contact_glue_bodies_ask_contacts(void)
+{
+    const uint32_t entry = g_esp, copy = entry - (uint32_t)sizeof(EmptyContact);
+    const uint32_t contact = copy - (uint32_t)sizeof(EmptyContact);
+    g_esp = contact - 16u;
+    bodies_ask_contacts(g_ecx, contact, copy);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0005E360, 0x0005E2E0: two bodies hit each other: tell both sides ("collide") and then do what the object does
+ * with any contact (0x0005DD10). The second first asks whether one of the owners' objects is of the kind F6A6AE70,
+ * the second owner's only if the first's is not, and does nothing with the answers (kept). */
+#define CONTACT_AFTER_TELLING_VA 0x0005DD10u     /* thiscall (contact) */
+#define MESSAGE_COLLIDE          0xD4247DF0u
+#define KIND_ASKED_AT_CONTACT    0xF6A6AE70u
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t object; } ContactOwnerObjectVtable;    /* +0x10: () -> object or 0 */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t is_kind; } ContactObjectKindVtable;    /* +0x1C: (id) -> al */
+_Static_assert(offsetof(ContactOwnerObjectVtable, object) == 0x10, "ContactOwnerObjectVtable layout");
+_Static_assert(offsetof(ContactObjectKindVtable, is_kind) == 0x1C, "ContactObjectKindVtable layout");
+
+static void contact_tell_both(uint32_t self, uint32_t contact_va)
+{
+    for (uint32_t second_side = 0; second_side < 2; second_side++)
+        guest_call(CONTACT_TELL_SIDE_VA, MESSAGE_COLLIDE, contact_va, 1, &second_side);
+    guest_thiscall(CONTACT_AFTER_TELLING_VA, self, 1, &contact_va);
+}
+
+static uint32_t listed_body_owner(uint32_t body)
+{
+    return guest_thiscall(GUEST(const ListedBodyVtable, GUEST_U32(body))->owner, body, 0, NULL);
+}
+
+static bool owner_object_is_asked_kind(uint32_t owner)
+{
+    const uint32_t kind = KIND_ASKED_AT_CONTACT;
+    const uint32_t object = guest_thiscall(GUEST(const ContactOwnerObjectVtable, GUEST_U32(owner))->object, owner, 0, NULL);
+    return object && (guest_thiscall(GUEST(const ContactObjectKindVtable, GUEST_U32(object))->is_kind, object, 1, &kind) & 0xFFu);
+}
+
+static void contact_tell_both_asking(uint32_t self, uint32_t contact_va)
+{
+    const ContactEvent *contact = GUEST(const ContactEvent, contact_va);
+    const uint32_t first = listed_body_owner(contact->body[0]);
+    const uint32_t second = listed_body_owner(contact->body[1]);
+    if (!owner_object_is_asked_kind(first))
+        owner_object_is_asked_kind(second);
+    contact_tell_both(self, contact_va);
+}
+
+/* Both: thiscall (contact), ret 4, two and four saved registers; the one caller reads no result.
+ * contact_writes_decline. */
+void contact_glue_contact_tell_both(void)
+{
+    const uint32_t entry = g_esp, contact = guest_arg(0);
+    g_esp = entry - 8u;
+    contact_tell_both(g_ecx, contact);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void contact_glue_contact_tell_both_asking(void)
+{
+    const uint32_t entry = g_esp, contact = guest_arg(0);
+    g_esp = entry - 16u;
+    contact_tell_both_asking(g_ecx, contact);
+    g_esp = entry;
+    guest_return(4);
 }
 
 /* 0x00134810: how fast two bodies meet at a contact point. v = velocity of a there - velocity
@@ -2204,6 +2379,52 @@ void contact_glue_touch_chain_try(void)
     guest_return(12);
 }
 
+/* 0x00064DA0: have the things of a set of lists, and then those of the chain, try whether the sweep touches
+ * them. Each list is with the size its things are tried at. */
+#define TOUCH_LIST_TRY_VA  0x00063BF0u       /* thiscall on the sweep: (TouchList, prepare, size) */
+#define TOUCH_CHAIN_TRY_VA 0x00064380u       /* thiscall on the sweep: (TouchChain, prepare, size) */
+typedef struct {
+    uint32_t key;
+    uint32_t size;               /* +0x04 */
+    uint8_t  unknown_0x08[8];
+    uint32_t things;             /* +0x10  TouchList * */
+} TouchGroup;
+_Static_assert(offsetof(TouchGroup, things) == 0x10, "TouchGroup layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x54];
+    uint32_t group_count, group_capacity, groups;        /* +0x54, +0x58, +0x5C  TouchGroup *[] */
+    uint32_t chain_size;         /* +0x60 */
+    uint8_t  unknown_0x64[0x14];
+    uint32_t chain;              /* +0x78  a TouchChain */
+} TouchWorld;
+_Static_assert(offsetof(TouchWorld, groups) == 0x5C, "TouchWorld layout");
+_Static_assert(offsetof(TouchWorld, chain) == 0x78, "TouchWorld layout");
+
+/* the vector is read again after each group: a thing that is told may change it */
+static void touch_world_try(uint32_t sweep_va, uint32_t prepare)
+{
+    const TouchWorld *world = GUEST(const TouchWorld, sweep_va);
+    for (uint32_t at = world->groups; at != world->groups + world->group_count * (uint32_t)sizeof(uint32_t);
+         at += (uint32_t)sizeof(uint32_t)) {
+        const TouchGroup *group = GUEST(const TouchGroup, GUEST_U32(at));
+        const uint32_t list[3] = { group->things, prepare, group->size };
+        guest_thiscall(TOUCH_LIST_TRY_VA, sweep_va, 3, list);
+    }
+    const uint32_t chain[3] = { sweep_va + (uint32_t)offsetof(TouchWorld, chain), prepare, world->chain_size };
+    guest_thiscall(TOUCH_CHAIN_TRY_VA, sweep_va, 3, chain);
+}
+
+/* thiscall, one argument, ret 4, three saved registers; its caller reads no result. What a thing does
+ * when it is told has no bound: contact_writes_decline. */
+void contact_glue_touch_world_try(void)
+{
+    const uint32_t entry = g_esp, prepare = guest_arg(0);
+    g_esp = entry - 12u;
+    touch_world_try(g_ecx, prepare);
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* ------------------------------------------------ the sweep along the camera's view */
 
 /* 0x00064020, 0x00063A70: the first two steps of the frame (0x00065E00) of the object that tries which
@@ -2378,6 +2599,279 @@ int contact_writes_view_sweep_choose_kinds(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(ViewSweep, kinds), sizeof(uint32_t));
 }
 
+/* 0x00065B50: the third step: try the things whose turn it is and choose which of those that are touched
+ * may show. The things tried join the list of touched ones (0x00065470, 0x00065540); each touched one that
+ * is not of this frame's turn and is touched no longer leaves it. With more than the limit, the things are
+ * weighed and put in order, and shown while their sizes fit (slot +0x40). Of the others those at work are
+ * told to stop: all that are not of a type that is kept in the part that is still within the limit, and in
+ * the rest all but the first five of a kept type. */
+#define SWEEP_TRY_ARRAY_VA     0x00065470u    /* thiscall (things, dt, pace) */
+#define SWEEP_TRY_RING_VA      0x00065540u    /* thiscall (ring, dt, pace) */
+#define SWEEP_TOUCHED_ERASE_VA 0x000950C0u    /* thiscall on the vector: (first, last) */
+#define SWEEP_TOUCHED_SORT_VA  0x00064500u    /* thiscall on the vector: (a comparison without state, first, last) */
+#define SWEEP_THING_STOP       0x00800000u
+enum { SWEEP_KEPT_BEYOND = 5 };
+typedef struct {
+    ViewSweep view;
+    uint8_t   ring[0x10];        /* +0x68  things tried at the sweep's own pace */
+    uint8_t   unknown_0x78[0x10];
+    uint32_t  touched_count;     /* +0x88  with the next two, a vector */
+    uint32_t  touched_room;
+    uint32_t  touched;           /* +0x90  TouchedRecord[] */
+} ViewSweepLists;
+typedef struct { uint8_t unknown_0x00[0x50]; uint32_t limit; } ViewSweepLimit;         /* +0x50  int32_t * */
+typedef struct { uint32_t thing; float weight, pace; } TouchedRecord;
+typedef struct { uint32_t thing, weight, pace; } TouchedRecordBits;                    /* the same, to pass on */
+typedef struct { uint32_t unknown_0x00; uint32_t pace, wait, things; } PacedThings;    /* +0x04 a float; +0x0C */
+typedef struct {
+    uint32_t vtable, turn, flags;
+    uint8_t  unknown_0x0C[0x34];
+    uint32_t owner;              /* +0x40 */
+} SweepThing;
+typedef struct {
+    uint32_t unknown_0x00[3];
+    uint32_t is_touched;         /* +0x0C  (place, direction, pace) -> al */
+    uint32_t weigh;              /* +0x10  (place, direction) -> ST0 */
+    uint32_t unknown_0x14[2];
+    uint32_t show;               /* +0x1C  (at once: a byte, 0, 0) */
+    uint32_t changed;            /* +0x20  () */
+    uint32_t unknown_0x24[2];
+    uint32_t is_at_work;         /* +0x2C  () -> al */
+    uint32_t unknown_0x30[4];
+    uint32_t size;               /* +0x40  () */
+} SweepThingVtable;
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t type; } SweepThingOwner;         /* +0x28 */
+typedef struct { uint32_t record; } SweepThingType;
+typedef struct { uint8_t unknown_0x00[0x2C]; uint32_t flags; } SweepTypeRecord;        /* +0x2C */
+enum { SWEEP_TYPE_KEPT = 1 << 6 };
+_Static_assert(offsetof(ViewSweepLists, ring) == 0x68, "ViewSweepLists layout");
+_Static_assert(offsetof(ViewSweepLists, touched) == 0x90, "ViewSweepLists layout");
+_Static_assert(offsetof(SweepThing, owner) == 0x40, "SweepThing layout");
+_Static_assert(offsetof(SweepThingVtable, is_at_work) == 0x2C, "SweepThingVtable layout");
+_Static_assert(offsetof(SweepThingVtable, size) == 0x40, "SweepThingVtable layout");
+
+static const SweepThingVtable *sweep_thing_methods(uint32_t thing)
+{
+    return GUEST(const SweepThingVtable, GUEST(const SweepThing, thing)->vtable);
+}
+static uint32_t touched_end(const ViewSweepLists *sweep)
+{
+    return sweep->touched + sweep->touched_count * (uint32_t)sizeof(TouchedRecord);
+}
+static uint32_t touched_vector(uint32_t sweep_va)
+{
+    return sweep_va + (uint32_t)offsetof(ViewSweepLists, touched_count);
+}
+
+static void view_sweep_try_things(uint32_t sweep_va, uint32_t dt)
+{
+    const ViewSweep *view = GUEST(const ViewSweep, sweep_va);
+    for (uint32_t at = view->paced; at != view->paced + (uint32_t)view->paced_count * (uint32_t)sizeof(uint32_t);
+         at += (uint32_t)sizeof(uint32_t)) {
+        const PacedThings *row = GUEST(const PacedThings, GUEST_U32(at));
+        const uint32_t arguments[3] = { row->things, dt, row->pace };
+        guest_thiscall(SWEEP_TRY_ARRAY_VA, sweep_va, 3, arguments);
+    }
+    const uint32_t arguments[3] = { sweep_va + (uint32_t)offsetof(ViewSweepLists, ring), dt,
+                                    GUEST_U32(sweep_va + (uint32_t)offsetof(ViewSweep, pace)) };
+    guest_thiscall(SWEEP_TRY_RING_VA, sweep_va, 3, arguments);
+}
+
+static bool touched_still(uint32_t sweep_va, uint32_t record_va)
+{
+    const TouchedRecordBits *record = GUEST(const TouchedRecordBits, record_va);
+    const ViewSweep *view = GUEST(const ViewSweep, sweep_va);
+    if ((GUEST(const SweepThing, record->thing)->turn & view->turn_mask) == (uint32_t)view->turn)
+        return true;                           /* it was tried just now */
+    const uint32_t arguments[3] = { sweep_va + (uint32_t)offsetof(ViewSweep, camera_place),
+                                    sweep_va + (uint32_t)offsetof(ViewSweep, view_direction),
+                                    record->pace };
+    return (uint8_t)guest_thiscall(sweep_thing_methods(record->thing)->is_touched, record->thing, 3, arguments) != 0;
+}
+
+static void view_sweep_drop_untouched(uint32_t sweep_va)
+{
+    const ViewSweepLists *sweep = GUEST(const ViewSweepLists, sweep_va);
+    for (uint32_t at = sweep->touched; at != touched_end(sweep);) {
+        const uint32_t thing = GUEST(const TouchedRecord, at)->thing;
+        const uint32_t one[2] = { at, at + (uint32_t)sizeof(TouchedRecord) };
+        if (touched_still(sweep_va, at)) {
+            at += (uint32_t)sizeof(TouchedRecord);
+            continue;
+        }
+        guest_thiscall(sweep_thing_methods(thing)->changed, thing, 0, NULL);
+        guest_thiscall(SWEEP_TOUCHED_ERASE_VA, touched_vector(sweep_va), 2, one);
+    }
+}
+
+/* at once when its pace is not 0. The byte is handed on in a register that still holds the compare's status
+ * word and the high half of what was there before, `residue` (kept). */
+static void touched_show(const TouchedRecord *record, uint32_t residue)
+{
+    const bool at_once = !(record->pace == *GUEST(const float, GAME_FLOAT_0_VA));
+    x87_compare(record->pace, *GUEST(const float, GAME_FLOAT_0_VA));
+    const uint32_t arguments[3] = { (residue & 0xFFFF0000u) | (x87_status_word() & 0xFF00u) | at_once, 0, 0 };
+    guest_thiscall(sweep_thing_methods(record->thing)->show, record->thing, 3, arguments);
+}
+static bool touched_is_at_work(uint32_t thing)
+{
+    return (uint8_t)guest_thiscall(sweep_thing_methods(thing)->is_at_work, thing, 0, NULL) != 0;
+}
+static bool touched_type_is_kept(uint32_t thing)
+{
+    const uint32_t type = GUEST(const SweepThingOwner, GUEST(const SweepThing, thing)->owner)->type;
+    return (GUEST(const SweepTypeRecord, GUEST(const SweepThingType, type)->record)->flags & SWEEP_TYPE_KEPT) != 0;
+}
+static void touched_stop(uint32_t thing)
+{
+    GUEST(SweepThing, thing)->flags |= SWEEP_THING_STOP;
+    guest_thiscall(sweep_thing_methods(thing)->changed, thing, 0, NULL);
+}
+
+/* `slot` is the argument's place: the comparison's one byte, then the size shown so far, are kept there */
+static void view_sweep_weigh(uint32_t sweep_va, uint32_t slot)
+{
+    const ViewSweepLists *sweep = GUEST(const ViewSweepLists, sweep_va);
+    const uint32_t arguments[2] = { sweep_va + (uint32_t)offsetof(ViewSweep, camera_place),
+                                    sweep_va + (uint32_t)offsetof(ViewSweep, view_direction) };
+    for (uint32_t at = sweep->touched; at != touched_end(sweep); at += (uint32_t)sizeof(TouchedRecord)) {
+        const uint32_t thing = GUEST(const TouchedRecord, at)->thing;
+        guest_thiscall(sweep_thing_methods(thing)->weigh, thing, 2, arguments);
+        GUEST(TouchedRecord, at)->weight = (float)guest_pop_st0();
+    }
+    const uint32_t sort[3] = { slot, 0, sweep->touched_count - 1u };
+    *GUEST(uint8_t, slot) = 0;
+    guest_thiscall(SWEEP_TOUCHED_SORT_VA, touched_vector(sweep_va), 3, sort);
+}
+
+/* returns the first record for which there is no room at all */
+static uint32_t view_sweep_show_fitting(uint32_t sweep_va, int32_t *shown)
+{
+    const ViewSweepLists *sweep = GUEST(const ViewSweepLists, sweep_va);
+    uint32_t at = sweep->touched;
+    *shown = 0;
+    for (; at != touched_end(sweep); at += (uint32_t)sizeof(TouchedRecord)) {
+        const TouchedRecord *record = GUEST(const TouchedRecord, at);
+        const uint32_t size = guest_thiscall(sweep_thing_methods(record->thing)->size, record->thing, 0, NULL);
+        const int32_t with = (int32_t)(size + (uint32_t)*shown);
+        const int32_t limit = *GUEST(const int32_t, GUEST(const ViewSweepLimit, sweep_va)->limit);
+        if (with <= limit) {
+            touched_show(record, (uint32_t)limit);
+            *shown = with;
+        } else if (*shown >= limit) {
+            break;
+        } else if (touched_is_at_work(record->thing) && !touched_type_is_kept(record->thing)) {
+            touched_stop(record->thing);
+        }
+    }
+    return at;
+}
+
+static void view_sweep_stop_rest(const ViewSweepLists *sweep, uint32_t from)
+{
+    int kept = 0;
+    for (uint32_t at = from; at != touched_end(sweep); at += (uint32_t)sizeof(TouchedRecord)) {
+        const TouchedRecord *record = GUEST(const TouchedRecord, at);
+        if (!touched_is_at_work(record->thing))
+            continue;
+        if (touched_type_is_kept(record->thing) && kept < SWEEP_KEPT_BEYOND)
+            kept++;
+        else
+            touched_stop(record->thing);
+    }
+}
+
+static void view_sweep_show_all(const ViewSweepLists *sweep)
+{
+    uint32_t residue = touched_end(sweep);
+    for (uint32_t at = sweep->touched; at != touched_end(sweep); at += (uint32_t)sizeof(TouchedRecord)) {
+        touched_show(GUEST(const TouchedRecord, at), residue);
+        residue = sweep->touched_count * 3u;   /* on the way to the end's address */
+    }
+}
+
+static void view_sweep_touch(uint32_t sweep_va, uint32_t dt, uint32_t slot)
+{
+    const ViewSweepLists *sweep = GUEST(const ViewSweepLists, sweep_va);
+    view_sweep_try_things(sweep_va, dt);
+    if (sweep->touched_count == 0)
+        return;
+    view_sweep_drop_untouched(sweep_va);
+    if ((int32_t)sweep->touched_count <= *GUEST(const int32_t, GUEST(const ViewSweepLimit, sweep_va)->limit)) {
+        view_sweep_show_all(sweep);
+        return;
+    }
+    view_sweep_weigh(sweep_va, slot);
+    view_sweep_stop_rest(sweep, view_sweep_show_fitting(sweep_va, GUEST(int32_t, slot)));
+}
+
+/* thiscall (dt), ret 4; four saved registers; the caller 0x00065E00 reads no result. The things' methods
+ * have no common bound: contact_writes_decline. */
+void contact_glue_view_sweep_touch(void)
+{
+    const uint32_t entry = g_esp, dt = guest_arg(0);
+    g_esp = entry - 16u;
+    view_sweep_touch(g_ecx, dt, entry + 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0005DD10: after a contact, for each side whose flags ask for it (0x200): when the other side's thing says
+ * its own (slot +0x2C, then +0x04) may, hand that to this side's thing (0x0010A0C0, which makes something
+ * at the thing's place). Only a physical object (kind 38082939) counts as a side's thing; whether there is one
+ * on the receiving side is not tested (kept). */
+#define CONTACT_THING_GIVE_VA    0x0010A0C0u     /* thiscall on the receiver: (what the other has) */
+#define CONTACT_KIND_PHYSICAL    0x38082939u
+enum { CONTACT_WANTS_OTHERS = 0x200 };
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t thing; } ContactOwnerThing;      /* +0x10  () */
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t is_kind;            /* +0x1C  (kind) -> al */
+    uint8_t  unknown_0x20[0x0C];
+    uint32_t has;                /* +0x2C  () */
+} ContactThingVtable;
+typedef struct { uint32_t unknown_0x00, may; } ContactHadVtable;                       /* +0x04  () -> al */
+_Static_assert(offsetof(ContactThingVtable, has) == 0x2C, "ContactThingVtable layout");
+_Static_assert(offsetof(ContactEvent, unknown_0x28) == 0x28, "ContactEvent layout");
+
+static uint32_t contact_physical_thing(uint32_t owner)
+{
+    static const uint32_t kind = CONTACT_KIND_PHYSICAL;
+    if (!owner)
+        return 0;
+    const uint32_t thing = guest_thiscall(GUEST(const ContactOwnerThing, GUEST_U32(owner))->thing, owner, 0, NULL);
+    if (!thing || !(uint8_t)guest_thiscall(GUEST(const ContactThingVtable, GUEST_U32(thing))->is_kind, thing, 1, &kind))
+        return 0;
+    return thing;
+}
+static void contact_give(uint32_t flags, uint32_t to, uint32_t from)
+{
+    if (!(flags & CONTACT_WANTS_OTHERS) || !from)
+        return;
+    const uint32_t had = guest_thiscall(GUEST(const ContactThingVtable, GUEST_U32(from))->has, from, 0, NULL);
+    if ((uint8_t)guest_thiscall(GUEST(const ContactHadVtable, GUEST_U32(had))->may, had, 0, NULL))
+        guest_thiscall(CONTACT_THING_GIVE_VA, to, 1, &had);
+}
+
+static void contact_exchange(const ContactEvent *event)
+{
+    const uint32_t owner_a = contact_owner_of(event->body[0]), owner_b = contact_owner_of(event->body[1]);
+    const uint32_t a = contact_physical_thing(owner_a), b = contact_physical_thing(owner_b);
+    contact_give(event->unknown_0x28[0], a, b);
+    contact_give(event->unknown_0x28[1], b, a);
+}
+
+/* one stack argument (the contact), ret 4; ecx is not used; four saved registers; the callers read no result.
+ * What is made has no bound: contact_writes_decline. */
+void contact_glue_contact_exchange(void)
+{
+    const uint32_t entry = g_esp, event = guest_arg(0);
+    g_esp = entry - 16u;
+    contact_exchange(GUEST(const ContactEvent, event));
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* 0x00133FB0: take a run of contacts out of an array kept in place (contact_array_open_gap's
  * counterpart): the contacts from `last` on move down to `first`, first one first, and the count
  * shrinks. As in the other, two bytes of each contact are not copied. */
@@ -2502,6 +2996,75 @@ void contact_glue_box_phantom_object_entered(void)
     box_phantom_object_entered(g_ecx, object, look);
     g_esp = entry;
     guest_return(8);
+}
+
+/* 0x000AF620 and 0x000AF690 (slots +0x1C and +0x20 of the vtable 0x002305B8, a box phantom's class of the
+ * game's): the same for a phantom that only takes in bodies (kind 1) with the byte at +0x40 clear. To come in,
+ * a body must also have the placeholder still in x and y of the vector at +0x20 of its motion that
+ * body_touched looks at. */
+#define BASE_PHANTOM_ENTERED_VA 0x000C0530u          /* thiscall (object, look): box_phantom_object_entered */
+#define BASE_PHANTOM_LEFT_VA    0x000C04C0u          /* thiscall (object): box_phantom_object_left */
+#define PHANTOM_UNSET_VA        0x002305E0u          /* 0.0012345f */
+enum { COLLIDABLE_IS_BODY = 1 };
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t kind;               /* +0x18 */
+    uint32_t unknown_0x1C;
+    uint32_t body;               /* +0x20  PhantomGuestBody * */
+} PhantomGuest;
+typedef struct {
+    uint8_t  unknown_0x00[0x3C];
+    uint32_t motion;             /* +0x3C  PhantomGuestMotion * */
+    uint8_t  field_0x40;         /* +0x40 */
+} PhantomGuestBody;
+typedef struct { uint8_t unknown_0x00[0x20]; float vector_0x20[4]; } PhantomGuestMotion;
+_Static_assert(offsetof(PhantomGuest, body) == 0x20, "PhantomGuest layout");
+_Static_assert(offsetof(PhantomGuestBody, field_0x40) == 0x40, "PhantomGuestBody layout");
+
+static const PhantomGuestBody *phantom_guest_body(uint32_t object)
+{
+    const PhantomGuest *guest = GUEST(const PhantomGuest, object);
+    if (guest->kind != COLLIDABLE_IS_BODY)
+        return NULL;
+    const PhantomGuestBody *body = GUEST(const PhantomGuestBody, guest->body);
+    return body->field_0x40 ? NULL : body;
+}
+
+static void body_phantom_object_entered(uint32_t phantom_va, uint32_t object)
+{
+    const PhantomGuestBody *body = phantom_guest_body(object);
+    if (!body)
+        return;
+    const float *vector = GUEST(const PhantomGuestMotion, body->motion)->vector_0x20;
+    const float unset = *GUEST(const float, PHANTOM_UNSET_VA);
+    if (vector[0] != unset || vector[1] != unset)
+        return;
+    const uint32_t args[2] = { object, phantom_va & ~0xFFu };     /* the low byte: do not look for it in the list */
+    guest_thiscall(BASE_PHANTOM_ENTERED_VA, phantom_va, 2, args);
+}
+
+static void body_phantom_object_left(uint32_t phantom_va, uint32_t object)
+{
+    if (phantom_guest_body(object))
+        guest_thiscall(BASE_PHANTOM_LEFT_VA, phantom_va, 1, &object);
+}
+
+/* thiscall (object, unused); ret 8; no result; the 16-byte aligned frame is 0x1C bytes and a saved register.
+ * The listeners are of many classes: contact_writes_decline. */
+void contact_glue_body_phantom_object_entered(void)
+{
+    const uint32_t entry = g_esp, object = guest_arg(0);
+    g_esp = ((entry - 4u) & ~15u) - 0x20u;
+    body_phantom_object_entered(g_ecx, object);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* thiscall (object); ret 4; a jump on to the base's; no result. contact_writes_decline. */
+void contact_glue_body_phantom_object_left(void)
+{
+    body_phantom_object_left(g_ecx, guest_arg(0));
+    guest_return(4);
 }
 
 /* ------------------------------------------------ telling the simulation's listeners */
@@ -2689,6 +3252,245 @@ void contact_glue_group_tell_asleep(void)
     guest_return(0);
 }
 
+/* More of the world's lists, and the three of a body that concern the body itself. Which event is which
+ * follows from the one caller of each teller. */
+typedef struct {
+    uint8_t      unknown_0x00[0x3C];
+    ListenerList action;         /* +0x3C */
+    uint8_t      unknown_0x44[4];
+    ListenerList body;           /* +0x48  ListenedWorld.body_added */
+    uint8_t      unknown_0x50[4];
+    ListenerList phantom;        /* +0x54 */
+    uint8_t      unknown_0x5C[4];
+    ListenerList constraint;     /* +0x60 */
+    uint8_t      unknown_0x68[4];
+    ListenerList end;            /* +0x6C */
+} WorldMemberListeners;
+typedef struct {
+    uint8_t      unknown_0x00[0x7C];
+    ListenerList listeners;      /* +0x7C */
+    uint8_t      unknown_0x84[4];
+    ListenerList constraints;    /* +0x88 */
+    uint8_t      unknown_0x90[4];
+    ListenerList actions;        /* +0x94 */
+} AttachedBody;
+_Static_assert(offsetof(WorldMemberListeners, action) == 0x3C, "WorldMemberListeners layout");
+_Static_assert(offsetof(WorldMemberListeners, body) == 0x48, "WorldMemberListeners layout");
+_Static_assert(offsetof(WorldMemberListeners, phantom) == 0x54, "WorldMemberListeners layout");
+_Static_assert(offsetof(WorldMemberListeners, constraint) == 0x60, "WorldMemberListeners layout");
+_Static_assert(offsetof(WorldMemberListeners, end) == 0x6C, "WorldMemberListeners layout");
+_Static_assert(offsetof(AttachedBody, constraints) == 0x88, "AttachedBody layout");
+_Static_assert(offsetof(AttachedBody, actions) == 0x94, "AttachedBody layout");
+
+/* 0x000C57B0 (from 0x000BD600): an action was added to the world. */
+static void world_tell_action_added(WorldMemberListeners *world, uint32_t action)
+{
+    listener_list_tell(&world->action, 2, 1, &action);
+}
+
+/* 0x000C5900 (from 0x000BEA50): a body was taken out of the world. */
+static void world_tell_body_removed(WorldMemberListeners *world, uint32_t body)
+{
+    listener_list_tell(&world->body, 2, 1, &body);
+}
+
+/* 0x000C5970 (from 0x000BD700): a phantom was added. */
+static void world_tell_phantom_added(WorldMemberListeners *world, uint32_t phantom)
+{
+    listener_list_tell(&world->phantom, 2, 1, &phantom);
+}
+
+/* 0x000C59E0 (from 0x000BD830): a phantom was taken out. */
+static void world_tell_phantom_removed(WorldMemberListeners *world, uint32_t phantom)
+{
+    listener_list_tell(&world->phantom, 1, 1, &phantom);
+}
+
+/* 0x000C5A50 (from 0x000BC780): a constraint was added. */
+static void world_tell_constraint_added(WorldMemberListeners *world, uint32_t constraint)
+{
+    listener_list_tell(&world->constraint, 2, 1, &constraint);
+}
+
+/* 0x000C5AC0 (from 0x000BC110): a constraint was taken out. */
+static void world_tell_constraint_removed(WorldMemberListeners *world, uint32_t constraint)
+{
+    listener_list_tell(&world->constraint, 3, 1, &constraint);
+}
+
+/* 0x000C5CE0 (from 0x000BFA50): the world is about to be destroyed. */
+static void world_tell_end(uint32_t world_va)
+{
+    listener_list_tell(&GUEST(WorldMemberListeners, world_va)->end, 1, 1, &world_va);
+}
+
+/* 0x000C5B30, 0x000C5BC0: two bodies got a contact point, or lost one: for the world's own listeners. */
+static void world_tell_contact_point(ListenedWorld *world, uint32_t event_va, unsigned method)
+{
+    GUEST(BodyEvent, event_va)->body = 0;
+    listener_list_tell(&world->contact, method, 1, &event_va);
+}
+
+static void world_tell_point_added(ListenedWorld *world, uint32_t event_va)   { world_tell_contact_point(world, event_va, 0); }
+static void world_tell_point_removed(ListenedWorld *world, uint32_t event_va) { world_tell_contact_point(world, event_va, 1); }
+
+/* 0x000C3840, 0x000C38B0: the same events for the listeners of one of the two bodies. */
+static void body_tell_contact_point(uint32_t body_va, uint32_t event_va, unsigned method)
+{
+    GUEST(BodyEvent, event_va)->body = body_va;
+    listener_list_tell(&GUEST(ListenedBody, body_va)->contact, method, 1, &event_va);
+}
+
+static void body_tell_point_added(uint32_t body_va, uint32_t event_va)   { body_tell_contact_point(body_va, event_va, 0); }
+static void body_tell_point_removed(uint32_t body_va, uint32_t event_va) { body_tell_contact_point(body_va, event_va, 1); }
+
+/* 0x000C3720 (from 0x000BB3F0) and 0x000C37B0 (from 0x000BEA50): a body is about to be destroyed, or was
+ * taken out of the world: told to its listeners, then to its constraints and its actions, which listen
+ * with the part of them at +0x08. Those two lists are read anew after each, count and all, since what is
+ * told may take itself off. */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t listener; } AttachedToBody;           /* +0x08  a vtable */
+_Static_assert(offsetof(AttachedToBody, listener) == 0x08, "AttachedToBody layout");
+
+static void attached_tell(const ListenerList *list, unsigned method, uint32_t body_va)
+{
+    for (int32_t i = 0; i < list->count; i++) {
+        const uint32_t attached = listener_at(list, i);
+        if (attached)
+            listener_tell(attached + (uint32_t)offsetof(AttachedToBody, listener), method, 1, &body_va);
+    }
+}
+
+static void body_tell_own(uint32_t body_va, unsigned method)
+{
+    const AttachedBody *body = GUEST(const AttachedBody, body_va);
+    for (int32_t i = body->listeners.count - 1; i >= 0; i--)
+        listener_tell(listener_at(&body->listeners, i), method, 1, &body_va);
+    attached_tell(&body->constraints, method, body_va);
+    attached_tell(&body->actions, method, body_va);
+}
+
+static void body_tell_destroyed(uint32_t body_va) { body_tell_own(body_va, 1); }
+static void body_tell_removed(uint32_t body_va)   { body_tell_own(body_va, 2); }
+
+/* All cdecl with a plain ret, and no caller reads a result: two arguments and three saved registers, or
+ * one argument and two saved registers. */
+void contact_glue_world_tell_action_added(void)
+{
+    const uint32_t entry = g_esp, world = guest_arg(0), action = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    world_tell_action_added(GUEST(WorldMemberListeners, world), action);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_world_tell_body_removed(void)
+{
+    const uint32_t entry = g_esp, world = guest_arg(0), body = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    world_tell_body_removed(GUEST(WorldMemberListeners, world), body);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_world_tell_phantom_added(void)
+{
+    const uint32_t entry = g_esp, world = guest_arg(0), phantom = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    world_tell_phantom_added(GUEST(WorldMemberListeners, world), phantom);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_world_tell_phantom_removed(void)
+{
+    const uint32_t entry = g_esp, world = guest_arg(0), phantom = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    world_tell_phantom_removed(GUEST(WorldMemberListeners, world), phantom);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_world_tell_constraint_added(void)
+{
+    const uint32_t entry = g_esp, world = guest_arg(0), constraint = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    world_tell_constraint_added(GUEST(WorldMemberListeners, world), constraint);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_world_tell_constraint_removed(void)
+{
+    const uint32_t entry = g_esp, world = guest_arg(0), constraint = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    world_tell_constraint_removed(GUEST(WorldMemberListeners, world), constraint);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_world_tell_point_added(void)
+{
+    const uint32_t entry = g_esp, world = guest_arg(0), event = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    world_tell_point_added(GUEST(ListenedWorld, world), event);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_world_tell_point_removed(void)
+{
+    const uint32_t entry = g_esp, world = guest_arg(0), event = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    world_tell_point_removed(GUEST(ListenedWorld, world), event);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_body_tell_point_added(void)
+{
+    const uint32_t entry = g_esp, body = guest_arg(0), event = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    body_tell_point_added(body, event);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_body_tell_point_removed(void)
+{
+    const uint32_t entry = g_esp, body = guest_arg(0), event = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    body_tell_point_removed(body, event);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_world_tell_end(void)
+{
+    const uint32_t entry = g_esp, world = guest_arg(0);
+    g_esp = entry - 8u;
+    world_tell_end(world);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_body_tell_destroyed(void)
+{
+    const uint32_t entry = g_esp, body = guest_arg(0);
+    g_esp = entry - 8u;
+    body_tell_destroyed(body);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_body_tell_removed(void)
+{
+    const uint32_t entry = g_esp, body = guest_arg(0);
+    g_esp = entry - 8u;
+    body_tell_removed(body);
+    g_esp = entry;
+    guest_return(0);
+}
+
 /* ------------------------------------------------ steps of the simulation */
 
 /* 0x001320A0: step the simulation (0x00131F70, not readable yet) by so many seconds. */
@@ -2818,6 +3620,464 @@ void contact_glue_shared_object_list_drop(void)
     guest_return(4);
 }
 
+/* ------------------------------------------------ what leaves a group of bodies */
+
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t leave; } LeavingAgentVtable;    /* +0x14  () */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t leave; } LeavingTakerVtable;    /* +0x10  () */
+_Static_assert(offsetof(LeavingAgentVtable, leave) == 0x14, "LeavingAgentVtable layout");
+_Static_assert(offsetof(LeavingTakerVtable, leave) == 0x10, "LeavingTakerVtable layout");
+
+/* 0x000C6470: the second part of a pair's agent hears that the pair is no more: it deletes itself. */
+static void pair_taker_leave(uint32_t taker_va)
+{
+    static const uint32_t k_free_it = 1;
+    if (taker_va)
+        guest_thiscall(GUEST(const SharedPhysicsObjectVtable, GUEST_U32(taker_va))->delete_self, taker_va, 1, &k_free_it);
+}
+
+/* thiscall; plain ret; nothing saved. It stands in the vtables 0x002320A8 and 0x002320E0 at +0x10; no
+ * result. */
+void contact_glue_pair_taker_leave(void)
+{
+    pair_taker_leave(g_ecx);
+    guest_return(0);
+}
+
+/* 0x000C3A90: a group of bodies loses a constraint: out of its list, what it needed of the solver off the
+ * group's sums, and a reference, the last of which deletes it. A constraint that is not in the list takes
+ * the others down over the word before the block (as written: kept). `needs_va`: room for what it needs. */
+static int32_t constraint_place(const SimulationList *list, uint32_t constraint_va)
+{
+    for (int32_t i = 0; i < list->count; i++)
+        if (GUEST(const uint32_t, list->block)[i] == constraint_va)
+            return i;
+    return -1;
+}
+
+static void island_constraint_left(uint32_t island_va, uint32_t constraint_va, uint32_t needs_va)
+{
+    static const uint32_t k_free_it = 1;
+    SimulationIsland *island = GUEST(SimulationIsland, island_va);
+    SimulationConstraint *constraint = GUEST(SimulationConstraint, constraint_va);
+    const int32_t place = constraint_place(&island->constraints, constraint_va);
+    island->constraints.count--;
+    for (int32_t i = place; i < island->constraints.count; i++) {
+        uint32_t *entry = GUEST(uint32_t, island->constraints.block + (uint32_t)i * (uint32_t)sizeof(uint32_t));
+        entry[0] = entry[1];
+    }
+    guest_thiscall(GUEST(const SimulationConstraintVtable, constraint->vtable)->get_needs, constraint_va, 1, &needs_va);
+    const uint32_t args[2] = { constraint_va, needs_va };
+    guest_thiscall(GUEST(const SimulationIslandVtable, island->vtable)->needs_drop, island_va, 2, args);
+    island->changed = 1;
+    constraint->uses--;
+    constraint->island = 0;
+    if (constraint->uses == 0)
+        guest_thiscall(GUEST(const SimulationConstraintVtable, constraint->vtable)->delete_self, constraint_va, 1, &k_free_it);
+}
+
+/* thiscall (constraint); ret 4; four words of its own and three saved registers; no result */
+void contact_glue_island_constraint_left(void)
+{
+    const uint32_t entry = g_esp, constraint = guest_arg(0);
+    g_esp = entry - 0x1Cu;
+    island_constraint_left(g_ecx, constraint, entry - 0x10u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000C3B20: two things are no longer near each other: the group forgets the pair. While the group goes
+ * through its pairs in order (the pass keeps what it has read and written so far), the pair is looked for
+ * ahead of it, the ones before it being kept. Otherwise it is in the list of pairs that wait of either
+ * thing's group, or in the pairs of the group they are in. Pairs are told apart, and the pass ordered, by
+ * the numbers of the things. */
+typedef struct { uint32_t unknown_0x00, number; } LinkedThing;                       /* +0x04 */
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t body; } LinkedOwner;            /* +0x20 */
+typedef struct { uint32_t linked[2]; } LinkedPair;
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint8_t  changed;            /* +0x0C  SimulationIsland.changed */
+    uint8_t  unknown_0x0D[0x73];
+    uint32_t next, end, kept;    /* +0x80  the pass: StepBodyPair *, the last where the next kept one goes */
+} IslandPairListener;
+_Static_assert(offsetof(LinkedOwner, body) == 0x20, "LinkedOwner layout");
+_Static_assert(offsetof(IslandPairListener, changed) + offsetof(SimulationIsland, pair_listener)
+               == offsetof(SimulationIsland, changed), "IslandPairListener layout");
+_Static_assert(offsetof(IslandPairListener, next) == 0x80, "IslandPairListener layout");
+
+static uint32_t linked_number(uint32_t linked) { return GUEST(const LinkedThing, linked)->number; }
+
+static uint32_t linked_island(uint32_t linked)
+{
+    const uint32_t owner = linked ? linked - PAIR_LINK_OFFSET : 0;
+    return GUEST(const SimulationBody, GUEST(const LinkedOwner, owner)->body)->island;
+}
+
+static bool pair_is(const uint32_t *linked, const LinkedPair *pair)
+{
+    return linked_number(linked[0]) == linked_number(pair->linked[0]) && linked_number(linked[1]) == linked_number(pair->linked[1]);
+}
+
+static bool pair_comes_before(const uint32_t *linked, const LinkedPair *pair)
+{
+    const uint32_t first = linked_number(linked[0]), other = linked_number(pair->linked[0]);
+    return first < other || (first == other && linked_number(linked[1]) < linked_number(pair->linked[1]));
+}
+
+static void pair_agent_leave(uint32_t agent)
+{
+    if (!agent)
+        return;
+    const uint32_t taker = GUEST(const StepAgent, agent)->second;
+    guest_thiscall(GUEST(const LeavingAgentVtable, GUEST_U32(agent))->leave, agent, 0, NULL);
+    guest_thiscall(GUEST(const LeavingTakerVtable, GUEST_U32(taker))->leave, taker, 0, NULL);
+}
+
+static bool island_pass_drop(IslandPairListener *pass, const LinkedPair *pair)
+{
+    uint32_t at = pass->next;
+    while (at < pass->end && pair_comes_before(GUEST(const StepBodyPair, at)->linked, pair))
+        at += (uint32_t)sizeof(StepBodyPair);
+    if (at == pass->end || !pair_is(GUEST(const StepBodyPair, at)->linked, pair))
+        return false;
+    while (pass->next < at) {
+        *GUEST(StepBodyPair, pass->kept) = *GUEST(const StepBodyPair, pass->next);
+        pass->next += (uint32_t)sizeof(StepBodyPair);
+        pass->kept += (uint32_t)sizeof(StepBodyPair);
+    }
+    pair_agent_leave(GUEST(const StepBodyPair, pass->next)->agent);
+    pass->next += (uint32_t)sizeof(StepBodyPair);
+    return true;
+}
+
+static bool island_waiting_drop(SimulationIsland *island, const LinkedPair *pair)
+{
+    LinkedPair *waiting = GUEST(LinkedPair, island->waiting.block);
+    for (int32_t i = 0; i < island->waiting.count; i++) {
+        if (!pair_is(waiting[i].linked, pair))
+            continue;
+        island->waiting.count--;
+        waiting[i] = waiting[island->waiting.count];
+        return true;
+    }
+    return false;
+}
+
+static void island_pairs_drop(SimulationIsland *island, const LinkedPair *pair)
+{
+    const StepBodyPair *pairs = GUEST(const StepBodyPair, island->pairs.block);
+    int32_t i = 0;
+    while (i < island->pairs.count && !pair_is(pairs[i].linked, pair))
+        i++;
+    if (i >= island->pairs.count)
+        return;
+    pair_agent_leave(pairs[i].agent);
+    island->pairs.count--;
+    for (; i < island->pairs.count; i++) {
+        StepBodyPair *entry = &GUEST(StepBodyPair, island->pairs.block)[i];
+        entry[0] = entry[1];
+    }
+}
+
+/* `second_slot`: the argument's place, where the original keeps the second thing */
+static void island_pair_left(uint32_t listener_va, uint32_t pair_va, uint32_t *second_slot)
+{
+    IslandPairListener *listener = GUEST(IslandPairListener, listener_va);
+    const LinkedPair *pair = GUEST(const LinkedPair, pair_va);
+    const uint32_t self = listener_va - (uint32_t)offsetof(SimulationIsland, pair_listener);
+    listener->changed = 1;
+    if (island_pass_drop(listener, pair)
+        || island_waiting_drop(GUEST(SimulationIsland, linked_island(pair->linked[0])), pair))
+        return;
+    *second_slot = pair->linked[1];
+    if (island_waiting_drop(GUEST(SimulationIsland, linked_island(pair->linked[1])), pair))
+        return;
+    uint32_t island = linked_island(pair->linked[0]);
+    if (island == self)
+        island = linked_island(pair->linked[1]);
+    island_pairs_drop(GUEST(SimulationIsland, island), pair);
+}
+
+/* thiscall on the group's listening part (vtable 0x00232070, +0x08), (pair); ret 4; two words of its own
+ * and four saved registers; no result */
+void contact_glue_island_pair_left(void)
+{
+    const uint32_t entry = g_esp, pair = guest_arg(0);
+    g_esp = entry - 0x18u;
+    island_pair_left(g_ecx, pair, GUEST(uint32_t, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000C7870 (from 0x000C6800): two bodies in contact lose one of their contact points: its place is free
+ * again (0xFF), the later points move down and the places that named them with them, and the group's sums
+ * go down by what a point needs, or the whole contact with its last two (as written: kept). */
+#define POINT_PLACE_FREE 0xFFu
+#define CONTACT_CHANGED  5u                  /* two of the bits at +0x50 */
+typedef struct {
+    uint32_t unknown_0x00[6];
+    uint16_t unknown_0x18;       /* +0x18 */
+    uint16_t unknown_0x1A;
+} ContactPointState;
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t island;             /* +0x14  SimulationConstraint.island */
+    uint8_t  unknown_0x18[8];
+    uint32_t place;              /* +0x20  uint8_t[]: which point each number stands for */
+    int32_t  place_count;        /* +0x24 */
+    uint8_t  unknown_0x28[0x10];
+    int32_t  count_0x38;         /* +0x38  goes down with the points */
+    uint8_t  unknown_0x3C[0x14];
+    uint32_t flags;              /* +0x50 */
+    uint8_t  unknown_0x54[0x3C];
+    uint32_t points;             /* +0x90  ContactPointState[] */
+    int32_t  point_count;        /* +0x94 */
+} ContactConstraint;
+_Static_assert(sizeof(ContactPointState) == 0x1C, "ContactPointState layout");
+_Static_assert(offsetof(ContactConstraint, place) == 0x20, "ContactConstraint layout");
+_Static_assert(offsetof(ContactConstraint, count_0x38) == 0x38, "ContactConstraint layout");
+_Static_assert(offsetof(ContactConstraint, flags) == 0x50, "ContactConstraint layout");
+_Static_assert(offsetof(ContactConstraint, point_count) == 0x94, "ContactConstraint layout");
+
+static void contact_places_close_up(const ContactConstraint *contact, int32_t gone)
+{
+    for (int32_t i = contact->place_count - 1; i >= 0; i--) {
+        uint8_t *place = &GUEST(uint8_t, contact->place)[i];
+        if (*place != POINT_PLACE_FREE && *place > gone)
+            --*place;
+    }
+}
+
+static int32_t contact_point_take_out(ContactConstraint *contact, uint32_t number)
+{
+    uint8_t *place = &GUEST(uint8_t, contact->place)[number];
+    const int32_t gone = *place, last = contact->point_count - 1;
+    *place = POINT_PLACE_FREE;
+    for (int32_t i = gone; i < last; i++) {
+        ContactPointState *point = &GUEST(ContactPointState, contact->points)[i];
+        point[0] = point[1];
+    }
+    GUEST(ContactPointState, contact->points)[gone].unknown_0x18 = 0;
+    contact->point_count = last;
+    contact->count_0x38--;
+    contact_places_close_up(contact, gone);
+    return gone;
+}
+
+/* `needs_va`: room for what the points need. Returns the place. */
+static int32_t contact_point_remove(uint32_t contact_va, uint32_t number, uint32_t needs_va)
+{
+    static const SolverNeeds k_point = { { 0, 0x30, 4, 1 } }, k_last_two = { { 0, 0x50, 8, 2 } };
+    ContactConstraint *contact = GUEST(ContactConstraint, contact_va);
+    const bool last_two = contact->point_count == 2;
+    const int32_t gone = contact_point_take_out(contact, number);
+    *GUEST(SolverNeeds, needs_va) = last_two ? k_last_two : k_point;
+    const uint32_t args[2] = { contact_va, needs_va }, island = contact->island;
+    guest_thiscall(GUEST(const SimulationIslandVtable, GUEST_U32(island))->needs_drop, island, 2, args);
+    contact->flags |= CONTACT_CHANGED;
+    return gone;
+}
+
+/* thiscall (number: 16 bits); ret 4; four words of its own and three saved registers; the caller reads no
+ * result. The point's place is left in the argument's slot. */
+void contact_glue_contact_point_remove(void)
+{
+    const uint32_t entry = g_esp, number = guest_arg(0) & 0xFFFFu;
+    const uint32_t gone_va = entry + 4u;
+    g_esp = entry - 0x1Cu;
+    GUEST_U32(gone_va) = (uint32_t)contact_point_remove(g_ecx, number, entry - 0x10u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000C68F0 (vtable 0x002320E0, +0x0C; called from 0x000C5410 for each pair that touches): the contact
+ * between two bodies takes this step's points: position and normal of each into its own record, a normal
+ * that is off unit length by more than 0.01 made one again (in the caller's array). Now and then, by the
+ * smaller of the two bodies' own numbers of steps, the contact is told to the world's listeners and to
+ * those of the bodies. */
+#define NORMAL_ERROR_VA            0x00226E38u    /* 0.01f */
+#define WORLD_TELL_CONTACT_VA      0x000C5C50u    /* cdecl (world, event *) */
+#define BODY_TELL_CONTACT_VA       0x000C3920u    /* cdecl (body, event *) */
+typedef struct { uint32_t point; int32_t count; } StepPoints;                         /* StepContactPoint[] */
+typedef struct {
+    float    position[4], normal[4];         /* +0x00, +0x10 */
+    uint16_t number;                         /* +0x20 */
+    uint8_t  unknown_0x22[0x0E];
+} StepContactPoint;
+typedef struct { float position[4], normal[4]; } KeptContactPoint;
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t world;              /* +0x08  ListenedWorld * */
+    int32_t  steps_to_telling;   /* +0x0C */
+    uint8_t  unknown_0x10[0x20];
+    uint32_t place;              /* +0x30  uint8_t[] (ContactConstraint.place, the constraint being at +0x10) */
+    uint8_t  unknown_0x34[0x10];
+    uint32_t points;             /* +0x44  KeptContactPoint[] */
+} BodyContact;
+typedef struct { uint32_t contact, thing[2], points, body; } BodyContactEvent;        /* +0x10  BodyEvent.body */
+_Static_assert(sizeof(StepContactPoint) == 0x30, "StepContactPoint layout");
+_Static_assert(offsetof(BodyContact, steps_to_telling) == 0x0C, "BodyContact layout");
+_Static_assert(offsetof(BodyContact, place) == 0x30, "BodyContact layout");
+_Static_assert(offsetof(BodyContact, points) == 0x44, "BodyContact layout");
+
+static void step_point_normal_correct(float *normal)
+{
+    const float xy = normal[1] * normal[1] + normal[0] * normal[0], squared = normal[2] * normal[2] + xy;
+    if (!(fabs(x87_sub(squared, 1.0)) > *GUEST(const float, NORMAL_ERROR_VA)))
+        return;
+    const float r = sse_rsqrtss(squared), k = (0.5f * r) * (3.0f - (squared * r) * r);
+    for (int lane = 0; lane < 4; lane++)
+        normal[lane] = k * normal[lane];
+}
+
+static void body_contact_keep_points(const BodyContact *contact, const StepPoints *points)
+{
+    StepContactPoint *point = GUEST(StepContactPoint, points->point);
+    for (int32_t left = points->count; left > 0; left--, point++) {
+        const uint8_t place = GUEST(const uint8_t, contact->place)[point->number];
+        KeptContactPoint *kept = &GUEST(KeptContactPoint, contact->points)[place];
+        step_point_normal_correct(point->normal);
+        memcpy(kept->position, point->position, sizeof kept->position);
+        memcpy(kept->normal, point->normal, sizeof kept->normal);
+    }
+}
+
+static void body_contact_tell(uint32_t contact_va, const uint32_t *thing, uint32_t points_at, uint32_t event_va)
+{
+    BodyContact *contact = GUEST(BodyContact, contact_va);
+    BodyContactEvent *event = GUEST(BodyContactEvent, event_va);
+    const uint32_t body[2] = { GUEST(const LinkedOwner, thing[0])->body, GUEST(const LinkedOwner, thing[1])->body };
+    const uint16_t wait_a = GUEST(const SimulationBody, body[0])->contact_wait;
+    const uint16_t wait_b = GUEST(const SimulationBody, body[1])->contact_wait;
+    contact->steps_to_telling = (wait_a < wait_b ? wait_a : wait_b) + 1;
+    event->contact = contact_va;
+    event->thing[0] = thing[0];
+    event->thing[1] = thing[1];
+    event->points = points_at;
+    guest_thiscall(WORLD_TELL_CONTACT_VA, contact_va, 2, (const uint32_t[]){ contact->world, event_va });
+    for (int i = 0; i < 2; i++)
+        if (GUEST(const SimulationBody, body[i])->contact_listener_count)
+            guest_thiscall(BODY_TELL_CONTACT_VA, 0, 2, (const uint32_t[]){ body[i], event_va });
+}
+
+static void body_contact_take_points(uint32_t contact_va, const uint32_t *thing, uint32_t points_at, uint32_t event_va)
+{
+    BodyContact *contact = GUEST(BodyContact, contact_va);
+    body_contact_keep_points(contact, GUEST(const StepPoints, GUEST_U32(points_at)));
+    if (--contact->steps_to_telling == 0)
+        body_contact_tell(contact_va, thing, points_at, event_va);
+}
+
+/* thiscall (the two things, the step, where the points' address is); ret 0x10; no result. The frame lies
+ * below a 16-byte boundary, the event in it. */
+void contact_glue_body_contact_take_points(void)
+{
+    const uint32_t entry = g_esp, frame = (entry - 4u) & ~0xFu, points_at = guest_arg(3);
+    const uint32_t thing[2] = { guest_arg(0), guest_arg(1) };
+    g_esp = frame - 0x40u;
+    body_contact_take_points(g_ecx, thing, points_at, frame - 0x20u);
+    g_esp = entry;
+    guest_return(0x10);
+}
+
+/* 0x000C5530 (from 0x000BD950, which finds out whether a group has come apart): which bodies of a group
+ * hang together: a pair of places in the group's list for every two that an action, a constraint or a
+ * contact joins. Fixed bodies are left out; of an action's bodies the first is paired with each other. */
+#define PLACE_PAIRS_RESERVE_VA   0x000B9F30u /* cdecl (list, capacity, element bytes) */
+#define PHYSICS_MEMORY_VA        0x00270A80u /* -> the memory manager */
+#define ACTION_BODIES_TAG        0x12u
+#define ACTION_BODIES_HANDLER_VA 0x001AB9A8u
+#define LIST_NOT_OWN             0x80000000u
+enum { ACTION_BODIES_INLINE = 10 };
+typedef struct { uint32_t place[2]; } BodyPlacePair;
+typedef struct { SimulationList bodies; uint32_t room[ACTION_BODIES_INLINE]; } ActionBodies;    /* +0x0C */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t get_bodies; } JoiningActionVtable;        /* +0x18  (list *) */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t release; } PhysicsMemoryVtable;           /* +0x14  (block, bytes, tag) */
+_Static_assert(sizeof(ActionBodies) == 0x34, "ActionBodies layout");
+_Static_assert(offsetof(JoiningActionVtable, get_bodies) == 0x18, "JoiningActionVtable layout");
+_Static_assert(offsetof(PhysicsMemoryVtable, release) == 0x14, "PhysicsMemoryVtable layout");
+
+static void body_places_join(uint32_t pairs_va, uint32_t first_va, uint32_t second_va)
+{
+    SimulationList *pairs = GUEST(SimulationList, pairs_va);
+    const SimulationBody *first = GUEST(const SimulationBody, first_va), *second = GUEST(const SimulationBody, second_va);
+    const int32_t count = pairs->count + 1, capacity = (int32_t)(pairs->capacity & ~LIST_NOT_OWN);
+    if (first->fixed || second->fixed)
+        return;
+    if (capacity < count) {
+        const int32_t twice = (int32_t)((uint32_t)capacity * 2u);
+        const uint32_t args[3] = { pairs_va, (uint32_t)(count < twice ? twice : count), (uint32_t)sizeof(BodyPlacePair) };
+        guest_thiscall(PLACE_PAIRS_RESERVE_VA, 0, 3, args);
+    }
+    BodyPlacePair *pair = &GUEST(BodyPlacePair, pairs->block)[count - 1];
+    pairs->count = count;
+    pair->place[0] = first->place;
+    pair->place[1] = second->place;
+}
+
+static void action_bodies_join(uint32_t action, uint32_t pairs_va, uint32_t bodies_va)
+{
+    SimulationList *bodies = GUEST(SimulationList, bodies_va);
+    int32_t first = 0;
+    bodies->count = 0;
+    guest_thiscall(GUEST(const JoiningActionVtable, GUEST_U32(action))->get_bodies, action, 1, &bodies_va);
+    while (first < bodies->count && GUEST(const SimulationBody, GUEST(const uint32_t, bodies->block)[first])->fixed)
+        first++;
+    for (int32_t i = first + 1; i < bodies->count; i++)
+        body_places_join(pairs_va, GUEST(const uint32_t, bodies->block)[first], GUEST(const uint32_t, bodies->block)[i]);
+}
+
+static void island_actions_join(const SimulationIsland *island, uint32_t pairs_va, uint32_t work_va)
+{
+    SimulationList *bodies = &GUEST(ActionBodies, work_va)->bodies;
+    bodies->block = work_va + (uint32_t)offsetof(ActionBodies, room);
+    bodies->count = 0;
+    bodies->capacity = LIST_NOT_OWN | ACTION_BODIES_INLINE;
+    for (int32_t i = 0; i < island->actions.count; i++)
+        action_bodies_join(GUEST(const uint32_t, island->actions.block)[i], pairs_va, work_va);
+    if (bodies->capacity & LIST_NOT_OWN)
+        return;
+    const uint32_t args[3] = { bodies->block, bodies->capacity * (uint32_t)sizeof(uint32_t), ACTION_BODIES_TAG };
+    const uint32_t manager = GUEST_U32(PHYSICS_MEMORY_VA);
+    guest_thiscall(GUEST(const PhysicsMemoryVtable, GUEST_U32(manager))->release, manager, 3, args);
+}
+
+/* Returns how many contacts it went through. */
+static int32_t island_find_joins(const SimulationIsland *island, uint32_t pairs_va, uint32_t work_va)
+{
+    int32_t contacts = 0;
+    GUEST(SimulationList, pairs_va)->count = 0;
+    island_actions_join(island, pairs_va, work_va);
+    for (int32_t i = 0; i < island->constraints.count; i++) {
+        const uint32_t constraint = GUEST(const uint32_t, island->constraints.block)[i];
+        const uint32_t *body = GUEST(const SimulationConstraint, constraint)->body;
+        body_places_join(pairs_va, body[0], body[1]);
+    }
+    for (; contacts < island->pairs.count; contacts++) {
+        const uint32_t *linked = GUEST(const StepBodyPair, island->pairs.block)[contacts].linked;
+        const uint32_t owner[2] = { linked[0] - PAIR_LINK_OFFSET, linked[1] - PAIR_LINK_OFFSET };
+        body_places_join(pairs_va, GUEST(const LinkedOwner, owner[0])->body, GUEST(const LinkedOwner, owner[1])->body);
+    }
+    return contacts;
+}
+
+/* thiscall (pairs); ret 4; the caller reads no result. The frame: an exception record, linked into the
+ * thread's chain meanwhile, the action's bodies, three words and four saved registers. The argument's slot
+ * is the original's counter. */
+void contact_glue_island_find_joins(void)
+{
+    const uint32_t entry = g_esp, pairs = guest_arg(0), chain = GUEST_U32(g_fs_base), counter_va = entry + 4u;
+    GUEST_U32(entry - 0x04u) = 0;
+    GUEST_U32(entry - 0x08u) = ACTION_BODIES_HANDLER_VA;
+    GUEST_U32(entry - 0x0Cu) = chain;
+    GUEST_U32(g_fs_base) = entry - 0x0Cu;
+    g_esp = entry - 0x58u;
+    const int32_t contacts = island_find_joins(GUEST(const SimulationIsland, g_ecx), pairs, entry - 0x40u);
+    GUEST_U32(counter_va) = (uint32_t)contacts;
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    guest_return(4);
+}
+
 /* 0x000C2730 (slot +0x1C of the vtables 0x00231D10 and 0x00231D90): give a motion a mass: its method at
  * +0x20 is told the inverse. The original has no test for a mass of 0. */
 #define ONE_FLOAT_VA            GAME_FLOAT_1_VA
@@ -2856,6 +4116,84 @@ int contact_writes_motion_set_mass(GuestRange *out, int max)
         return -1;
     const int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(MassMotion, inverse_mass), sizeof(float));
     return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(MassMotion, inverse_mass_copy), sizeof(float));
+}
+
+/* 0x000BA130: a body's mass: 1 / its motion's inverse mass, and 0 for a body that cannot be moved, whose
+ * inverse mass is 0. */
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t motion; } MassBody;                      /* +0x3C  MassMotion * */
+_Static_assert(offsetof(MassBody, motion) == 0x3C, "MassBody layout");
+
+static double body_mass(const MassBody *body)
+{
+    const float inverse = GUEST(const MassMotion, body->motion)->inverse_mass;
+    if (inverse == 0.0f)
+        return 0.0;
+    return x87_div(*GUEST(const float, ONE_FLOAT_VA), inverse);
+}
+
+/* thiscall; plain ret; the result in ST0 */
+void contact_glue_body_mass(void)
+{
+    const double mass = body_mass(GUEST(const MassBody, g_ecx));
+    guest_return(0);
+    guest_return_st0(mass);
+}
+
+/* 0x000C0AC0 and 0x000C2770 (slots of the motions' vtables): push a motion: an impulse changes the
+ * velocity (+0x40) by impulse x inverse mass, a force is added up (+0xF0) until the next step. All four
+ * lanes, single precision. */
+typedef struct {
+    uint8_t  unknown_0x00[0x2C];
+    float    inverse_mass;       /* +0x2C */
+    uint8_t  unknown_0x30[0x10];
+    float    velocity[4];        /* +0x40 */
+    uint8_t  unknown_0x50[0xA0];
+    float    force[4];           /* +0xF0 */
+} PushedMotion;
+_Static_assert(offsetof(PushedMotion, velocity) == 0x40, "PushedMotion layout");
+_Static_assert(offsetof(PushedMotion, force) == 0xF0, "PushedMotion layout");
+
+static void motion_apply_impulse(PushedMotion *motion, const float impulse[4])
+{
+    float velocity[4];
+    for (int i = 0; i < 4; i++)
+        velocity[i] = motion->velocity[i] + motion->inverse_mass * impulse[i];
+    memcpy(motion->velocity, velocity, sizeof velocity);
+}
+
+static void motion_add_force(PushedMotion *motion, const float force[4])
+{
+    float sum[4];
+    for (int i = 0; i < 4; i++)
+        sum[i] = motion->force[i] + force[i];
+    memcpy(motion->force, sum, sizeof sum);
+}
+
+/* both: thiscall (vector); ret 4; no static callers, so what is left in eax is kept too: the inverse mass, the
+ * vector's address */
+void contact_glue_motion_apply_impulse(void)
+{
+    PushedMotion *motion = GUEST(PushedMotion, g_ecx);
+    motion_apply_impulse(motion, GUEST(const float, guest_arg(0)));
+    memcpy(&g_eax, &motion->inverse_mass, sizeof g_eax);
+    guest_return(4);
+}
+
+void contact_glue_motion_add_force(void)
+{
+    g_eax = guest_arg(0);
+    motion_add_force(GUEST(PushedMotion, g_ecx), GUEST(const float, g_eax));
+    guest_return(4);
+}
+
+int contact_writes_motion_velocity(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PushedMotion, velocity), 4u * (uint32_t)sizeof(float));
+}
+
+int contact_writes_motion_force(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PushedMotion, force), 4u * (uint32_t)sizeof(float));
 }
 
 /* 0x001329E0 (slot +0x9C of the physics-body vtables): let go of the simulation's entity: take the
@@ -2934,4 +4272,8356 @@ void contact_glue_entity_body_release(void)
     entity_body_release(g_ecx, entry - 4u);
     g_esp = entry;
     guest_return(0);
+}
+
+/* ================================================ the game's physics bodies
+ *
+ * A body object of the game (15 classes, base vtable 0x002370A8) wraps one object of the simulation, at
+ * +0x04 and again at +0x20 (an entity: something that moves) or +0x24 (a phantom: a volume that only
+ * reports what is inside). All classes share one vtable layout. */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t is_keyframed;       /* +0x0C  () -> bool: moved by the game, not by forces */
+    uint32_t is_fixed;           /* +0x10  () -> bool */
+    uint32_t unknown_0x14;
+    uint32_t set_position;       /* +0x18  (three floats *) */
+    uint32_t get_position;       /* +0x1C  (three floats *) */
+    uint8_t  unknown_0x20[0x14];
+    uint32_t orientation;        /* +0x34  () -> four floats */
+    uint32_t set_attribute;      /* +0x38  (value, key) */
+    uint32_t attribute;          /* +0x3C  (key) */
+    uint32_t set_attribute_2;    /* +0x40  (value) */
+    uint8_t  unknown_0x44[8];
+    uint32_t set_in_world;       /* +0x4C  (yes, 0) */
+    uint32_t is_in_world;        /* +0x50  () -> bool */
+    uint8_t  unknown_0x54[8];
+    uint32_t set_filter;         /* +0x5C  (collision filter word) */
+    uint32_t set_filter_group;   /* +0x60  (the word's top 21 bits) */
+    uint32_t unknown_0x64;
+    uint32_t set_layer;          /* +0x68  (name): the word's low 5 bits */
+    uint8_t  unknown_0x6C[0x2C];
+    uint32_t make;               /* +0x98  (a, b, classes hit, c, d): entity classes only */
+    uint32_t release;            /* +0x9C  (): entity classes only */
+} GameBodyVtable;
+_Static_assert(offsetof(GameBodyVtable, set_position) == 0x18, "GameBodyVtable layout");
+_Static_assert(offsetof(GameBodyVtable, orientation) == 0x34, "GameBodyVtable layout");
+_Static_assert(offsetof(GameBodyVtable, set_in_world) == 0x4C, "GameBodyVtable layout");
+_Static_assert(offsetof(GameBodyVtable, set_filter) == 0x5C, "GameBodyVtable layout");
+_Static_assert(offsetof(GameBodyVtable, set_layer) == 0x68, "GameBodyVtable layout");
+_Static_assert(offsetof(GameBodyVtable, make) == 0x98, "GameBodyVtable layout");
+_Static_assert(offsetof(GameBodyVtable, release) == 0x9C, "GameBodyVtable layout");
+#define GAME_BODY_BASE_VTABLE 0x002370A8u
+
+static const GameBodyVtable *game_body_vtable(uint32_t body) { return GUEST(const GameBodyVtable, GUEST_U32(body)); }
+
+/* give up one reference to an object of the simulation; the last one deletes it */
+static void simulation_object_release(uint32_t object_va)
+{
+    static const uint32_t k_free_it = 1;
+    SharedPhysicsObject *object = GUEST(SharedPhysicsObject, object_va);
+    if (--object->uses == 0)
+        guest_thiscall(GUEST(const SharedPhysicsObjectVtable, object->vtable)->delete_self, object_va, 1, &k_free_it);
+}
+
+/* ------------------------------------------------ the physics engine's own objects
+ *
+ * Memory for them comes from the engine's manager and goes back to it with its size and the number of the
+ * kind of thing it was for. Every object counts its users and notes its size (SharedPhysicsObject). The
+ * constructors and destructors keep an exception record, linked into the thread's chain meanwhile. */
+#define ENGINE_SHAPE_KIND 0x22u
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t release_block;      /* +0x04  (block) */
+    uint8_t  unknown_0x08[8];
+    uint32_t take;               /* +0x10  (bytes, kind) */
+    uint32_t release;            /* +0x14  (block, bytes, kind) */
+} EngineMemoryVtable;
+_Static_assert(offsetof(EngineMemoryVtable, take) == 0x10, "EngineMemoryVtable layout");
+_Static_assert(offsetof(EngineMemoryVtable, release) == 0x14, "EngineMemoryVtable layout");
+typedef struct { uint32_t vtable; uint16_t bytes, uses; } EngineObjectHead;
+
+static const EngineMemoryVtable *engine_memory(uint32_t manager) { return GUEST(const EngineMemoryVtable, GUEST_U32(manager)); }
+
+static uint32_t engine_memory_take(uint32_t bytes, uint32_t kind)
+{
+    const uint32_t manager = GUEST_U32(PHYSICS_MEMORY_VA);
+    return guest_thiscall(engine_memory(manager)->take, manager, 2, (const uint32_t[]){ bytes, kind });
+}
+
+static void engine_memory_release(uint32_t block, uint32_t bytes, uint32_t kind)
+{
+    const uint32_t manager = GUEST_U32(PHYSICS_MEMORY_VA);
+    guest_thiscall(engine_memory(manager)->release, manager, 3, (const uint32_t[]){ block, bytes, kind });
+}
+
+/* memory for an object, which starts with its size noted */
+static uint32_t engine_object_take(uint32_t bytes, uint32_t kind)
+{
+    const uint32_t object = engine_memory_take(bytes, kind);
+    GUEST(EngineObjectHead, object)->bytes = (uint16_t)bytes;
+    return object;
+}
+
+/* The exception record at the original's place below `top`; returns the chain as it was. */
+static uint32_t glue_engine_unwind_enter(uint32_t top, uint32_t state, uint32_t handler)
+{
+    const uint32_t chain = GUEST_U32(g_fs_base);
+    GUEST_U32(top - 0x04u) = state;
+    GUEST_U32(top - 0x08u) = handler;
+    GUEST_U32(top - 0x0Cu) = chain;
+    GUEST_U32(g_fs_base) = top - 0x0Cu;
+    return chain;
+}
+
+static void glue_engine_unwind_leave(uint32_t entry, uint32_t chain)
+{
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+}
+
+/* 0x000B9010: destroy an object of the class 0x00231098, a table of blocks found by a key: every block goes
+ * back to the manager, then the table's own. */
+#define BLOCK_TABLE_VTABLE        0x00231098u
+#define ENGINE_BASE_VTABLE        0x00230C9Cu
+#define BLOCK_TABLE_FIRST_VA      0x000B9660u        /* thiscall on the table () -> place */
+#define BLOCK_TABLE_NEXT_VA       0x000B96D0u        /* (place) -> the next one in use */
+#define BLOCK_TABLE_IS_INSIDE_VA  0x000B9700u        /* (byte out, place) */
+#define BLOCK_TABLE_AT_VA         0x000B9690u        /* (place) -> block */
+#define BLOCK_TABLE_DESTROY_VA    0x000B9990u        /* () */
+#define BLOCK_TABLE_HANDLER_VA    0x001AAFF3u
+typedef struct { uint32_t vtable; uint16_t bytes, uses; uint8_t table[0x0C]; } BlockTableObject;       /* +0x08 */
+_Static_assert(offsetof(BlockTableObject, table) == 0x08, "BlockTableObject layout");
+_Static_assert(sizeof(BlockTableObject) == 0x14, "BlockTableObject layout");
+
+static bool block_table_is_inside(uint32_t table, uint32_t place, uint32_t answer_va)
+{
+    guest_thiscall(BLOCK_TABLE_IS_INSIDE_VA, table, 2, (const uint32_t[]){ answer_va, place });
+    return *GUEST(const uint8_t, answer_va) != 0;
+}
+
+static void block_table_object_destroy(uint32_t self, uint32_t answer_va)
+{
+    BlockTableObject *object = GUEST(BlockTableObject, self);
+    const uint32_t table = self + (uint32_t)offsetof(BlockTableObject, table);
+    object->vtable = BLOCK_TABLE_VTABLE;
+    uint32_t place = guest_thiscall(BLOCK_TABLE_FIRST_VA, table, 0, NULL);
+    while (block_table_is_inside(table, place, answer_va)) {
+        const uint32_t block = guest_thiscall(BLOCK_TABLE_AT_VA, table, 1, &place);
+        const uint32_t manager = GUEST_U32(PHYSICS_MEMORY_VA);
+        guest_thiscall(engine_memory(manager)->release_block, manager, 1, &block);
+        place = guest_thiscall(BLOCK_TABLE_NEXT_VA, table, 1, &place);
+    }
+    guest_thiscall(BLOCK_TABLE_DESTROY_VA, table, 0, NULL);
+    object->vtable = ENGINE_BASE_VTABLE;
+}
+
+/* thiscall; plain ret; no result; under the record the object, a byte for the answers and three saved
+ * registers. Other objects' memory is given back: contact_writes_decline, and so for the others here. */
+void contact_glue_block_table_object_destroy(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const uint32_t chain = glue_engine_unwind_enter(entry, 1, BLOCK_TABLE_HANDLER_VA);
+    g_esp = entry - 0x20u;
+    block_table_object_destroy(self, entry - 0x11u);
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(0);
+}
+
+/* 0x000B90C0: make an empty one. Its address is in a table of the engine's (0x0024B62C). */
+#define BLOCK_TABLE_CONSTRUCT_VA      0x000B8F90u    /* thiscall () -> itself */
+#define BLOCK_TABLE_MAKE_HANDLER_VA   0x001AB00Bu
+#define BLOCK_TABLE_KIND              0x13u
+
+static uint32_t block_table_object_make(void)
+{
+    const uint32_t object = engine_object_take((uint32_t)sizeof(BlockTableObject), BLOCK_TABLE_KIND);
+    return guest_thiscall(BLOCK_TABLE_CONSTRUCT_VA, object, 0, NULL);
+}
+
+/* no arguments; plain ret; eax = the object; under the record one local */
+void contact_glue_block_table_object_make(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t chain = glue_engine_unwind_enter(entry, 0xFFFFFFFFu, BLOCK_TABLE_MAKE_HANDLER_VA);
+    g_esp = entry - 0x10u;
+    g_eax = block_table_object_make();
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(0);
+}
+
+/* 0x000B9D40: print into one of the engine's strings. A string is the address of its characters; before
+ * them are its length, its room and how many others share it. A shared or very short one is replaced
+ * first; while the text does not fit, by a longer one. (The runtime is told half the room, as the original
+ * does.) */
+#define TEXT_FORMAT_INTO_VA 0x0013AE22u              /* cdecl vsnprintf (to, bytes, format, arguments) */
+#define TEXT_KIND           0x11u
+enum { TEXT_EXTRA = 0x0D, TEXT_LEAST = 0x33, TEXT_FIRST = 0xFF };
+typedef struct { uint32_t length; int32_t room, sharers; } TextHead;
+_Static_assert(sizeof(TextHead) == 0x0C, "TextHead layout");
+
+static TextHead *text_head(uint32_t text) { return GUEST(TextHead, text - (uint32_t)sizeof(TextHead)); }
+
+static void text_let_go(uint32_t text)
+{
+    TextHead *head = text_head(text);
+    if (--head->sharers < 0)
+        engine_memory_release(text - (uint32_t)sizeof(TextHead), (uint32_t)head->room + TEXT_EXTRA, TEXT_KIND);
+}
+
+static uint32_t text_make(uint32_t length, int32_t room)
+{
+    const uint32_t block = engine_memory_take((uint32_t)room + TEXT_EXTRA, TEXT_KIND);
+    *GUEST(TextHead, block) = (TextHead){ .length = length, .room = room, .sharers = 0 };
+    return block + (uint32_t)sizeof(TextHead);
+}
+
+static void text_print(uint32_t text_at, uint32_t format, uint32_t arguments_va)
+{
+    if (text_head(GUEST_U32(text_at))->sharers > 0 || text_head(GUEST_U32(text_at))->room + TEXT_EXTRA < TEXT_LEAST) {
+        text_let_go(GUEST_U32(text_at));
+        GUEST_U32(text_at) = text_make(TEXT_FIRST, TEXT_FIRST);
+    }
+    for (;;) {
+        const uint32_t text = GUEST_U32(text_at);
+        const int32_t bytes = text_head(text)->room + TEXT_EXTRA;
+        const uint32_t print[4] = { text, (uint32_t)(bytes / 2), format, arguments_va };
+        int32_t length = (int32_t)guest_thiscall(TEXT_FORMAT_INTO_VA, 0, 4, print);
+        if (length >= 0 && length < bytes) {
+            text_head(GUEST_U32(text_at))->length = (uint32_t)length;
+            return;
+        }
+        text_let_go(GUEST_U32(text_at));
+        if (length < 0)
+            length = bytes * 2 > TEXT_FIRST ? bytes * 2 : TEXT_FIRST;
+        GUEST_U32(text_at) = text_make((uint32_t)length, length < TEXT_LEAST ? TEXT_LEAST : length);
+    }
+}
+
+/* cdecl (string *, format, what to print...); plain ret; four saved registers; its caller (0x0018DCC0)
+ * reads no result */
+void contact_glue_text_print(void)
+{
+    const uint32_t entry = g_esp, text_at = guest_arg(0), format = guest_arg(1);
+    g_esp = entry - 0x10u;
+    text_print(text_at, format, entry + 0x0Cu);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000BA160: give a body a turning rate; unless its group is one that is always awake, the group is woken
+ * first. The rate goes to the body's motion. */
+#define BODY_GROUP_FLAG_VA   0x000BAF50u             /* thiscall (byte out) -> where: the group's byte +0x29 */
+#define BODY_WAKE_VA         0x000BAF70u             /* thiscall () */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t shape;              /* +0x0C  shared; may be 0 */
+    uint8_t  unknown_0x10[0x2C];
+    uint32_t motion;             /* +0x3C  EngineMotionVtable * first */
+    uint8_t  unknown_0x40[4];
+    uint32_t island;             /* +0x44 */
+    uint8_t  unknown_0x48[0x0C];
+    uint32_t sleeper;            /* +0x54  decides when the body may sleep; shared; may be 0 */
+} EngineBody;
+_Static_assert(offsetof(EngineBody, motion) == 0x3C, "EngineBody layout");
+_Static_assert(offsetof(EngineBody, island) == 0x44, "EngineBody layout");
+_Static_assert(offsetof(EngineBody, sleeper) == 0x54, "EngineBody layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t set_mass;           /* +0x1C  (float) */
+    uint8_t  unknown_0x20[0x0C];
+    uint32_t set_inertia;        /* +0x2C  (3 x 4 floats *) */
+    uint8_t  unknown_0x30[0x0C];
+    uint32_t set_centre;         /* +0x3C  (4 floats *) */
+    uint8_t  unknown_0x40[0x14];
+    uint32_t set_turning;        /* +0x54  (4 floats *) */
+} EngineMotionVtable;
+_Static_assert(offsetof(EngineMotionVtable, set_inertia) == 0x2C, "EngineMotionVtable layout");
+_Static_assert(offsetof(EngineMotionVtable, set_centre) == 0x3C, "EngineMotionVtable layout");
+_Static_assert(offsetof(EngineMotionVtable, set_turning) == 0x54, "EngineMotionVtable layout");
+
+static const EngineMotionVtable *engine_motion_vtable(uint32_t motion) { return GUEST(const EngineMotionVtable, GUEST_U32(motion)); }
+
+static void body_set_turning(uint32_t self, uint32_t rate, uint32_t flag_va)
+{
+    const EngineBody *body = GUEST(const EngineBody, self);
+    if (*GUEST(const uint8_t, guest_thiscall(BODY_GROUP_FLAG_VA, self, 1, &flag_va)) == 0 && body->island)
+        guest_thiscall(BODY_WAKE_VA, self, 0, NULL);
+    const uint32_t motion = body->motion;
+    guest_thiscall(engine_motion_vtable(motion)->set_turning, motion, 1, &rate);
+}
+
+/* thiscall (4 floats *); ret 4; a byte and one saved register; its caller (0x0018D230) reads no result */
+void contact_glue_body_set_turning(void)
+{
+    const uint32_t entry = g_esp, rate = guest_arg(0);
+    g_esp = entry - 8u;
+    body_set_turning(g_ecx, rate, entry - 1u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000BA240: choose how a body falls asleep: never (the one shared object for that) or by looking at how
+ * far it moves. Nothing changes when it is so already, or for another number. */
+enum { SLEEPER_NEVER = 1, SLEEPER_BY_MOVEMENT = 2, MOVEMENT_SLEEPER_BYTES = 0x60 };
+#define SLEEPER_KIND              0x26u
+#define SLEEPER_NEVER_VA          0x00270B64u
+#define MOVEMENT_SLEEPER_VA       0x000C1400u        /* thiscall (body) -> itself */
+#define SLEEPER_HANDLER_VA        0x001AB0ABu
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t which; } SleeperVtable;          /* +0x1C  () */
+_Static_assert(offsetof(SleeperVtable, which) == 0x1C, "SleeperVtable layout");
+
+static void body_take_sleeper(EngineBody *body, uint32_t sleeper)
+{
+    if (body->sleeper)
+        simulation_object_release(body->sleeper);
+    body->sleeper = sleeper;
+}
+
+/* `memory_at`: a word that holds the new object's memory meanwhile */
+static void body_set_sleeper(uint32_t self, uint32_t which, uint32_t memory_at)
+{
+    EngineBody *body = GUEST(EngineBody, self);
+    const uint32_t now = body->sleeper;
+    if (now && guest_thiscall(GUEST(const SleeperVtable, GUEST_U32(now))->which, now, 0, NULL) == which)
+        return;
+    if (which == SLEEPER_NEVER) {
+        GUEST(SharedPhysicsObject, SLEEPER_NEVER_VA)->uses++;
+        body_take_sleeper(body, SLEEPER_NEVER_VA);
+    } else if (which == SLEEPER_BY_MOVEMENT) {
+        const uint32_t memory = engine_object_take(MOVEMENT_SLEEPER_BYTES, SLEEPER_KIND);
+        GUEST_U32(memory_at) = memory;
+        const uint32_t sleeper = guest_thiscall(MOVEMENT_SLEEPER_VA, memory, 1, &self);
+        if (sleeper)
+            GUEST(SharedPhysicsObject, sleeper)->uses++;
+        body_take_sleeper(body, sleeper);
+        simulation_object_release(sleeper);
+    }
+}
+
+/* thiscall (which); ret 4; no result; two saved registers; the argument's slot is used again */
+void contact_glue_body_set_sleeper(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, which = guest_arg(0);
+    const uint32_t chain = glue_engine_unwind_enter(entry, 0xFFFFFFFFu, SLEEPER_HANDLER_VA);
+    g_esp = entry - 0x14u;
+    body_set_sleeper(self, which, entry + 4u);
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(4);
+}
+
+/* 0x000BA4F0: make the motion of a body: what holds its place, speed, mass and inertia. For
+ * MOTION_BY_INERTIA the inertia decides between the ball and the box: when its three diagonal terms differ
+ * by less than a tenth of their sum in all, the ball. All but the keyframed one are given inertia, centre
+ * of mass and mass, in that order. */
+enum {
+    MOTION_BY_INERTIA = 1, MOTION_BALL = 2, MOTION_BALL_0x231570 = 3, MOTION_BOX = 4, MOTION_BOX_0x231D10 = 5,
+    MOTION_KEYFRAMED = 6
+};
+#define MOTION_KIND             0x29u
+#define MOTION_HANDLER_VA       0x001AB118u
+#define INERTIA_SPREAD_VA       0x002262F8u          /* 0.1f */
+typedef struct { uint32_t bytes, construct; } MotionClass;                             /* thiscall (position, turn) */
+typedef struct { float term[3][4]; } EngineInertia;
+
+static bool inertia_is_a_ball(const EngineInertia *inertia)
+{
+    const double a = inertia->term[0][0], b = inertia->term[1][1], c = inertia->term[2][2];
+    const float sum = (float)x87_add(x87_add(c, b), a);
+    const float b_c = (float)fabs(x87_sub(b, c)), a_c = (float)fabs(x87_sub(a, c));
+    const double spread = x87_add(x87_add(fabs(x87_sub(a, b)), a_c), b_c);
+    return spread < x87_mul(sum, *GUEST(const float, INERTIA_SPREAD_VA));
+}
+
+static MotionClass motion_class_of(uint32_t which, uint32_t inertia)
+{
+    static const MotionClass k_ball = { 0x100, 0x000BA440 }, k_box = { 0x110, 0x000C2860 };
+    switch (which) {
+    case MOTION_BY_INERTIA:    return inertia_is_a_ball(GUEST(const EngineInertia, inertia)) ? k_ball : k_box;
+    case MOTION_BALL:          return k_ball;
+    case MOTION_BALL_0x231570: return (MotionClass){ 0x100, 0x000BA4D0 };
+    case MOTION_BOX:           return k_box;
+    case MOTION_BOX_0x231D10:  return (MotionClass){ 0x110, 0x000C2380 };
+    case MOTION_KEYFRAMED:     return (MotionClass){ 0xD0, 0x000C0CB0 };
+    default:                   return (MotionClass){ 0xD0, 0x000C21C0 };
+    }
+}
+
+typedef struct { uint32_t which, mass, inertia, centre; } MotionArguments;             /* on the stack */
+
+static uint32_t engine_motion_make(MotionArguments *arguments, uint32_t position, uint32_t turn)
+{
+    const MotionArguments given = *arguments;
+    const MotionClass class = motion_class_of(given.which, given.inertia);
+    const uint32_t memory = engine_object_take(class.bytes, MOTION_KIND);
+    arguments->which = memory;
+    const uint32_t motion = guest_thiscall(class.construct, memory, 2, (const uint32_t[]){ position, turn });
+    if (given.which != MOTION_KEYFRAMED) {
+        guest_thiscall(engine_motion_vtable(motion)->set_inertia, motion, 1, &given.inertia);
+        guest_thiscall(engine_motion_vtable(motion)->set_centre, motion, 1, &given.centre);
+        guest_thiscall(engine_motion_vtable(motion)->set_mass, motion, 1, &given.mass);
+    }
+    return motion;
+}
+
+/* cdecl (which, mass, inertia, centre) with the turn (a quaternion *) in ecx and the position in edi; plain
+ * ret; eax = the motion; under the record two locals and three saved registers. The first argument's slot
+ * is used again. */
+void contact_glue_engine_motion_make(void)
+{
+    const uint32_t entry = g_esp, turn = g_ecx, position = g_edi;
+    const uint32_t chain = glue_engine_unwind_enter(entry, 0xFFFFFFFFu, MOTION_HANDLER_VA);
+    g_esp = entry - 0x20u;
+    g_eax = engine_motion_make(GUEST(MotionArguments, entry + 4u), position, turn);
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(0);
+}
+
+/* 0x000BB290: destroy what a rigid body and a phantom have in common (class 0x002315F0): give up the shape
+ * and the list of pairs at +0x30, then the base's destructor. */
+#define ENGINE_THING_VTABLE     0x002315F0u
+#define ENGINE_THING_HANDLER_VA 0x001AB1B3u
+#define NAMED_BASE_DESTROY_VA   0x000B6DE0u          /* thiscall () */
+#define ENGINE_LIST_KIND        0x12u
+#define SIMULATION_PAIR_BYTES   8u
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[8];
+    uint32_t shape;              /* +0x0C  shared; may be 0 */
+    uint8_t  unknown_0x10[0x20];
+    SimulationList pairs;        /* +0x30  8 bytes each */
+} EngineThing;
+_Static_assert(offsetof(EngineThing, pairs) == 0x30, "EngineThing layout");
+
+static void engine_thing_destroy(uint32_t self)
+{
+    EngineThing *thing = GUEST(EngineThing, self);
+    thing->vtable = ENGINE_THING_VTABLE;
+    if (thing->shape)
+        simulation_object_release(thing->shape);
+    if (!(thing->pairs.capacity & LIST_NOT_OWN))
+        engine_memory_release(thing->pairs.block, thing->pairs.capacity * SIMULATION_PAIR_BYTES, ENGINE_LIST_KIND);
+    guest_thiscall(NAMED_BASE_DESTROY_VA, self, 0, NULL);
+}
+
+/* thiscall; plain ret; no result; under the record the object and one saved register */
+void contact_glue_engine_thing_destroy(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const uint32_t chain = glue_engine_unwind_enter(entry, 1, ENGINE_THING_HANDLER_VA);
+    g_esp = entry - 0x14u;
+    engine_thing_destroy(self);
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(0);
+}
+
+/* 0x000BBDA0: the deleting destructor of a class whose own one is 0x001A72C0. Returns the object. */
+#define SHAPE_PART_DESTROY_VA 0x001A72C0u            /* thiscall () */
+
+static uint32_t shape_part_delete(uint32_t self, uint32_t flags)
+{
+    guest_thiscall(SHAPE_PART_DESTROY_VA, self, 0, NULL);
+    if (flags & 1u)
+        engine_memory_release(self, GUEST(const EngineObjectHead, self)->bytes, ENGINE_SHAPE_KIND);
+    return self;
+}
+
+/* thiscall (flags: a byte); ret 4; one saved register */
+void contact_glue_shape_part_delete(void)
+{
+    const uint32_t entry = g_esp, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    g_eax = shape_part_delete(g_ecx, flags);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000BBA40: send a ray, or whatever its description says, through the world; the hits go to the caller's
+ * collector. The world is asked with an object of the class 0x00231664 between the two. */
+#define WORLD_CAST_VA           0x001439A0u          /* thiscall on that object (tree, ray, filter, 0, collector) */
+#define WORLD_CASTER_VTABLE     0x00231664u
+#define WORLD_CAST_HANDLER_VA   0x001AB218u
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0x30]; uint32_t zero_0x34; uint8_t unknown_0x38[0x0C]; } WorldCaster;
+_Static_assert(offsetof(WorldCaster, zero_0x34) == 0x34, "WorldCaster layout");
+_Static_assert(sizeof(WorldCaster) == 0x44, "WorldCaster layout");
+typedef struct {
+    uint8_t  unknown_0x00[0xC4];
+    uint32_t tree;               /* +0xC4  finds things by their boxes */
+    uint32_t agents;             /* +0xC8  EngineAgentTable * */
+    uint8_t  unknown_0xCC[4];
+    uint32_t filter;             /* +0xD0  who collides with whom */
+} CastWorld;
+_Static_assert(offsetof(CastWorld, filter) == 0xD0, "CastWorld layout");
+
+static uint32_t world_cast(const CastWorld *world, uint32_t ray, uint32_t collector, uint32_t caster_va)
+{
+    WorldCaster *caster = GUEST(WorldCaster, caster_va);
+    caster->vtable = WORLD_CASTER_VTABLE;
+    caster->zero_0x34 = 0;
+    const uint32_t arguments[5] = { world->tree, ray, world->filter, 0, collector };
+    return guest_thiscall(WORLD_CAST_VA, caster_va, 5, arguments);
+}
+
+/* thiscall (ray, collector); ret 8; eax is the callee's. The frame lies below a 16-byte boundary: the
+ * record, then the object. */
+void contact_glue_world_cast(void)
+{
+    const uint32_t entry = g_esp, ray = guest_arg(0), collector = guest_arg(1), frame = (entry - 4u) & ~0xFu;
+    const uint32_t chain = glue_engine_unwind_enter(frame, 0, WORLD_CAST_HANDLER_VA);
+    g_esp = frame - 0x50u;
+    g_eax = world_cast(GUEST(const CastWorld, g_ecx), ray, collector, frame - 0x50u);
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(8);
+}
+
+/* 0x000BBDD0: tell a new world what to do with a pair of things that meet: an object for each of the three
+ * kinds of meeting. The world's table keeps them. */
+#define MEETING_KIND_1_VA       0x000C6AE0u          /* thiscall (world) -> itself: vtable 0x002320D8 */
+#define MEETING_KIND_2_VA       0x000C6480u          /* the same: vtable 0x002320C8 */
+#define MEETING_3_VTABLE        0x0023167Cu
+#define MEETING_3_SECOND_VTABLE 0x00231650u
+#define MEETING_TABLE_SET_VA    0x00143D50u          /* thiscall on the table (object, kind of meeting) */
+#define MEETING_KIND            0x1Du
+#define MEETING_3_KIND          0x04u
+#define WORLD_MEETINGS_HANDLER_VA 0x001AB246u
+enum { MEETING_BYTES = 0x0C };
+typedef struct { uint32_t vtable; uint16_t bytes, uses; uint32_t second_vtable, unknown_0x0C; } MeetingObject3;
+_Static_assert(sizeof(MeetingObject3) == 0x10, "MeetingObject3 layout");
+
+static uint32_t meeting_object_make(uint32_t construct, uint32_t world, uint32_t memory_at)
+{
+    const uint32_t memory = engine_object_take(MEETING_BYTES, MEETING_KIND);
+    GUEST_U32(memory_at) = memory;
+    return guest_thiscall(construct, memory, 1, &world);
+}
+
+static uint32_t meeting_object_3_make(void)
+{
+    const uint32_t made = engine_object_take((uint32_t)sizeof(MeetingObject3), MEETING_3_KIND);
+    MeetingObject3 *object = GUEST(MeetingObject3, made);
+    object->uses = 1;
+    object->vtable = MEETING_3_VTABLE;
+    object->second_vtable = MEETING_3_SECOND_VTABLE;
+    return made;
+}
+
+static void world_set_up_meetings(uint32_t world, uint32_t memory_at)
+{
+    uint32_t made[3];
+    made[0] = meeting_object_make(MEETING_KIND_1_VA, world, memory_at);
+    made[1] = meeting_object_make(MEETING_KIND_2_VA, world, memory_at);
+    made[2] = meeting_object_3_make();
+    const uint32_t table = GUEST(const CastWorld, world)->agents;
+    for (uint32_t i = 0; i < 3; i++)
+        guest_thiscall(MEETING_TABLE_SET_VA, table, 2, (const uint32_t[]){ made[i], i + 1 });
+    for (uint32_t i = 0; i < 3; i++)
+        simulation_object_release(made[i]);
+}
+
+/* thiscall; plain ret; no result; under the record one local and four saved registers */
+void contact_glue_world_set_up_meetings(void)
+{
+    const uint32_t entry = g_esp, world = g_ecx;
+    const uint32_t chain = glue_engine_unwind_enter(entry, 0xFFFFFFFFu, WORLD_MEETINGS_HANDLER_VA);
+    g_esp = entry - 0x20u;
+    world_set_up_meetings(world, entry - 0x10u);
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(0);
+}
+
+/* 0x000BCEE0 (a slot of the vtable at 0x002316B8): something overlaps the thing this listener belongs to:
+ * the pair goes on the list of the other one's group, and that group on the listener's own list, once.
+ * Fixed things are in no group. */
+#define GROUP_PAIR_NOTE_VA      0x000BCF70u          /* thiscall on the group (pair *) */
+#define ENGINE_LIST_GROW_VA     0x000B9FA0u          /* cdecl (list *, bytes of an element) */
+typedef struct {
+    uint32_t vtable;
+    uint32_t thing;              /* +0x04  may be 0 */
+    SimulationList groups;       /* +0x08  pointers */
+} OverlapListener;
+_Static_assert(offsetof(OverlapListener, groups) == 0x08, "OverlapListener layout");
+
+static void engine_list_make_room(uint32_t list_va, uint32_t element_bytes)
+{
+    const SimulationList *list = GUEST(const SimulationList, list_va);
+    if ((uint32_t)list->count == (list->capacity & ~LIST_NOT_OWN))
+        guest_thiscall(ENGINE_LIST_GROW_VA, 0, 2, (const uint32_t[]){ list_va, element_bytes });
+}
+
+static bool engine_list_has(const SimulationList *list, uint32_t value)
+{
+    const uint32_t *entry = GUEST(const uint32_t, list->block);
+    for (int32_t i = 0; i < list->count; i++)
+        if (entry[i] == value)
+            return true;
+    return false;
+}
+
+static void engine_list_append(uint32_t list_va, uint32_t value)
+{
+    SimulationList *list = GUEST(SimulationList, list_va);
+    engine_list_make_room(list_va, (uint32_t)sizeof(uint32_t));
+    GUEST(uint32_t, list->block)[list->count] = value;
+    list->count++;
+}
+
+static void overlap_listener_note(uint32_t self, uint32_t pair_va)
+{
+    const OverlapListener *listener = GUEST(const OverlapListener, self);
+    const uint32_t *pair = GUEST(const uint32_t, pair_va), groups = self + (uint32_t)offsetof(OverlapListener, groups);
+    const uint32_t own = listener->thing ? listener->thing + PAIR_LINK_OFFSET : 0;
+    const uint32_t other = pair[0] == own ? pair[1] : pair[0];
+    const uint32_t owner = other ? other - PAIR_LINK_OFFSET : 0;
+    const SimulationBody *body = GUEST(const SimulationBody, GUEST(const LinkedOwner, owner)->body);
+    if (body->fixed)
+        return;
+    const uint32_t group = body->island;
+    guest_thiscall(GROUP_PAIR_NOTE_VA, group, 1, &pair_va);
+    if (!engine_list_has(&listener->groups, group))
+        engine_list_append(groups, group);
+}
+
+/* thiscall (pair *); ret 4; two saved registers when it calls; no result */
+void contact_glue_overlap_listener_note(void)
+{
+    const uint32_t entry = g_esp, pair = guest_arg(0);
+    g_esp = entry - 8u;
+    overlap_listener_note(g_ecx, pair);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The world of the engine and one of its groups of bodies, as far as the routines below use them. */
+typedef struct {
+    uint8_t  unknown_0x000[8];
+    SimulationList groups;       /* +0x008  EngineGroup *[] */
+    uint8_t  unknown_0x014[0xC4 - 0x14];
+    uint32_t tree;               /* +0x0C4  EngineTreeVtable * first */
+    uint32_t meetings;           /* +0x0C8 */
+    uint32_t filter_user;        /* +0x0CC  word +0x04: the filter's part at +0x0C */
+    uint32_t filter;             /* +0x0D0  shared; who collides with whom */
+    uint8_t  unknown_0x0D4[0x120 - 0xD4];
+    SimulationList phantoms;     /* +0x120 */
+    int8_t   unknown_0x12C;      /* 1: constraints are taken out at once, else noted for later */
+    uint8_t  unknown_0x12D[3];
+    uint32_t next_number;        /* +0x130  for the next thing */
+    uint32_t unknown_0x134;
+    uint32_t pair_changes;       /* +0x138  EnginePairChanges * */
+    uint8_t  unknown_0x13C[8];
+    uint32_t filter_part;        /* +0x144  the filter's part at +0x0C again */
+    uint8_t  unknown_0x148[0x234 - 0x148];
+    uint32_t pairs_expected;     /* +0x234  room for the pairs of one thing coming or going */
+    uint32_t phantom_pairs_expected;                                                  /* +0x238 */
+} EngineWorld;
+_Static_assert(offsetof(EngineWorld, tree) == 0xC4, "EngineWorld layout");
+_Static_assert(offsetof(EngineWorld, filter) == 0xD0, "EngineWorld layout");
+_Static_assert(offsetof(EngineWorld, unknown_0x12C) == 0x12C, "EngineWorld layout");
+_Static_assert(offsetof(EngineWorld, pair_changes) == 0x138, "EngineWorld layout");
+_Static_assert(offsetof(EngineWorld, filter_part) == 0x144, "EngineWorld layout");
+_Static_assert(offsetof(EngineWorld, phantom_pairs_expected) == 0x238, "EngineWorld layout");
+
+typedef struct {
+    uint32_t vtable;             /* +0x00  SimulationIslandVtable * */
+    uint32_t unknown_0x04;
+    int32_t  largest_need;       /* +0x08  what the group's constraints need of the solver, in bytes */
+    int32_t  needs[4];           /* +0x0C  sums; [2] (+0x14) also has what the bodies need */
+    uint32_t pair_listener;      /* +0x1C */
+    uint32_t world;              /* +0x20 */
+    int32_t  place;              /* +0x24  in the world's list; -1: the group of the fixed bodies */
+    uint8_t  changed;            /* +0x28 */
+    uint8_t  awake;              /* +0x29 */
+    uint8_t  unknown_0x2A[6];
+    uint8_t  unknown_0x30;
+    uint8_t  unknown_0x31[0x0B];
+    SimulationList bodies;       /* +0x3C */
+    uint8_t  unknown_0x48[4];
+    SimulationList actions;      /* +0x4C */
+    SimulationList constraints;  /* +0x58 */
+    uint8_t  unknown_0x64[4];
+    SimulationList pairs;        /* +0x68  StepBodyPair[] */
+    SimulationList waiting;      /* +0x74  8 bytes each */
+    uint8_t  unknown_0x80[0x18];
+    uint32_t filter_user;        /* +0x98  while its pairs change: the world's */
+    uint32_t pair_read, pair_read_end;                                                /* +0x9C, +0xA0 */
+    uint32_t pair_write;         /* +0xA4 */
+} EngineGroup;
+_Static_assert(offsetof(EngineGroup, place) == 0x24, "EngineGroup layout");
+_Static_assert(offsetof(EngineGroup, unknown_0x30) == 0x30, "EngineGroup layout");
+_Static_assert(offsetof(EngineGroup, bodies) == offsetof(SimulationIsland, bodies), "EngineGroup layout");
+_Static_assert(offsetof(EngineGroup, actions) == offsetof(SimulationIsland, actions), "EngineGroup layout");
+_Static_assert(offsetof(EngineGroup, waiting) == offsetof(SimulationIsland, waiting), "EngineGroup layout");
+_Static_assert(offsetof(EngineGroup, filter_user) == 0x98, "EngineGroup layout");
+_Static_assert(offsetof(EngineGroup, pair_write) == 0xA4, "EngineGroup layout");
+enum { FIXED_GROUP_PLACE = -1 };
+
+/* Arrays that live for one call (StepContactPoints above is their layout). */
+#define PAIR_ARRAY_CONSTRUCT_VA 0x000BCA80u          /* thiscall (room): 8 bytes each */
+#define PAIR_ARRAY_DESTROY_VA   0x000BCB10u          /* thiscall () */
+#define FULL_PAIR_ARRAY_CONSTRUCT_VA 0x000BCCE0u     /* the same for 16 bytes each */
+#define FULL_PAIR_ARRAY_DESTROY_VA   0x000BCD70u
+#define NUMBER_ARRAY_CONSTRUCT_VA 0x000BCBB0u        /* the same for 4 bytes each */
+#define NUMBER_ARRAY_DESTROY_VA   0x000BCC40u
+#define PAIRS_SORT_VA           0x00143950u          /* cdecl (pairs, count) */
+#define PAIRS_CHANGE_VA         0x001436C0u          /* thiscall (new ones, count, ended ones, count, filter) */
+
+static void pairs_sort(const StepContactPoints *pairs)
+{
+    guest_thiscall(PAIRS_SORT_VA, 0, 2, (const uint32_t[]){ pairs->data, (uint32_t)pairs->count });
+}
+
+/* The part of the filter that is asked about pairs. */
+#define FILTER_PAIR_PART  0x08u
+#define FILTER_THIRD_PART 0x0Cu
+static uint32_t engine_part(uint32_t object, uint32_t part) { return object ? object + part : 0; }
+
+static void world_change_pairs(const EngineWorld *world, uint32_t begun, uint32_t begun_count, uint32_t ended, uint32_t ended_count)
+{
+    const uint32_t arguments[5] = { begun, begun_count, ended, ended_count, engine_part(world->filter, FILTER_PAIR_PART) };
+    guest_thiscall(PAIRS_CHANGE_VA, world->pair_changes, 5, arguments);
+}
+
+static void engine_tell(uint32_t routine, uint32_t whom, uint32_t what)
+{
+    guest_thiscall(routine, 0, 2, (const uint32_t[]){ whom, what });
+}
+
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t add;                /* +0x04  (thing's link, box, pairs out) */
+    uint32_t unknown_0x08;
+    uint32_t remove;             /* +0x0C  (thing's link, pairs out) */
+    uint32_t unknown_0x10;
+    uint32_t move;               /* +0x14  (links, boxes, count, new pairs out, ended pairs out) */
+} EngineTreeVtable;
+_Static_assert(offsetof(EngineTreeVtable, move) == 0x14, "EngineTreeVtable layout");
+static const EngineTreeVtable *engine_tree_vtable(uint32_t tree) { return GUEST(const EngineTreeVtable, GUEST_U32(tree)); }
+
+/* A phantom: something that only hears what is near it. */
+typedef struct {
+    uint32_t vtable;
+    uint16_t bytes, uses;
+    uint32_t world;              /* +0x08  0 outside one */
+    uint8_t  unknown_0x0C[0x14];
+    uint32_t number;             /* +0x20  its LinkedThing (+0x1C) begins one word earlier */
+    uint8_t  unknown_0x24[0x18];
+    SimulationList near;         /* +0x3C  pointers */
+} EnginePhantom;
+_Static_assert(offsetof(EnginePhantom, number) == 0x20, "EnginePhantom layout");
+_Static_assert(offsetof(EnginePhantom, near) == 0x3C, "EnginePhantom layout");
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t get_box; } EnginePhantomVtable;  /* +0x18  (box out) */
+typedef struct { float low[4], high[4]; } EngineBox;
+#define THING_OWNER_OFFSET 0x0Cu                      /* a thing's LinkedOwner; its link follows at PAIR_LINK_OFFSET */
+
+static uint32_t thing_link(uint32_t thing) { return engine_part(thing + THING_OWNER_OFFSET, PAIR_LINK_OFFSET); }
+
+/* 0x000BD700: put a phantom into the world: a number for it, its box into the tree, and what it overlaps
+ * already is reported like any new pair. The world counts as a user. Returns the phantom. */
+#define PHANTOM_ADDED_TELL_VA   0x000C5970u          /* cdecl (world, phantom) */
+#define PHANTOM_REMOVED_TELL_VA 0x000C59E0u
+#define PHANTOM_ADD_HANDLER_VA    0x001AB3D8u
+#define PHANTOM_REMOVE_HANDLER_VA 0x001AB3F8u
+
+static void world_add_phantom(uint32_t self, uint32_t phantom_va, uint32_t pairs_va, uint32_t box_va)
+{
+    EngineWorld *world = GUEST(EngineWorld, self);
+    EnginePhantom *phantom = GUEST(EnginePhantom, phantom_va);
+    const StepContactPoints *pairs = GUEST(const StepContactPoints, pairs_va);
+    phantom->world = self;
+    guest_thiscall(PAIR_ARRAY_CONSTRUCT_VA, pairs_va, 1, &world->pairs_expected);
+    guest_thiscall(GUEST(const EnginePhantomVtable, phantom->vtable)->get_box, phantom_va, 1, &box_va);
+    const uint32_t tree = world->tree, add[3] = { thing_link(phantom_va), box_va, pairs_va };
+    guest_thiscall(engine_tree_vtable(tree)->add, tree, 3, add);
+    phantom->number = world->next_number++;
+    if (pairs->count) {
+        pairs_sort(pairs);
+        world_change_pairs(world, pairs->data, (uint32_t)pairs->count, 0, 0);
+    }
+    phantom->uses++;
+    engine_list_append(self + (uint32_t)offsetof(EngineWorld, phantoms), phantom_va);
+    engine_tell(PHANTOM_ADDED_TELL_VA, self, phantom_va);
+    guest_thiscall(PAIR_ARRAY_DESTROY_VA, pairs_va, 0, NULL);
+}
+
+/* thiscall (phantom); ret 4; eax = the phantom. The frame lies below a 16-byte boundary: the record, the
+ * box, the pairs, and three saved registers. */
+void contact_glue_world_add_phantom(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, phantom = guest_arg(0), frame = (entry - 4u) & ~0xFu;
+    const uint32_t chain = glue_engine_unwind_enter(frame, 0xFFFFFFFFu, PHANTOM_ADD_HANDLER_VA);
+    g_esp = frame - 0x50u;
+    world_add_phantom(self, phantom, frame - 0x44u, frame - 0x30u);
+    glue_engine_unwind_leave(entry, chain);
+    g_eax = phantom;
+    guest_return(4);
+}
+
+/* The last one of the list takes the place of the one that leaves. One that is not in the list is taken to
+ * be at -1 (kept). */
+static void engine_list_drop(SimulationList *list, uint32_t value)
+{
+    uint32_t *entry = GUEST(uint32_t, list->block);
+    int32_t at = 0;
+    while (at < list->count && entry[at] != value)
+        at++;
+    if (at >= list->count)
+        at = -1;
+    list->count--;
+    entry[at] = entry[list->count];
+}
+
+/* 0x000BD830: take a phantom out of the world again; everything it overlapped is reported as ended. */
+static void world_remove_phantom(uint32_t self, uint32_t phantom_va, uint32_t pairs_va)
+{
+    EngineWorld *world = GUEST(EngineWorld, self);
+    const StepContactPoints *pairs = GUEST(const StepContactPoints, pairs_va);
+    guest_thiscall(PAIR_ARRAY_CONSTRUCT_VA, pairs_va, 1, &world->pairs_expected);
+    const uint32_t tree = world->tree, remove[2] = { thing_link(phantom_va), pairs_va };
+    guest_thiscall(engine_tree_vtable(tree)->remove, tree, 2, remove);
+    if (pairs->count) {
+        pairs_sort(pairs);
+        world_change_pairs(world, 0, 0, pairs->data, (uint32_t)pairs->count);
+    }
+    engine_tell(PHANTOM_REMOVED_TELL_VA, self, phantom_va);
+    GUEST(EnginePhantom, phantom_va)->world = 0;
+    simulation_object_release(phantom_va);
+    engine_list_drop(&world->phantoms, phantom_va);
+    guest_thiscall(PAIR_ARRAY_DESTROY_VA, pairs_va, 0, NULL);
+}
+
+/* thiscall (phantom); ret 4; no result; under the record the pairs and three saved registers */
+void contact_glue_world_remove_phantom(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, phantom = guest_arg(0);
+    const uint32_t chain = glue_engine_unwind_enter(entry, 0xFFFFFFFFu, PHANTOM_REMOVE_HANDLER_VA);
+    g_esp = entry - 0x2Cu;
+    world_remove_phantom(self, phantom, entry - 0x20u);
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(4);
+}
+
+/* 0x000C71B0: give a phantom a new box: the tree says which pairs begin and which end, and they are
+ * reported. Things that have left the phantom's own list leave gaps, which are closed. */
+#define PHANTOM_MOVE_HANDLER_VA 0x001ABA90u
+#define POINTER_GAPS_CLOSE_VA   0x000C6FE0u          /* register eax: the list */
+
+static void glue_pointer_gaps_close(uint32_t list_va)
+{
+    g_eax = list_va;
+    guest_call(POINTER_GAPS_CLOSE_VA, 0, 0, 0, NULL);
+}
+
+static void phantom_move_in_world(uint32_t self, uint32_t box, uint32_t begun_va, uint32_t ended_va, uint32_t link_at)
+{
+    const EnginePhantom *phantom = GUEST(const EnginePhantom, self);
+    const StepContactPoints *begun = GUEST(const StepContactPoints, begun_va), *ended = GUEST(const StepContactPoints, ended_va);
+    guest_thiscall(PAIR_ARRAY_CONSTRUCT_VA, begun_va, 1, &GUEST(const EngineWorld, phantom->world)->phantom_pairs_expected);
+    guest_thiscall(PAIR_ARRAY_CONSTRUCT_VA, ended_va, 1, &GUEST(const EngineWorld, phantom->world)->phantom_pairs_expected);
+    GUEST_U32(link_at) = thing_link(self);
+    const uint32_t tree = GUEST(const EngineWorld, phantom->world)->tree;
+    guest_thiscall(engine_tree_vtable(tree)->move, tree, 5, (const uint32_t[]){ link_at, box, 1, begun_va, ended_va });
+    if (begun->count || ended->count) {
+        pairs_sort(begun);
+        pairs_sort(ended);
+        world_change_pairs(GUEST(const EngineWorld, phantom->world), begun->data, (uint32_t)begun->count, ended->data,
+                           (uint32_t)ended->count);
+        glue_pointer_gaps_close(self + (uint32_t)offsetof(EnginePhantom, near));
+    }
+    guest_thiscall(PAIR_ARRAY_DESTROY_VA, ended_va, 0, NULL);
+    guest_thiscall(PAIR_ARRAY_DESTROY_VA, begun_va, 0, NULL);
+}
+
+/* thiscall (box *); ret 4; no result; outside a world nothing happens. Under the record the two arrays, the
+ * word with the link, and one saved register. */
+void contact_glue_phantom_move(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, box = guest_arg(0);
+    const uint32_t chain = glue_engine_unwind_enter(entry, 0xFFFFFFFFu, PHANTOM_MOVE_HANDLER_VA);
+    g_esp = entry - 0x3Cu;
+    if (GUEST(const EnginePhantom, self)->world)
+        phantom_move_in_world(self, box, entry - 0x20u, entry - 0x34u, entry - 0x38u);
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(4);
+}
+
+/* 0x000BF900: give the world the object that says who collides with whom; without one, a new one that lets
+ * everything collide (class 0x00231698). When asked, all things already there are looked at again. */
+#define FILTER_CONSTRUCT_VA     0x000BBD20u          /* thiscall () -> itself */
+#define WORLD_LOOK_AGAIN_VA     0x000BE960u          /* thiscall () */
+enum { OPEN_FILTER_BYTES = 0x18 };
+typedef struct { uint32_t unknown_0x00, filter_part; } EngineFilterUser;              /* +0x04 */
+
+static void world_set_filter(uint32_t self, uint32_t filter, uint8_t look_again)
+{
+    EngineWorld *world = GUEST(EngineWorld, self);
+    if (filter)
+        GUEST(SharedPhysicsObject, filter)->uses++;
+    else
+        filter = guest_thiscall(FILTER_CONSTRUCT_VA, engine_object_take(OPEN_FILTER_BYTES, ENGINE_SHAPE_KIND), 0, NULL);
+    simulation_object_release(world->filter);
+    world->filter = filter;
+    GUEST(EngineFilterUser, world->filter_user)->filter_part = engine_part(filter, FILTER_THIRD_PART);
+    world->filter_part = engine_part(world->filter, FILTER_THIRD_PART);
+    if (look_again)
+        guest_thiscall(WORLD_LOOK_AGAIN_VA, self, 0, NULL);
+}
+
+/* thiscall (filter or 0, look again?: a byte); ret 8; two saved registers; no result */
+void contact_glue_world_set_filter(void)
+{
+    const uint32_t entry = g_esp, filter = guest_arg(0);
+    const uint8_t look_again = (uint8_t)guest_arg(1);
+    g_esp = entry - 8u;
+    world_set_filter(g_ecx, filter, look_again);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* ---- groups that join and come apart ---- */
+
+/* room for `count` elements; a list that has to grow at least doubles */
+static void engine_list_need(uint32_t list_va, int32_t count, uint32_t element_bytes)
+{
+    const int32_t room = (int32_t)(GUEST(const SimulationList, list_va)->capacity & ~LIST_NOT_OWN);
+    if (room >= count)
+        return;
+    const int32_t twice = (int32_t)((uint32_t)room * 2u);
+    const uint32_t arguments[3] = { list_va, (uint32_t)(count < twice ? twice : count), element_bytes };
+    guest_thiscall(PLACE_PAIRS_RESERVE_VA, 0, 3, arguments);
+}
+
+/* the list with room for the other's elements too, its count raised already; returns the count before */
+static int32_t engine_list_extend(uint32_t list_va, const SimulationList *by, uint32_t element_bytes)
+{
+    SimulationList *list = GUEST(SimulationList, list_va);
+    const int32_t before = list->count, after = by->count + before;
+    engine_list_need(list_va, after, element_bytes);
+    list->count = after;
+    return before;
+}
+
+#define GROUP_WAKE_VA         0x000BC2F0u            /* thiscall on the world (group) */
+#define GROUP_PAIRS_MERGE_VA  0x000BDF70u            /* cdecl (list of the one that goes), register esi: the other's */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t island; } EngineAction;         /* +0x10 */
+
+/* the pairs of both groups in one sorted list */
+static void glue_group_pairs_merge(uint32_t into_list, uint32_t from_list)
+{
+    const uint32_t esi = g_esi;
+    g_esi = into_list;
+    guest_call(GROUP_PAIRS_MERGE_VA, 0, 0, 1, &from_list);
+    g_esi = esi;
+}
+
+static void group_take_bodies(uint32_t into_va, const EngineGroup *from)
+{
+    EngineGroup *into = GUEST(EngineGroup, into_va);
+    int32_t place = engine_list_extend(into_va + (uint32_t)offsetof(EngineGroup, bodies), &from->bodies, (uint32_t)sizeof(uint32_t));
+    for (int32_t i = 0; i < from->bodies.count; i++, place++) {
+        const uint32_t body = GUEST(const uint32_t, from->bodies.block)[i];
+        GUEST(uint32_t, into->bodies.block)[place] = body;
+        GUEST(SimulationBody, body)->island = into_va;
+        GUEST(SimulationBody, body)->place = (uint32_t)place;
+    }
+}
+
+/* `count_at`: a word where the original keeps the count before, for each of the three lists */
+static void group_take_the_rest(uint32_t into_va, const EngineGroup *from, uint32_t count_at)
+{
+    EngineGroup *into = GUEST(EngineGroup, into_va);
+    int32_t at = engine_list_extend(into_va + (uint32_t)offsetof(EngineGroup, actions), &from->actions, (uint32_t)sizeof(uint32_t));
+    GUEST_U32(count_at) = (uint32_t)at;
+    for (int32_t i = 0; i < from->actions.count; i++) {
+        const uint32_t action = GUEST(const uint32_t, from->actions.block)[i];
+        GUEST(uint32_t, into->actions.block)[at++] = action;
+        GUEST(EngineAction, action)->island = into_va;
+    }
+    at = engine_list_extend(into_va + (uint32_t)offsetof(EngineGroup, constraints), &from->constraints, (uint32_t)sizeof(uint32_t));
+    GUEST_U32(count_at) = (uint32_t)at;
+    for (int32_t i = 0; i < from->constraints.count; i++) {
+        const uint32_t constraint = GUEST(const uint32_t, from->constraints.block)[i];
+        GUEST(uint32_t, into->constraints.block)[at++] = constraint;
+        GUEST(SimulationConstraint, constraint)->island = into_va;
+    }
+    into->largest_need = into->largest_need > from->largest_need ? into->largest_need : from->largest_need;
+    for (int i = 0; i < 4; i++)
+        into->needs[i] = (int32_t)((uint32_t)into->needs[i] + (uint32_t)from->needs[i]);
+    at = engine_list_extend(into_va + (uint32_t)offsetof(EngineGroup, waiting), &from->waiting, (uint32_t)sizeof(BodyPlacePair));
+    GUEST_U32(count_at) = (uint32_t)at;
+    for (int32_t i = 0; i < from->waiting.count; i++)
+        GUEST(BodyPlacePair, into->waiting.block)[at++] = GUEST(const BodyPlacePair, from->waiting.block)[i];
+}
+
+/* the last group takes the place of the one that goes, which is deleted */
+static void world_drop_group(EngineWorld *world, int32_t place, uint32_t group_va)
+{
+    static const uint32_t k_free_it = 1;
+    uint32_t *group = GUEST(uint32_t, world->groups.block);
+    group[place] = group[world->groups.count - 1];
+    GUEST(EngineGroup, group[place])->place = place;
+    world->groups.count--;
+    guest_thiscall(GUEST(const SimulationIslandVtable, GUEST_U32(group_va))->delete_self, group_va, 1, &k_free_it);
+}
+
+/* 0x000BE260: join two groups of bodies: everything of the second goes into the first, and the second is
+ * deleted. Both are woken first. Returns the first. */
+static uint32_t world_join_groups(uint32_t self, uint32_t into_va, uint32_t from_va, uint32_t count_at)
+{
+    const uint32_t pairs = (uint32_t)offsetof(EngineGroup, pairs);
+    EngineGroup *into = GUEST(EngineGroup, into_va);
+    const EngineGroup *from = GUEST(const EngineGroup, from_va);
+    if (into_va == from_va)
+        return into_va;
+    if (!into->awake)
+        guest_thiscall(GROUP_WAKE_VA, self, 1, &into_va);
+    if (!from->awake)
+        guest_thiscall(GROUP_WAKE_VA, self, 1, &from_va);
+    glue_group_pairs_merge(into_va + pairs, from_va + pairs);
+    group_take_bodies(into_va, from);
+    group_take_the_rest(into_va, from, count_at);
+    into->changed = into->changed || from->changed;
+    world_drop_group(GUEST(EngineWorld, self), from->place, from_va);
+    return into_va;
+}
+
+/* thiscall (group that stays, group that goes); ret 8; eax = the first; one local and four saved registers.
+ * The first argument's slot is used again. */
+void contact_glue_world_join_groups(void)
+{
+    const uint32_t entry = g_esp, into = guest_arg(0), from = guest_arg(1);
+    g_esp = entry - 0x14u;
+    g_eax = world_join_groups(g_ecx, into, from, entry + 4u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x000BD950: groups that have lost something may have come apart: find the bodies that still hang together
+ * and make a new group for every set but the first, with its share of the actions, constraints and pairs.
+ * A group without bodies is deleted. */
+#define JOINS_FIND_VA         0x000C5530u            /* thiscall on the group (pairs of places out) */
+#define JOINED_SETS_POINT_VA  0x0001E3A0u            /* thiscall (numbers, sizes): the two words */
+#define JOINED_SETS_FIND_VA   0x00180B70u            /* thiscall (pairs, how many bodies) */
+#define JOINED_SETS_LIST_VA   0x00180D00u            /* thiscall (list of sets out) */
+#define JOINED_SETS_FREE_VA   0x00180C70u            /* thiscall on that list () */
+#define JOINED_SETS_END_VA    0x00029B30u            /* does nothing */
+#define GROUP_CONSTRUCT_VA    0x000C4B20u            /* thiscall (world) -> itself */
+#define GROUPS_SPLIT_HANDLER_VA 0x001AB457u
+#define GROUP_KIND            0x2Du
+#define ACTION_JOINS_MOST     4                       /* pairs an action is expected to give */
+enum { GROUP_BYTES = 0xA8 };
+typedef struct { uint32_t place; int32_t count, room; } JoinedSet;                    /* places in the group's list */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t solver_bytes; } MotionNeedsVtable;                /* +0x14  () */
+typedef struct {                 /* the original's locals */
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t memory;             /* +0x1C */
+    SimulationList sets;         /* +0x20  JoinedSet[] */
+    uint8_t  unknown_0x2C[8];
+    uint32_t numbers_at, sizes_at, unknown_0x3C;     /* +0x34 */
+    StepContactPoints joins;     /* +0x40 */
+    SolverNeeds needs;           /* +0x54 */
+    StepContactPoints numbers;   /* +0x64  for each body its set; -n for the first body of a set of n */
+    StepContactPoints sizes;     /* +0x78 */
+    ActionBodies action;         /* +0x8C */
+} GroupSplitFrame;
+_Static_assert(offsetof(GroupSplitFrame, sets) == 0x20, "GroupSplitFrame layout");
+_Static_assert(offsetof(GroupSplitFrame, numbers_at) == 0x34, "GroupSplitFrame layout");
+_Static_assert(offsetof(GroupSplitFrame, joins) == 0x40, "GroupSplitFrame layout");
+_Static_assert(offsetof(GroupSplitFrame, numbers) == 0x64, "GroupSplitFrame layout");
+_Static_assert(offsetof(GroupSplitFrame, action) == 0x8C, "GroupSplitFrame layout");
+#define SPLIT_LOCAL(frame_va, member) ((frame_va) + (uint32_t)offsetof(GroupSplitFrame, member))
+
+static bool group_is_fixed(uint32_t group_va) { return GUEST(const EngineGroup, group_va)->place == FIXED_GROUP_PLACE; }
+
+static uint32_t split_group_make(uint32_t world_va, uint8_t kind_0x30, uint32_t frame_va)
+{
+    const EngineWorld *world = GUEST(const EngineWorld, world_va);
+    const uint32_t memory = engine_object_take(GROUP_BYTES, GROUP_KIND);
+    GUEST_U32(SPLIT_LOCAL(frame_va, memory)) = memory;
+    const uint32_t made = guest_thiscall(GROUP_CONSTRUCT_VA, memory, 1, &world_va);
+    engine_list_append(world_va + (uint32_t)offsetof(EngineWorld, groups), made);
+    GUEST(EngineGroup, made)->place = world->groups.count - 1;
+    GUEST(EngineGroup, made)->unknown_0x30 = kind_0x30;
+    return made;
+}
+
+/* the bodies of one set, given to a new group; the old group's list still has them */
+static void split_group_fill(uint32_t made_va, EngineGroup *old, const JoinedSet *set)
+{
+    EngineGroup *made = GUEST(EngineGroup, made_va);
+    const uint32_t list = made_va + (uint32_t)offsetof(EngineGroup, bodies);
+    if ((int32_t)(made->bodies.capacity & ~LIST_NOT_OWN) < set->count)
+        guest_thiscall(PLACE_PAIRS_RESERVE_VA, 0, 3, (const uint32_t[]){ list, (uint32_t)set->count, (uint32_t)sizeof(uint32_t) });
+    engine_list_need(list, set->count, (uint32_t)sizeof(uint32_t));
+    made->bodies.count = set->count;
+    for (int32_t i = 0; i < set->count; i++) {
+        const uint32_t body = GUEST(const uint32_t, old->bodies.block)[GUEST(const uint32_t, set->place)[i]];
+        const uint32_t motion = GUEST(const EngineBody, body)->motion;
+        GUEST(SimulationBody, body)->island = made_va;
+        GUEST(SimulationBody, body)->place = (uint32_t)i;
+        const uint32_t bytes = guest_thiscall(GUEST(const MotionNeedsVtable, GUEST_U32(motion))->solver_bytes, motion, 0, NULL);
+        old->needs[2] = (int32_t)((uint32_t)old->needs[2] - bytes);
+        made->needs[2] = (int32_t)((uint32_t)made->needs[2] + bytes);
+        GUEST(uint32_t, made->bodies.block)[i] = body;
+    }
+}
+
+/* bodies that have a new group leave the old one's list */
+static void split_group_keep_bodies(uint32_t group_va)
+{
+    SimulationList *bodies = &GUEST(EngineGroup, group_va)->bodies;
+    uint32_t *entry = GUEST(uint32_t, bodies->block);
+    for (int32_t i = 0; i < bodies->count;) {
+        SimulationBody *body = GUEST(SimulationBody, entry[i]);
+        if (body->island == group_va)
+            body->place = (uint32_t)i++;
+        else
+            entry[i] = entry[--bodies->count];
+    }
+}
+
+/* An action belongs to the group of the first of its bodies that is not fixed. */
+static uint32_t split_action_group(uint32_t action, uint32_t frame_va)
+{
+    ActionBodies *list = GUEST(ActionBodies, SPLIT_LOCAL(frame_va, action));
+    const uint32_t list_va = SPLIT_LOCAL(frame_va, action);
+    list->bodies.block = list_va + (uint32_t)offsetof(ActionBodies, room);
+    list->bodies.count = 0;
+    list->bodies.capacity = LIST_NOT_OWN | 0x10u;
+    guest_thiscall(GUEST(const JoiningActionVtable, GUEST_U32(action))->get_bodies, action, 1, &list_va);
+    uint32_t group = 0;
+    for (int32_t i = 0; i < list->bodies.count; i++) {
+        group = GUEST(const SimulationBody, GUEST(const uint32_t, list->bodies.block)[i])->island;
+        if (!group_is_fixed(group))
+            break;
+    }
+    return group;
+}
+
+static void split_group_share_actions(uint32_t group_va, uint32_t frame_va)
+{
+    SimulationList *actions = &GUEST(EngineGroup, group_va)->actions;
+    const SimulationList *bodies = &GUEST(const ActionBodies, SPLIT_LOCAL(frame_va, action))->bodies;
+    for (int32_t i = actions->count - 1; i >= 0; i--) {
+        const uint32_t owner = split_action_group(GUEST(const uint32_t, actions->block)[i], frame_va);
+        const uint32_t action = GUEST(const uint32_t, actions->block)[i];
+        GUEST(EngineAction, action)->island = owner;
+        if (owner != group_va) {
+            engine_list_append(owner + (uint32_t)offsetof(EngineGroup, actions), action);
+            actions->count--;
+            GUEST(uint32_t, actions->block)[i] = GUEST(const uint32_t, actions->block)[actions->count];
+        }
+        if (!(bodies->capacity & LIST_NOT_OWN))
+            engine_memory_release(bodies->block, bodies->capacity * (uint32_t)sizeof(uint32_t), ACTION_BODIES_TAG);
+    }
+}
+
+/* the needs of a constraint that moves are taken from the one group's sums and added to the other's */
+static void split_group_share_constraints(uint32_t group_va, uint32_t needs_va)
+{
+    SimulationList *constraints = &GUEST(EngineGroup, group_va)->constraints;
+    for (int32_t i = constraints->count - 1; i >= 0; i--) {
+        const uint32_t moved = GUEST(const uint32_t, constraints->block)[i];
+        SimulationConstraint *constraint = GUEST(SimulationConstraint, moved);
+        uint32_t owner = GUEST(const SimulationBody, constraint->body[0])->island;
+        if (group_is_fixed(owner))
+            owner = GUEST(const SimulationBody, constraint->body[1])->island;
+        if (owner == group_va)
+            continue;
+        constraints->count--;
+        GUEST(uint32_t, constraints->block)[i] = GUEST(const uint32_t, constraints->block)[constraints->count];
+        engine_list_append(owner + (uint32_t)offsetof(EngineGroup, constraints), moved);
+        constraint->island = owner;
+        guest_thiscall(GUEST(const SimulationConstraintVtable, constraint->vtable)->get_needs, moved, 1, &needs_va);
+        const uint32_t change[2] = { moved, needs_va };
+        guest_thiscall(GUEST(const SimulationIslandVtable, GUEST_U32(owner))->needs_add, owner, 2, change);
+        guest_thiscall(GUEST(const SimulationIslandVtable, GUEST_U32(group_va))->needs_drop, group_va, 2, change);
+    }
+}
+
+static uint32_t linked_body_group(uint32_t link)
+{
+    return GUEST(const SimulationBody, GUEST(const LinkedOwner, link - PAIR_LINK_OFFSET)->body)->island;
+}
+
+static void split_group_share_pairs(uint32_t group_va)
+{
+    const uint32_t list_va = group_va + (uint32_t)offsetof(EngineGroup, pairs), bytes = (uint32_t)sizeof(StepBodyPair);
+    SimulationList *pairs = GUEST(SimulationList, list_va);
+    int32_t kept = 0;
+    for (int32_t i = 0; i < pairs->count; i++) {
+        const StepBodyPair *pair = &GUEST(const StepBodyPair, pairs->block)[i];
+        uint32_t owner = linked_body_group(pair->linked[0]);
+        if (group_is_fixed(owner))
+            owner = linked_body_group(pair->linked[1]);
+        if (owner == group_va) {
+            GUEST(StepBodyPair, pairs->block)[kept++] = *pair;
+            continue;
+        }
+        SimulationList *others = &GUEST(EngineGroup, owner)->pairs;
+        engine_list_make_room(owner + (uint32_t)offsetof(EngineGroup, pairs), bytes);
+        GUEST(StepBodyPair, others->block)[others->count] = *pair;
+        others->count++;
+    }
+    engine_list_need(list_va, kept, bytes);
+    pairs->count = kept;
+}
+
+static void group_split_into_sets(uint32_t world_va, uint32_t group_va, uint32_t frame_va)
+{
+    EngineGroup *group = GUEST(EngineGroup, group_va);
+    const uint32_t sets_va = SPLIT_LOCAL(frame_va, sets);
+    SimulationList *sets = GUEST(SimulationList, sets_va);
+    *sets = (SimulationList){ .block = 0, .count = 0, .capacity = LIST_NOT_OWN };
+    guest_thiscall(JOINED_SETS_LIST_VA, SPLIT_LOCAL(frame_va, numbers_at), 1, &sets_va);
+    for (int32_t i = 1; i < sets->count; i++) {
+        const uint32_t made = split_group_make(world_va, group->unknown_0x30, frame_va);
+        split_group_fill(made, group, &GUEST(const JoinedSet, sets->block)[i]);
+    }
+    split_group_keep_bodies(group_va);
+    split_group_share_actions(group_va, frame_va);
+    split_group_share_constraints(group_va, SPLIT_LOCAL(frame_va, needs));
+    split_group_share_pairs(group_va);
+    guest_thiscall(JOINED_SETS_FREE_VA, sets_va, 0, NULL);
+}
+
+static bool joined_in_one_set(const StepContactPoints *numbers)
+{
+    return *GUEST(const int32_t, numbers->data) == -numbers->count;
+}
+
+static void group_split(uint32_t world_va, uint32_t group_va, uint32_t frame_va)
+{
+    EngineGroup *group = GUEST(EngineGroup, group_va);
+    const uint32_t joins = SPLIT_LOCAL(frame_va, joins), numbers = SPLIT_LOCAL(frame_va, numbers);
+    const uint32_t sizes = SPLIT_LOCAL(frame_va, sizes), found = SPLIT_LOCAL(frame_va, numbers_at);
+    const uint32_t most = (uint32_t)group->pairs.count + (uint32_t)group->actions.count * ACTION_JOINS_MOST
+                        + (uint32_t)group->constraints.count;
+    guest_thiscall(PAIR_ARRAY_CONSTRUCT_VA, joins, 1, &most);
+    guest_thiscall(JOINS_FIND_VA, group_va, 1, &joins);
+    guest_thiscall(NUMBER_ARRAY_CONSTRUCT_VA, numbers, 1, GUEST(const uint32_t, group_va + (uint32_t)offsetof(EngineGroup, bodies.count)));
+    guest_thiscall(NUMBER_ARRAY_CONSTRUCT_VA, sizes, 1, GUEST(const uint32_t, joins + (uint32_t)offsetof(StepContactPoints, count)));
+    guest_thiscall(JOINED_SETS_POINT_VA, found, 2, (const uint32_t[]){ numbers, sizes });
+    guest_thiscall(JOINED_SETS_FIND_VA, found, 2, (const uint32_t[]){ joins, (uint32_t)group->bodies.count });
+    if (!joined_in_one_set(GUEST(const StepContactPoints, GUEST(const GroupSplitFrame, frame_va)->numbers_at)))
+        group_split_into_sets(world_va, group_va, frame_va);
+    group->changed = 0;
+    guest_thiscall(JOINED_SETS_END_VA, 0, 0, NULL);
+    guest_thiscall(NUMBER_ARRAY_DESTROY_VA, sizes, 0, NULL);
+    guest_thiscall(NUMBER_ARRAY_DESTROY_VA, numbers, 0, NULL);
+    guest_thiscall(PAIR_ARRAY_DESTROY_VA, joins, 0, NULL);
+}
+
+static void world_split_groups(uint32_t self, uint32_t frame_va)
+{
+    EngineWorld *world = GUEST(EngineWorld, self);
+    for (int32_t i = world->groups.count - 1; i >= 0; i--) {
+        const uint32_t group_va = GUEST(const uint32_t, world->groups.block)[i];
+        const EngineGroup *group = GUEST(const EngineGroup, group_va);
+        if (group->bodies.count == 0)
+            world_drop_group(world, i, group_va);
+        else if (group->changed)
+            group_split(self, group_va, frame_va);
+    }
+}
+
+/* thiscall; plain ret; no result; the locals and four saved registers lie from entry - 0xE4 on */
+void contact_glue_world_split_groups(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, frame = entry - 0xE4u;
+    const uint32_t chain = glue_engine_unwind_enter(entry, 0xFFFFFFFFu, GROUPS_SPLIT_HANDLER_VA);
+    g_esp = frame;
+    world_split_groups(self, frame);
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(0);
+}
+
+/* 0x000C4D50: a group's pairs change: the new and the ended ones, sorted, are worked into its sorted list.
+ * While that goes on the group itself hears of each (its part at +0x1C, through the read and write places
+ * +0x9C .. +0xA4) and writes the list anew into an array of the call. */
+#define GROUP_PAIRS_HANDLER_VA  0x001AB928u
+#define OWN_LISTENER_OFFSET     0x100u               /* the EnginePairChanges' own, in force otherwise */
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t listener; } EnginePairChanges;  /* +0x24 */
+
+static void group_pairs_begin(uint32_t self, uint32_t written)
+{
+    EngineGroup *group = GUEST(EngineGroup, self);
+    const EngineWorld *world = GUEST(const EngineWorld, group->world);
+    group->pair_read = group->pairs.block;
+    group->pair_read_end = group->pairs.block + (uint32_t)group->pairs.count * (uint32_t)sizeof(StepBodyPair);
+    group->pair_write = written;
+    group->filter_user = world->filter_user;
+    GUEST(EnginePairChanges, world->pair_changes)->listener = self + (uint32_t)offsetof(EngineGroup, pair_listener);
+}
+
+/* the pairs after the last change stay as they are */
+static void group_pairs_finish(EngineGroup *group)
+{
+    const uint32_t changes = GUEST(const EngineWorld, group->world)->pair_changes;
+    GUEST(EnginePairChanges, changes)->listener = changes + OWN_LISTENER_OFFSET;
+    while (group->pair_read < group->pair_read_end) {
+        *GUEST(StepBodyPair, group->pair_write) = *GUEST(const StepBodyPair, group->pair_read);
+        group->pair_write += (uint32_t)sizeof(StepBodyPair);
+        group->pair_read += (uint32_t)sizeof(StepBodyPair);
+    }
+}
+
+static void group_pairs_store(SimulationList *pairs, const StepContactPoints *written)
+{
+    const uint32_t room = pairs->capacity & ~LIST_NOT_OWN, bytes = (uint32_t)sizeof(StepBodyPair);
+    if ((int32_t)room < written->count) {
+        if (!(pairs->capacity & LIST_NOT_OWN))
+            engine_memory_release(pairs->block, room * bytes, ENGINE_LIST_KIND);
+        pairs->block = engine_memory_take((uint32_t)written->count * bytes, ENGINE_LIST_KIND);
+        pairs->capacity = (uint32_t)written->count;
+    }
+    pairs->count = written->count;
+    for (int32_t i = 0; i < written->count; i++)
+        GUEST(StepBodyPair, pairs->block)[i] = GUEST(const StepBodyPair, written->data)[i];
+}
+
+typedef struct { uint32_t begun, begun_count, ended, ended_count; } PairChanges;      /* the arguments */
+
+static void group_change_pairs(uint32_t self, const PairChanges *changes, uint32_t written_va)
+{
+    EngineGroup *group = GUEST(EngineGroup, self);
+    StepContactPoints *written = GUEST(StepContactPoints, written_va);
+    guest_thiscall(PAIRS_SORT_VA, 0, 2, &changes->begun);
+    guest_thiscall(PAIRS_SORT_VA, 0, 2, &changes->ended);
+    const uint32_t most = (uint32_t)group->pairs.count + changes->begun_count;
+    guest_thiscall(FULL_PAIR_ARRAY_CONSTRUCT_VA, written_va, 1, &most);
+    group_pairs_begin(self, written->data);
+    world_change_pairs(GUEST(const EngineWorld, group->world), changes->begun, changes->begun_count, changes->ended, changes->ended_count);
+    group_pairs_finish(group);
+    written->count = (int32_t)(group->pair_write - written->data) / (int32_t)sizeof(StepBodyPair);
+    group_pairs_store(&group->pairs, written);
+    guest_thiscall(FULL_PAIR_ARRAY_DESTROY_VA, written_va, 0, NULL);
+}
+
+/* thiscall (new pairs, count, ended pairs, count); ret 16; no result; nothing happens without any. Under
+ * the record the array and four saved registers. */
+void contact_glue_group_change_pairs(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const PairChanges changes = *GUEST(const PairChanges, entry + 4u);
+    const uint32_t chain = glue_engine_unwind_enter(entry, 0xFFFFFFFFu, GROUP_PAIRS_HANDLER_VA);
+    g_esp = entry - 0x30u;
+    if (changes.begun_count || changes.ended_count)
+        group_change_pairs(self, &changes, entry - 0x20u);
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(16);
+}
+
+/* ---- contacts between two bodies ----
+ *
+ * Two bodies that touch share one object with all their contact points; at +0x10 it holds the constraint
+ * the solver works on (class 0x0023291C), which is in the world only while there are points. */
+#define CONTACT_POINTS_MAKE_HANDLER_VA 0x001ABA1Bu
+#define CONTACT_PAIR_CONSTRUCT_VA      0x000C6C90u   /* thiscall (world, body, body) -> itself */
+enum { CONTACT_PAIR_BYTES = 0x120, CONTACT_PAIR_MOST_POINTS = 0xFA };
+typedef struct {
+    uint32_t vtable;             /* +0x00  ContactPairVtable * */
+    uint32_t unknown_0x04;
+    uint32_t world;              /* +0x08 */
+    uint32_t unknown_0x0C;
+    SimulationConstraint constraint;                 /* +0x10 */
+    uint8_t  unknown_0x2C[0xA4 - 0x2C];
+    int32_t  point_count;        /* +0xA4 */
+} ContactPair;
+_Static_assert(offsetof(ContactPair, constraint) == 0x10, "ContactPair layout");
+_Static_assert(offsetof(ContactPair, point_count) == 0xA4, "ContactPair layout");
+typedef struct { uint32_t unknown_0x00, add_point, remove_point; } ContactPairVtable;  /* +0x04, +0x08  (number) */
+typedef struct { uint32_t vtable; uint32_t unknown_0x04, world; } ContactPairMaker;    /* +0x08 */
+
+/* 0x000C6D40 (slot +0x04 of the vtable 0x002320D8, one of the world's three objects for meetings): two
+ * bodies begin to touch: make their contact object. */
+static uint32_t contact_pair_make(const ContactPairMaker *maker, uint32_t owner_a, uint32_t owner_b, uint32_t memory_at)
+{
+    const uint32_t a = GUEST(const LinkedOwner, owner_a)->body, b = GUEST(const LinkedOwner, owner_b)->body;
+    const uint32_t memory = engine_object_take(CONTACT_PAIR_BYTES, MEETING_KIND);
+    GUEST_U32(memory_at) = memory;
+    return guest_thiscall(CONTACT_PAIR_CONSTRUCT_VA, memory, 3, (const uint32_t[]){ maker->world, a, b });
+}
+
+/* thiscall (one's LinkedOwner, the other's, a third that is not read); ret 12; eax = the object; three saved
+ * registers under the record. The first argument's slot is used again. */
+void contact_glue_contact_pair_make(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, a = guest_arg(0), b = guest_arg(1);
+    const uint32_t chain = glue_engine_unwind_enter(entry, 0xFFFFFFFFu, CONTACT_POINTS_MAKE_HANDLER_VA);
+    g_esp = entry - 0x18u;
+    g_eax = contact_pair_make(GUEST(const ContactPairMaker, self), a, b, entry + 4u);
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(12);
+}
+
+/* 0x000C6800 (slot +0x08 of the vtable 0x002320E0): a contact point is gone: the listeners of the world and
+ * of both bodies are told, and with the last point the constraint leaves the world, at once. */
+#define POINT_REMOVED_TELL_VA      0x000C5BC0u       /* cdecl (world, event) */
+#define BODY_POINT_REMOVED_TELL_VA 0x000C38B0u       /* cdecl (body, event) */
+#define CONSTRAINT_POINT_DROP_VA   0x000C7870u       /* thiscall on the constraint (number) */
+#define WORLD_CONSTRAINT_REMOVE_VA 0x000BC110u       /* thiscall (byte out: done?, constraint) */
+typedef struct { uint16_t number, unknown_0x02; uint32_t pair, body[2], unknown_0x10; } PointRemovedEvent;
+_Static_assert(sizeof(PointRemovedEvent) == 0x14, "PointRemovedEvent layout");
+
+static void contact_pair_leave_world(uint32_t self, uint32_t done_at)
+{
+    const ContactPair *pair = GUEST(const ContactPair, self);
+    const uint32_t arguments[2] = { done_at, self + (uint32_t)offsetof(ContactPair, constraint) };
+    const int8_t before = GUEST(const EngineWorld, pair->world)->unknown_0x12C;
+    GUEST(EngineWorld, pair->world)->unknown_0x12C = 0;
+    guest_thiscall(WORLD_CONSTRAINT_REMOVE_VA, pair->world, 2, arguments);
+    GUEST(EngineWorld, pair->world)->unknown_0x12C = before;
+}
+
+static void contact_pair_remove_point(uint32_t self, uint32_t number, uint32_t event_va, uint32_t done_at)
+{
+    const ContactPair *pair = GUEST(const ContactPair, self);
+    PointRemovedEvent *event = GUEST(PointRemovedEvent, event_va);
+    const uint32_t body[2] = { pair->constraint.body[0], pair->constraint.body[1] };
+    event->number = (uint16_t)number;
+    event->pair = self;
+    event->body[0] = body[0];
+    event->body[1] = body[1];
+    engine_tell(POINT_REMOVED_TELL_VA, pair->world, event_va);
+    for (int i = 0; i < 2; i++)
+        if (GUEST(const SimulationBody, body[i])->contact_listener_count)
+            engine_tell(BODY_POINT_REMOVED_TELL_VA, body[i], event_va);
+    guest_thiscall(CONSTRAINT_POINT_DROP_VA, self + (uint32_t)offsetof(ContactPair, constraint), 1, &number);
+    if (pair->point_count == 0)
+        contact_pair_leave_world(self, done_at);
+}
+
+/* thiscall (number: 16 bits); ret 4; no result; the event and four saved registers. The answer of the last
+ * call is written over the argument. */
+void contact_glue_contact_pair_remove_point(void)
+{
+    const uint32_t entry = g_esp, number = guest_arg(0);
+    g_esp = entry - 0x24u;
+    contact_pair_remove_point(g_ecx, number, entry - 0x14u, entry + 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000C6500 (slot +0x04 of the same vtable): two bodies touch at a new point. It is taken into the
+ * constraint, with friction and bounce from both bodies' materials, unless a listener refuses it. Returns
+ * its number, or -1. */
+#define WORLD_CONSTRAINT_ADD_VA   0x000BC780u        /* thiscall (constraint) */
+#define CONSTRAINT_POINT_NEW_VA   0x000C7A60u        /* thiscall (point * out, properties * out) -> number */
+#define POINT_ADDED_TELL_VA       0x000C5B30u        /* cdecl (world, event) */
+#define BODY_POINT_ADDED_TELL_VA  0x000C3840u        /* cdecl (body, event) */
+#define NORMAL_LENGTH_SLACK_VA    0x00226E38u
+#define BOUNCE_FACTOR_VA          0x00230458u
+#define INVERSE_MASS_LEAST_VA     0x002320D4u
+#define POINT_IMPULSE_FACTOR_VA   0x00228B00u        /* 0.2f */
+typedef struct { float position[3], distance, normal[4]; } EnginePoint;
+typedef struct { float impulse, bounce_speed, friction, bounce, unknown_0x10, aim, unknown_0x18; } EnginePointValues;
+typedef struct { uint8_t unknown_0x00[0x30]; float factor; } EngineStep;               /* +0x30 */
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t parent; uint8_t unknown_0x10[0x10]; uint32_t body; } EngineCollidable;
+typedef struct { uint8_t unknown_0x00[0x4C]; float friction, bounce; } EngineMaterialBody;                /* +0x4C */
+typedef struct { uint8_t unknown_0x00[0x58]; uint32_t speed_at; } PointSpeedVtable;    /* +0x58  (place, speed out) */
+_Static_assert(sizeof(EnginePoint) == 0x20, "EnginePoint layout");
+_Static_assert(offsetof(EnginePointValues, aim) == 0x14, "EnginePointValues layout");
+_Static_assert(offsetof(EngineCollidable, body) == 0x20, "EngineCollidable layout");
+typedef struct {
+    uint16_t number, unknown_0x02;
+    uint32_t pair;               /* +0x04 */
+    uint32_t collidable[2];      /* +0x08 */
+    uint32_t unknown_0x10;
+    uint32_t point, values;      /* +0x14, +0x18 */
+    float    speed;              /* +0x1C  along the normal */
+    int32_t  refused;            /* +0x20  a listener sets 1 */
+} PointAddedEvent;
+_Static_assert(offsetof(PointAddedEvent, refused) == 0x20, "PointAddedEvent layout");
+typedef struct {                 /* the original's locals */
+    uint8_t  unknown_0x00[0x14];
+    uint32_t values;             /* +0x14 */
+    uint8_t  unknown_0x18[8];
+    uint32_t point;              /* +0x20 */
+    uint8_t  unknown_0x24[0x0C];
+    float    speed[2][4];        /* +0x30 */
+    uint8_t  unknown_0x50[0x0C];
+    PointAddedEvent event;       /* +0x5C */
+} PointAddFrame;
+_Static_assert(offsetof(PointAddFrame, speed) == 0x30, "PointAddFrame layout");
+_Static_assert(offsetof(PointAddFrame, event) == 0x5C, "PointAddFrame layout");
+_Static_assert(sizeof(PointAddFrame) == 0x80, "PointAddFrame size");
+typedef struct { uint32_t collidable[2], step, point; } PointAddArguments;
+
+static uint32_t collidable_body(uint32_t collidable)
+{
+    while (GUEST(const EngineCollidable, collidable)->parent)
+        collidable = GUEST(const EngineCollidable, collidable)->parent;
+    return GUEST(const EngineCollidable, collidable)->body;
+}
+
+static void body_speed_at(uint32_t body, uint32_t place, uint32_t speed_out)
+{
+    const uint32_t motion = GUEST(const EngineBody, body)->motion;
+    guest_thiscall(GUEST(const PointSpeedVtable, GUEST_U32(motion))->speed_at, motion, 2, (const uint32_t[]){ place, speed_out });
+}
+
+static float point_dot3(const float a[3], const float b[3]) { return (a[1] * b[1] + a[0] * b[0]) + a[2] * b[2]; }
+
+/* a normal that is not a unit vector is made one, with the SSE estimate and one step of Newton's method;
+ * its fourth word is scaled with it */
+static void point_normal_check(EnginePoint *point)
+{
+    const float square = point_dot3(point->normal, point->normal);
+    if (!(fabs(x87_sub(square, 1.0)) > *GUEST(const float, NORMAL_LENGTH_SLACK_VA)))
+        return;
+    const float estimate = sse_rsqrtss(square);
+    const float scale = (0.5f * estimate) * (3.0f - (square * estimate) * estimate);
+    for (int i = 0; i < 4; i++)
+        point->normal[i] = scale * point->normal[i];
+}
+
+static void point_values_mix(EnginePointValues *values, const EngineMaterialBody *a, const EngineMaterialBody *b)
+{
+    values->friction = (float)x87_round(sqrt(x87_mul(b->friction, a->friction)));
+    values->bounce = (float)x87_round(sqrt(x87_mul(b->bounce, a->bounce)));
+}
+
+/* what the solver is to aim for: the speed after the bounce, and a first impulse */
+static void point_values_finish(EnginePointValues *values, const EngineStep *step, float speed, float distance, const uint32_t body[2])
+{
+    const double bounce = x87_mul(x87_mul(x87_mul(values->bounce, step->factor), speed), *GUEST(const float, BOUNCE_FACTOR_VA));
+    values->bounce_speed = (float)bounce;
+    values->aim = (float)x87_add(bounce, distance);
+    const float a = GUEST(const MassMotion, GUEST(const EngineBody, body[0])->motion)->inverse_mass;
+    const float b = GUEST(const MassMotion, GUEST(const EngineBody, body[1])->motion)->inverse_mass;
+    const double mass = x87_div(1.0, x87_add(x87_add(b, a), *GUEST(const float, INVERSE_MASS_LEAST_VA)));
+    const double impulse = x87_mul(x87_mul(x87_add(values->bounce, 1.0), mass), speed);
+    values->impulse = (float)x87_mul(impulse, *GUEST(const float, POINT_IMPULSE_FACTOR_VA));
+}
+
+static void point_added_tell(uint32_t self, const PointAddArguments *given, const uint32_t body[2], uint32_t number,
+                             float speed, uint32_t frame_va)
+{
+    PointAddFrame *frame = GUEST(PointAddFrame, frame_va);
+    const uint32_t event_va = frame_va + (uint32_t)offsetof(PointAddFrame, event);
+    PointAddedEvent *event = &frame->event;
+    event->number = (uint16_t)number;
+    event->pair = self;
+    event->collidable[0] = given->collidable[0];
+    event->collidable[1] = given->collidable[1];
+    event->point = frame->point;
+    event->values = frame->values;
+    event->speed = speed;
+    event->refused = 0;
+    engine_tell(POINT_ADDED_TELL_VA, GUEST(const ContactPair, self)->world, event_va);
+    if (GUEST(const SimulationBody, body[0])->contact_listener_count)
+        engine_tell(BODY_POINT_ADDED_TELL_VA, body[0], event_va);
+    else if (GUEST(const SimulationBody, body[1])->contact_listener_count)
+        engine_tell(BODY_POINT_ADDED_TELL_VA, body[1], event_va);
+}
+
+/* the new point's number; its place and values are left in the frame */
+static uint32_t contact_pair_new_point(uint32_t self, uint32_t frame_va)
+{
+    const ContactPair *pair = GUEST(const ContactPair, self);
+    const uint32_t constraint = self + (uint32_t)offsetof(ContactPair, constraint);
+    if (pair->point_count == 0)
+        guest_thiscall(WORLD_CONSTRAINT_ADD_VA, pair->world, 1, &constraint);
+    const uint32_t out[2] = { frame_va + (uint32_t)offsetof(PointAddFrame, point), frame_va + (uint32_t)offsetof(PointAddFrame, values) };
+    return guest_thiscall(CONSTRAINT_POINT_NEW_VA, constraint, 2, out);
+}
+
+/* how fast the second body moves away from the first at the point */
+static float point_speed(const uint32_t body[2], uint32_t point_va, uint32_t frame_va)
+{
+    const uint32_t speed_va = frame_va + (uint32_t)offsetof(PointAddFrame, speed);
+    const float (*speed)[4] = GUEST(const PointAddFrame, frame_va)->speed;
+    body_speed_at(body[0], point_va, speed_va);
+    body_speed_at(body[1], point_va, speed_va + (uint32_t)sizeof speed[0]);
+    const float apart[3] = { speed[1][0] - speed[0][0], speed[1][1] - speed[0][1], speed[1][2] - speed[0][2] };
+    return point_dot3(apart, GUEST(const EnginePoint, point_va)->normal);
+}
+
+/* returns the result register: the number in its low half */
+static uint32_t contact_pair_add_point(uint32_t self, const PointAddArguments *given, uint32_t frame_va, uint32_t result)
+{
+    const PointAddFrame *frame = GUEST(const PointAddFrame, frame_va);
+    EnginePoint *point = GUEST(EnginePoint, given->point);
+    if (GUEST(const ContactPair, self)->point_count > CONTACT_PAIR_MOST_POINTS)
+        return result | 0xFFFFu;
+    const uint32_t body[2] = { collidable_body(given->collidable[0]), collidable_body(given->collidable[1]) };
+    const uint32_t number = contact_pair_new_point(self, frame_va);
+    const float speed = point_speed(body, given->point, frame_va);
+    EnginePointValues *values = GUEST(EnginePointValues, frame->values);
+    point_values_mix(values, GUEST(const EngineMaterialBody, body[0]), GUEST(const EngineMaterialBody, body[1]));
+    point_normal_check(point);
+    *GUEST(EnginePoint, frame->point) = *point;
+    point_added_tell(self, given, body, number, speed, frame_va);
+    if (frame->event.refused == 1) {
+        const uint32_t remove = GUEST(const ContactPairVtable, GUEST_U32(self))->remove_point;
+        return guest_thiscall(remove, self, 1, &number) | 0xFFFFu;
+    }
+    point_values_finish(values, GUEST(const EngineStep, given->step), speed, point->distance, body);
+    return (frame->values & 0xFFFF0000u) | (number & 0xFFFFu);
+}
+
+/* thiscall (collidable, collidable, step, point *); ret 16; the result is ax; above it eax holds what was
+ * there. The frame lies below a 16-byte boundary, three saved registers included. */
+void contact_glue_contact_pair_add_point(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~0xFu) - (uint32_t)sizeof(PointAddFrame);
+    const PointAddArguments given = *GUEST(const PointAddArguments, entry + 4u);
+    g_esp = frame;
+    g_eax = contact_pair_add_point(g_ecx, &given, frame, g_eax);
+    g_esp = entry;
+    guest_return(16);
+}
+
+/* 0x000C7D40: destroy a constraint (class 0x002328E0): both bodies forget it and are given up. */
+#define CONSTRAINT_BASE_VTABLE        0x002328E0u
+#define CONSTRAINT_BASE_SECOND_VTABLE 0x002328D0u
+#define CONSTRAINT_LISTENER_VTABLE    0x00230588u
+#define CONSTRAINT_HANDLER_VA         0x001ABB2Fu
+#define BODY_CONSTRAINT_FORGET_VA     0x000BB050u    /* thiscall on the body (constraint) */
+
+static void constraint_destroy(uint32_t self)
+{
+    SimulationConstraint *constraint = GUEST(SimulationConstraint, self);
+    constraint->vtable = CONSTRAINT_BASE_VTABLE;
+    constraint->listener = CONSTRAINT_BASE_SECOND_VTABLE;
+    for (int i = 0; i < 2; i++) {
+        if (!constraint->body[i])
+            continue;
+        guest_thiscall(BODY_CONSTRAINT_FORGET_VA, constraint->body[i], 1, &self);
+        simulation_object_release(constraint->body[i]);
+    }
+    constraint->listener = CONSTRAINT_LISTENER_VTABLE;
+    guest_thiscall(NAMED_BASE_DESTROY_VA, self, 0, NULL);
+}
+
+/* thiscall; plain ret; no result; under the record two locals and one saved register */
+void contact_glue_constraint_destroy(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const uint32_t chain = glue_engine_unwind_enter(entry, 1, CONSTRAINT_HANDLER_VA);
+    g_esp = entry - 0x18u;
+    constraint_destroy(self);
+    glue_engine_unwind_leave(entry, chain);
+    guest_return(0);
+}
+
+/* 0x000C7370: the settings of a sleeper that looks at how far a body moves (0x000C1130 takes them), with
+ * their usual values. Returns the settings. */
+#define SETTINGS_BASE_VA 0x000C72E0u                 /* thiscall () */
+typedef struct { float value[5]; } SleeperSettings;
+
+static void sleeper_settings_construct(uint32_t self)
+{
+    guest_thiscall(SETTINGS_BASE_VA, self, 0, NULL);
+    *GUEST(SleeperSettings, self) = (SleeperSettings){ { -1.0f, 0.01f, 0.005f, 0.1f, 0.2f } };
+}
+
+/* thiscall; plain ret; eax = the settings; one saved register */
+void contact_glue_sleeper_settings_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 4u;
+    sleeper_settings_construct(self);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+int contact_writes_sleeper_settings_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(SleeperSettings));
+}
+
+/* 0x000C74A0: solve one group's constraints for a step. Everything the solver reads is laid out in one
+ * buffer: the bodies' accumulators, the constraints' rows, a word for each result, and the list of what to
+ * do. Where the buffer is too short the part that does not fit goes to memory from the scratch stack.
+ * The bodies fill in their accumulators, the constraints their rows, and after the solver the bodies read
+ * their new speeds back. */
+#define SOLVER_BUFFER_HOLDER_VA 0x00287264u          /* -> SolverBuffer */
+#define SOLVER_RUN_VA           0x00172A50u          /* cdecl (info, list, accumulators, results) -> 1: done */
+#define SOLVER_LIST_END         0x400u
+enum { ACCUMULATOR_FIRST = 2, ACCUMULATOR_LAST = 3, FIXED_ACCUMULATOR_BYTES = 0x80, ACCUMULATORS_EXTRA = 0x90 };
+typedef struct { uint32_t unknown_0x00[2], start, bytes; uint8_t in_use; } SolverBuffer;   /* +0x08, +0x0C, +0x10 */
+_Static_assert(offsetof(SolverBuffer, in_use) == 0x10, "SolverBuffer layout");
+typedef struct {
+    uint32_t vtable, unknown_0x04;
+    uint32_t cursor;             /* +0x08 */
+    int32_t  left;               /* +0x0C */
+    uint32_t unknown_0x10;
+    uint32_t start;              /* +0x14 */
+} EngineScratch;
+_Static_assert(offsetof(EngineScratch, start) == 0x14, "EngineScratch layout");
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t take_chunk, drop_chunk; } EngineScratchVtable;      /* +0x24 (bytes), +0x28 (block, bytes) */
+typedef struct {
+    uint32_t unknown_0x00[2];
+    uint32_t largest_rows;       /* +0x08  one constraint's */
+    uint32_t rows;               /* +0x0C  bytes */
+    uint32_t list;               /* +0x10  bytes */
+    uint32_t accumulators;       /* +0x14  bytes */
+    int32_t  results;            /* +0x18 */
+} SolverSizes;                   /* an EngineGroup's needs */
+_Static_assert(offsetof(SolverSizes, results) == 0x18, "SolverSizes layout");
+typedef struct {
+    uint32_t step, info, query, second, sizes, bodies, body_count, constraints, constraint_count;
+} SolverArguments;
+typedef struct {
+    uint32_t end;                /* of the buffer, or of the block taken last */
+    uint32_t block;              /* that block; 0: none */
+    uint32_t accumulators, rows, rows_limit, more_rows, results, list;
+} SolverLayout;
+typedef struct { uint32_t rows, list, rows_limit; } SolverCursors;                     /* handed to the constraints */
+typedef struct { uint32_t accumulator[2]; } SolverQuery;
+typedef struct { uint8_t kind, unknown_0x01[0x0F]; uint8_t zero[0x70]; } FixedAccumulator;
+_Static_assert(sizeof(FixedAccumulator) == FIXED_ACCUMULATOR_BYTES, "FixedAccumulator size");
+typedef struct { uint32_t unknown_0x00[2], accumulator_offset; } SolverMotion;         /* +0x08 */
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t to_solver, from_solver; } SolverMotionVtable;       /* +0x0C, +0x10 */
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t add_rows; } SolverConstraintVtable;                 /* +0x24  (query, cursors) */
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t for_bodies; } SolverInfo;        /* +0x20 */
+
+static uint32_t engine_scratch_round(uint32_t bytes) { return (bytes + 15u) & ~15u; }
+
+static uint32_t engine_scratch_take(uint32_t bytes)
+{
+    const uint32_t rounded = engine_scratch_round(bytes), scratch_va = GUEST_U32(PHYSICS_MEMORY_VA);
+    EngineScratch *scratch = GUEST(EngineScratch, scratch_va);
+    if ((int32_t)rounded > scratch->left)
+        return guest_thiscall(GUEST(const EngineScratchVtable, scratch->vtable)->take_chunk, scratch_va, 1, &rounded);
+    const uint32_t block = scratch->cursor;
+    scratch->cursor += rounded;
+    scratch->left -= (int32_t)rounded;
+    return block;
+}
+
+static void engine_scratch_give_back(uint32_t block, uint32_t bytes)
+{
+    const uint32_t rounded = engine_scratch_round(bytes), scratch_va = GUEST_U32(PHYSICS_MEMORY_VA);
+    EngineScratch *scratch = GUEST(EngineScratch, scratch_va);
+    if (rounded != 0 && (block == scratch->start || scratch->start == 0)) {
+        guest_thiscall(GUEST(const EngineScratchVtable, scratch->vtable)->drop_chunk, scratch_va, 2, (const uint32_t[]){ block, rounded });
+        return;
+    }
+    scratch->cursor -= rounded;
+    scratch->left += (int32_t)rounded;
+}
+
+static void solver_layout_from(SolverLayout *layout, const SolverSizes *sizes, uint32_t start)
+{
+    layout->accumulators = start;
+    layout->rows = start + sizes->accumulators + ACCUMULATORS_EXTRA;
+    layout->rows_limit = layout->rows + sizes->rows;
+    layout->results = layout->rows_limit;
+}
+
+static void solver_layout_take(SolverLayout *layout, uint32_t bytes)
+{
+    layout->block = engine_scratch_take(bytes);
+    layout->end = layout->block + bytes;
+}
+
+/* The three ways out when the buffer is too short: everything anew; the results and the list; or those and
+ * the rows from a constraint on that might not fit any more. */
+static void solver_layout_make(SolverLayout *layout, const SolverSizes *sizes)
+{
+    SolverBuffer *buffer = GUEST(SolverBuffer, GUEST_U32(SOLVER_BUFFER_HOLDER_VA));
+    const uint32_t result_bytes = (uint32_t)sizes->results * 4u + 8u, start = buffer->start;
+    const uint32_t after_rows = result_bytes + sizes->list + 4u;
+    buffer->in_use = 1;
+    *layout = (SolverLayout){ .end = start + buffer->bytes };
+    solver_layout_from(layout, sizes, start);
+    while (layout->results + after_rows > layout->end) {
+        if (layout->rows >= layout->end) {
+            solver_layout_take(layout, layout->results + after_rows - start);
+            solver_layout_from(layout, sizes, layout->block);
+        } else if (layout->rows_limit < layout->end) {
+            solver_layout_take(layout, after_rows);
+            layout->results = layout->block;
+        } else {
+            const uint32_t more = sizes->largest_rows * 2u - layout->end + sizes->rows + layout->rows;
+            layout->rows_limit = layout->end - sizes->largest_rows;
+            solver_layout_take(layout, more + after_rows);
+            layout->more_rows = layout->block;
+            layout->results = layout->block + more;
+        }
+    }
+    layout->list = layout->results + result_bytes;
+}
+
+/* the fixed bodies share the first accumulator, which stays 0 but for its kind */
+static void solver_fill_accumulators(const SolverLayout *layout, const SolverArguments *given)
+{
+    const uint32_t *body = GUEST(const uint32_t, given->bodies);
+    uint32_t accumulator = layout->accumulators + FIXED_ACCUMULATOR_BYTES;
+    FixedAccumulator *fixed = GUEST(FixedAccumulator, layout->accumulators);
+    fixed->kind = ACCUMULATOR_FIRST;
+    memset(fixed->zero, 0, sizeof fixed->zero);
+    for (uint32_t i = 0; i < given->body_count; i++) {
+        const uint32_t motion = GUEST(const EngineBody, body[i])->motion;
+        GUEST(SolverMotion, motion)->accumulator_offset = accumulator - layout->accumulators;
+        const uint32_t arguments[3] = { given->step, given->second, accumulator };
+        accumulator = guest_thiscall(GUEST(const SolverMotionVtable, GUEST_U32(motion))->to_solver, motion, 3, arguments);
+    }
+    *GUEST(uint8_t, accumulator) = ACCUMULATOR_LAST;
+}
+
+static uint32_t solver_accumulator_of(uint32_t body, uint32_t accumulators)
+{
+    return GUEST(const SolverMotion, GUEST(const EngineBody, body)->motion)->accumulator_offset + accumulators;
+}
+
+static void solver_fill_rows(const SolverLayout *layout, const SolverArguments *given, uint32_t cursors_va)
+{
+    const uint32_t *constraint = GUEST(const uint32_t, given->constraints);
+    SolverCursors *cursors = GUEST(SolverCursors, cursors_va);
+    SolverQuery *query = GUEST(SolverQuery, given->query);
+    *cursors = (SolverCursors){ .rows = layout->rows, .list = layout->list, .rows_limit = layout->rows_limit };
+    for (uint32_t i = 0; i < given->constraint_count; i++) {
+        const uint32_t *body = GUEST(const SimulationConstraint, constraint[i])->body;
+        query->accumulator[0] = solver_accumulator_of(body[0], layout->accumulators);
+        query->accumulator[1] = solver_accumulator_of(body[1], layout->accumulators);
+        if (cursors->rows >= cursors->rows_limit) {
+            cursors->rows = layout->more_rows;
+            cursors->rows_limit = 0xFFFFFFFFu;
+        }
+        guest_thiscall(GUEST(const SolverConstraintVtable, GUEST_U32(constraint[i]))->add_rows, constraint[i], 2,
+                       (const uint32_t[]){ given->query, cursors_va });
+    }
+    GUEST_U32(cursors->list) = SOLVER_LIST_END;
+}
+
+static void solver_read_back(const SolverLayout *layout, const SolverArguments *given)
+{
+    const uint32_t *body = GUEST(const uint32_t, given->bodies);
+    const uint32_t for_bodies = GUEST(const SolverInfo, given->info)->for_bodies;
+    uint32_t accumulator = layout->accumulators + FIXED_ACCUMULATOR_BYTES;
+    for (uint32_t i = 0; i < given->body_count; i++) {
+        const uint32_t motion = GUEST(const EngineBody, body[i])->motion;
+        const uint32_t arguments[3] = { given->step, for_bodies, accumulator };
+        accumulator = guest_thiscall(GUEST(const SolverMotionVtable, GUEST_U32(motion))->from_solver, motion, 3, arguments);
+    }
+}
+
+static void constraints_solve(const SolverArguments *given, uint32_t cursors_va)
+{
+    const SolverSizes *sizes = GUEST(const SolverSizes, given->sizes);
+    SolverLayout layout;
+    solver_layout_make(&layout, sizes);
+    solver_fill_accumulators(&layout, given);
+    solver_fill_rows(&layout, given, cursors_va);
+    for (int32_t i = 0; i < sizes->results; i++)
+        GUEST(uint32_t, layout.results)[i] = 0;
+    const uint32_t run[4] = { given->info, layout.list, layout.accumulators, layout.results };
+    if (guest_thiscall(SOLVER_RUN_VA, 0, 4, run) == 1)
+        solver_read_back(&layout, given);
+    GUEST(SolverBuffer, GUEST_U32(SOLVER_BUFFER_HOLDER_VA))->in_use = 0;
+    if (layout.block)
+        engine_scratch_give_back(layout.block, layout.end - layout.block);
+}
+
+/* cdecl, nine arguments; plain ret; its caller (0x000C4430) uses no result. The frame lies below a 16-byte
+ * boundary, three saved registers included. */
+void contact_glue_constraints_solve(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~0xFu) - 0x40u;
+    const SolverArguments given = *GUEST(const SolverArguments, entry + 4u);
+    g_esp = frame;
+    constraints_solve(&given, frame + 0x1Cu);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ------------------------------------------------ the shapes of bodies
+ *
+ * The method that makes a class's shape (slot +0x90 of the phantom classes): memory from the engine's
+ * manager, its size noted at +0x04, then the shape's constructor. */
+#define SHAPE_MEMORY_VA       0x00270A80u    /* -> the manager */
+#define SHAPE_MEMORY_KIND     0x22u
+#define SHAPE_MEMORY_TAKE_VA  0x00181520u    /* the only manager's method: the game's allocation + 16 bytes */
+#define SHAPE_MEMORY_EXTRA    0x10u
+#define BOX_CONSTRUCT_VA      0x000B7370u    /* thiscall (half sizes *, radius) -> itself */
+#define CAPSULE_CONSTRUCT_VA  0x000B7950u    /* thiscall (end *, end *, radius) -> itself */
+#define SPHERE_CONSTRUCT_VA   0x000B8320u    /* thiscall (radius) -> itself */
+#define CORNERS_CONSTRUCT_VA  0x00163BA0u    /* thiscall (ShapeCorners *) -> itself */
+#define BOX_RADIUS_VA         0x0024B600u    /* 0.05f */
+#define CAPSULE_LEAN_VA       0x002594F4u    /* 0.01f */
+#define CAPSULE_DROP_VA       0x00228B00u    /* 0.2f */
+#define CAPSULE_TOP_VA        0x002379FCu    /* -0.2f */
+#define MINUS_HALF_VA         0x002262FCu
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t take; } ShapeMemoryVtable;       /* +0x10  (bytes, kind) */
+typedef struct { uint32_t vtable; uint16_t bytes, uses; } ShapeHead;                   /* +0x04, +0x06 */
+_Static_assert(offsetof(ShapeMemoryVtable, take) == 0x10, "ShapeMemoryVtable layout");
+_Static_assert(offsetof(ShapeHead, uses) == 6, "ShapeHead layout");
+enum { BOX_BYTES = 0x20, CAPSULE_BYTES = 0x30, SPHERE_BYTES = 0x10, CORNERS_BYTES = 0x90, CORNERS_MOST = 8 };
+
+typedef struct { uint32_t unknown_0x00; uint32_t corners; int32_t count; } ShapeCorners;        /* +0x04, +0x08 */
+typedef struct {
+    uint8_t  unknown_0x00[0x5C];
+    float    half_size[3];       /* +0x5C  box (0x00237460) */
+} BoxBody;
+typedef struct {
+    uint8_t  unknown_0x00[0x5C];
+    float    radius;             /* +0x5C  sphere (0x00237D90), capsule (0x00237968) */
+    float    height;             /* +0x60  capsule */
+    uint8_t  axis;               /* +0x64  capsule */
+} RoundBody;
+typedef struct { uint8_t unknown_0x00[0x5C]; ShapeCorners corners; } CorneredBody;     /* 0x0022C7A0, 0x00237F00 */
+_Static_assert(offsetof(BoxBody, half_size) == 0x5C, "BoxBody layout");
+_Static_assert(offsetof(RoundBody, axis) == 0x64, "RoundBody layout");
+_Static_assert(offsetof(CorneredBody, corners) == 0x5C, "CorneredBody layout");
+enum { CAPSULE_AXIS_Y = 1, CAPSULE_AXIS_X = 2 };       /* any other: z */
+
+static uint32_t shape_take_memory(uint32_t bytes)
+{
+    const uint32_t manager = GUEST_U32(SHAPE_MEMORY_VA), args[2] = { bytes, SHAPE_MEMORY_KIND };
+    return guest_thiscall(GUEST(const ShapeMemoryVtable, GUEST_U32(manager))->take, manager, 2, args);
+}
+
+static uint32_t shape_block(uint32_t bytes)
+{
+    const uint32_t shape = shape_take_memory(bytes);
+    GUEST(ShapeHead, shape)->bytes = (uint16_t)bytes;
+    return shape;
+}
+
+/* 0x00128A90: a box. `sizes_va`: room for four floats */
+static uint32_t box_body_shape(const BoxBody *body, uint32_t sizes_va)
+{
+    const uint32_t shape = shape_block(BOX_BYTES);
+    const uint32_t args[2] = { sizes_va, GUEST_U32(BOX_RADIUS_VA) };
+    float *sizes = GUEST(float, sizes_va);
+    memcpy(sizes, body->half_size, sizeof body->half_size);
+    sizes[3] = 0.0f;
+    return guest_thiscall(BOX_CONSTRUCT_VA, shape, 2, args);
+}
+
+/* The ends of the capsule in the original's frame: each axis has a pair of its own there. */
+typedef struct { float lane[4]; } CapsuleEnd;
+typedef struct { CapsuleEnd second, first; } CapsuleEnds;
+typedef struct { uint8_t unknown_0x00[0x10]; CapsuleEnds z, x, y; } CapsuleFrame;
+_Static_assert(offsetof(CapsuleFrame, x) == 0x30, "CapsuleFrame layout");
+_Static_assert(sizeof(CapsuleFrame) == 0x70, "CapsuleFrame layout");
+
+/* 0x00131630: a capsule. With h the height and t = 0.01 * h * 0.5, a slight slant, its ends are
+ *     x:   (-0.5 h, t, t)         (0.5 h, -t, -t)
+ *     y:   (t, -h - 0.2, t)       (-t, -0.2, -t)
+ *     z:   (t, t, 0)              (-t, -t, h) */
+static uint32_t capsule_body_shape(const RoundBody *body, uint32_t frame_va)
+{
+    CapsuleFrame *frame = GUEST(CapsuleFrame, frame_va);
+    const float t = *GUEST(const float, CAPSULE_LEAN_VA) * body->height * *GUEST(const float, GAME_FLOAT_HALF_VA);
+    const uint8_t axis = body->axis;
+    const uint32_t shape = shape_block(CAPSULE_BYTES);
+    const float h = body->height, minus_t = 0.0f - t;
+    uint32_t radius, ends_va;
+    memcpy(&radius, &body->radius, sizeof radius);
+    if (axis == CAPSULE_AXIS_Y) {
+        ends_va = frame_va + (uint32_t)offsetof(CapsuleFrame, y);
+        frame->y.second = (CapsuleEnd){ { minus_t, *GUEST(const float, CAPSULE_TOP_VA), minus_t, 0.0f } };
+        frame->y.first = (CapsuleEnd){ { t, (0.0f - h) - *GUEST(const float, CAPSULE_DROP_VA), t, 0.0f } };
+    } else if (axis == CAPSULE_AXIS_X) {
+        ends_va = frame_va + (uint32_t)offsetof(CapsuleFrame, x);
+        frame->x.second = (CapsuleEnd){ { h * *GUEST(const float, GAME_FLOAT_HALF_VA), minus_t, minus_t, 0.0f } };
+        frame->x.first = (CapsuleEnd){ { h * *GUEST(const float, MINUS_HALF_VA), t, t, 0.0f } };
+    } else {
+        ends_va = frame_va + (uint32_t)offsetof(CapsuleFrame, z);
+        frame->z.second = (CapsuleEnd){ { minus_t, minus_t, h, 0.0f } };
+        frame->z.first = (CapsuleEnd){ { t, t, 0.0f, 0.0f } };
+    }
+    const uint32_t args[3] = { ends_va + (uint32_t)offsetof(CapsuleEnds, first),
+                               ends_va + (uint32_t)offsetof(CapsuleEnds, second), radius };
+    return guest_thiscall(CAPSULE_CONSTRUCT_VA, shape, 3, args);
+}
+
+/* 0x00134A80: a sphere */
+static uint32_t sphere_body_shape(const RoundBody *body)
+{
+    const uint32_t shape = shape_block(SPHERE_BYTES);
+    uint32_t radius;
+    memcpy(&radius, &body->radius, sizeof radius);
+    return guest_thiscall(SPHERE_CONSTRUCT_VA, shape, 1, &radius);
+}
+
+/* 0x00134FB0: a shape with the body's corners. The block has room for eight; nothing here checks that (kept). */
+static uint32_t cornered_body_shape(uint32_t body_va)
+{
+    const uint32_t corners = body_va + (uint32_t)offsetof(CorneredBody, corners);
+    return guest_thiscall(CORNERS_CONSTRUCT_VA, shape_block(CORNERS_BYTES), 1, &corners);
+}
+
+/* All four: thiscall, no arguments; plain ret; eax = the shape. The first two have a 16-byte aligned
+ * frame of 0x1C and 0x6C bytes and a saved register, the others one saved register. */
+void contact_glue_box_body_shape(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x20u;
+    g_esp = frame;
+    g_eax = box_body_shape(GUEST(const BoxBody, g_ecx), frame + 0x10u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_capsule_body_shape(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x70u;
+    g_esp = frame;
+    g_eax = capsule_body_shape(GUEST(const RoundBody, g_ecx), frame);
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_sphere_body_shape(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = sphere_body_shape(GUEST(const RoundBody, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_cornered_body_shape(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    g_eax = cornered_body_shape(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The allocation with its block, which each constructor stays inside; -1 for another manager and where
+ * memory_alloc_16_object_writes declines (the heap has to grow). */
+static int shape_memory_ranges(GuestRange *out, int max, uint32_t bytes)
+{
+    if (GUEST(const ShapeMemoryVtable, GUEST_U32(GUEST_U32(SHAPE_MEMORY_VA)))->take != SHAPE_MEMORY_TAKE_VA)
+        return -1;
+    return memory_alloc_16_object_writes(out, max, 0, bytes + SHAPE_MEMORY_EXTRA);
+}
+
+int contact_writes_box_body_shape(GuestRange *out, int max)     { return shape_memory_ranges(out, max, BOX_BYTES); }
+int contact_writes_capsule_body_shape(GuestRange *out, int max) { return shape_memory_ranges(out, max, CAPSULE_BYTES); }
+int contact_writes_sphere_body_shape(GuestRange *out, int max)  { return shape_memory_ranges(out, max, SPHERE_BYTES); }
+
+/* more corners than the block has room for: -1 */
+int contact_writes_cornered_body_shape(GuestRange *out, int max)
+{
+    if (GUEST(const CorneredBody, g_ecx)->corners.count > CORNERS_MOST)
+        return -1;
+    return shape_memory_ranges(out, max, CORNERS_BYTES);
+}
+
+/* 0x00132B00: join a shape and a second object (named by its part at +0x08) in a new object of the class
+ * 0x00237AF4, which takes over the caller's reference to the shape. A second object of 0 is still
+ * counted, at address 6 (kept). */
+#define SHAPE_PAIR_VTABLE 0x00237AF4u
+#define SHAPE_SECOND_PART 8u
+typedef struct {
+    ShapeHead head;
+    uint32_t  user_data;         /* +0x08 */
+    uint32_t  shape, second;     /* +0x0C, +0x10 */
+} ShapePair;
+_Static_assert(sizeof(ShapePair) == 0x14, "ShapePair layout");
+
+static uint32_t shape_pair_make(uint32_t shape, uint32_t second)
+{
+    const uint32_t pair_va = shape_block((uint32_t)sizeof(ShapePair));
+    ShapePair *pair = GUEST(ShapePair, pair_va);
+    pair->second = second ? second + SHAPE_SECOND_PART : 0;
+    pair->shape = shape;
+    pair->head.uses = 1;
+    pair->user_data = 0;
+    pair->head.vtable = SHAPE_PAIR_VTABLE;
+    GUEST(ShapeHead, pair->second)->uses++;
+    GUEST(ShapeHead, pair->shape)->uses++;
+    simulation_object_release(shape);
+    return pair_va;
+}
+
+/* registers: the shape in ecx, the second object in edx; plain ret; eax = the pair; three saved registers */
+void contact_glue_shape_pair_make(void)
+{
+    const uint32_t entry = g_esp, shape = g_ecx, second = g_edx;
+    g_esp = entry - 0x0Cu;
+    g_eax = shape_pair_make(shape, second);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The new object and the two counts. The shape would be deleted only if it came with a count of 0, which
+ * no constructor leaves: -1. */
+int contact_writes_shape_pair_make(GuestRange *out, int max)
+{
+    const uint32_t uses = (uint32_t)offsetof(ShapeHead, uses);
+    if (GUEST(const ShapeHead, g_ecx)->uses == 0)
+        return -1;
+    int n = shape_memory_ranges(out, max, (uint32_t)sizeof(ShapePair));
+    n = add_write_range(out, max, n, g_ecx + uses, sizeof(uint16_t));
+    return add_write_range(out, max, n, (g_edx ? g_edx + SHAPE_SECOND_PART : 0) + uses, sizeof(uint16_t));
+}
+
+/* ------------------------------------------------ phantom bodies */
+
+/* 0x00129930: construct a phantom body (base class 0x00237540) of a kind, without its phantom: no turn,
+ * its place at the origin and an empty list with room for seven. */
+#define PHANTOM_BODY_VTABLE      0x00237540u
+#define PHANTOM_BODY_PART_VTABLE 0x00237EF4u
+#define ORIGIN_VA                0x00278BECu     /* three floats */
+#define NO_TURN_VA               0x002509CCu     /* four floats: 0, 0, 0, 1 */
+#define PHANTOM_ALLOC_VA         HEAP_ALLOC_16_VA
+enum { PHANTOM_INSIDE_CAPACITY = 7 };
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t simulated;          /* +0x04 */
+    uint32_t kind;               /* +0x08 */
+    uint32_t unknown_0x0C;
+    uint8_t  has_offset;         /* +0x10 */
+    uint8_t  unknown_0x11[3];
+    uint32_t offset[3];          /* +0x14  floats, as bits */
+    uint32_t part_vtable;        /* +0x20  the part that hears what enters and leaves */
+    uint32_t phantom;            /* +0x24 */
+    uint32_t unknown_0x28;
+    uint32_t position[3];        /* +0x2C */
+    uint32_t orientation[4];     /* +0x38 */
+    uint32_t unknown_0x48;
+    uint32_t inside_count, inside_capacity, inside;   /* +0x4C */
+    uint32_t unknown_0x58;
+} PhantomBody;
+_Static_assert(offsetof(PhantomBody, part_vtable) == 0x20, "PhantomBody layout");
+_Static_assert(offsetof(PhantomBody, orientation) == 0x38, "PhantomBody layout");
+_Static_assert(offsetof(PhantomBody, inside) == 0x54, "PhantomBody layout");
+_Static_assert(sizeof(PhantomBody) == 0x5C, "PhantomBody layout");
+
+static void phantom_body_construct(PhantomBody *body, uint32_t kind, uint32_t second)
+{
+    const uint32_t bytes = PHANTOM_INSIDE_CAPACITY * (uint32_t)sizeof(uint32_t);
+    body->vtable = PHANTOM_BODY_VTABLE;
+    body->simulated = 0;
+    body->kind = kind;
+    body->unknown_0x0C = 0;
+    body->has_offset = 0;
+    memcpy(body->offset, GUEST(const uint32_t, ORIGIN_VA), sizeof body->offset);
+    body->part_vtable = PHANTOM_BODY_PART_VTABLE;
+    body->phantom = 0;
+    body->unknown_0x28 = second;
+    memcpy(body->position, GUEST(const uint32_t, ORIGIN_VA), sizeof body->position);
+    memcpy(body->orientation, GUEST(const uint32_t, NO_TURN_VA), sizeof body->orientation);
+    body->unknown_0x48 = 0;
+    body->inside_count = 0;
+    body->inside_capacity = PHANTOM_INSIDE_CAPACITY;
+    body->inside = guest_thiscall(PHANTOM_ALLOC_VA, second, 1, &bytes);
+    body->unknown_0x58 = 0;
+}
+
+/* thiscall (kind, a second word); ret 8; eax = the body; two saved registers. The second word is still in
+ * ecx when the memory is asked for. */
+void contact_glue_phantom_body_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, kind = guest_arg(0), second = guest_arg(1);
+    g_esp = entry - 8u;
+    phantom_body_construct(GUEST(PhantomBody, self), kind, second);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(8);
+}
+
+int contact_writes_phantom_body_construct(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(PhantomBody));
+    return memory_alloc_16_writes(out, max, n, PHANTOM_INSIDE_CAPACITY * (uint32_t)sizeof(uint32_t));
+}
+
+/* 0x00128E60 (slot +0x8C of the phantom classes): let go of the phantom, as entity_body_release does with
+ * an entity: out of the world, the four values noted on it taken back, the reference given up.
+ * `out_va`: room for the values taken back, which are not looked at. */
+static void phantom_body_release(uint32_t body_va, uint32_t out_va)
+{
+    static const uint32_t k_keys[4] = { 1, 4, 2, 3 }, k_no[2] = { 0, 0 };
+    PhantomBody *body = GUEST(PhantomBody, body_va);
+    if (body->phantom) {
+        guest_thiscall(game_body_vtable(body_va)->set_in_world, body_va, 2, k_no);
+        for (int i = 0; i < 4; i++)
+            entity_value_drop(body->phantom, k_keys[i], out_va);
+        simulation_object_release(body->phantom);
+    }
+    body->phantom = 0;
+}
+
+/* thiscall; plain ret; a local and two saved registers; no result: what is left in eax is a search's
+ * counter or what the last call left */
+void contact_glue_phantom_body_release(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x0Cu;
+    phantom_body_release(g_ecx, entry - 4u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0007D390: construct the volume the player and others test places with (vtable 0x0022C7A0): a phantom body
+ * of kind 6 with a shape of corners (0x00135110), and what it belongs to. */
+#define CORNER_BODY_CONSTRUCT_VA 0x00135110u     /* thiscall (second word) */
+#define PLACE_TEST_BODY_VTABLE   0x0022C7A0u
+typedef struct { PhantomBody body; uint8_t corners[0x10]; uint32_t owner; } PlaceTestBody;                 /* +0x6C */
+_Static_assert(offsetof(PlaceTestBody, owner) == 0x6C, "PlaceTestBody layout");
+
+static void place_test_body_construct(uint32_t body_va, uint32_t owner)
+{
+    static const uint32_t k_second = 1;
+    PlaceTestBody *body = GUEST(PlaceTestBody, body_va);
+    guest_thiscall(CORNER_BODY_CONSTRUCT_VA, body_va, 1, &k_second);
+    body->owner = owner;
+    body->body.vtable = PLACE_TEST_BODY_VTABLE;
+    body->body.part_vtable = PHANTOM_BODY_PART_VTABLE;
+}
+
+/* thiscall (owner); ret 4; eax = the body; one saved register */
+void contact_glue_place_test_body_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, owner = guest_arg(0);
+    g_esp = entry - 4u;
+    place_test_body_construct(self, owner);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* 0x00135110 writes the phantom body and its room for seven, and the four words of its corners (0x00163C70) */
+int contact_writes_place_test_body_construct(GuestRange *out, int max)
+{
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(PlaceTestBody));
+    return memory_alloc_16_writes(out, max, n, PHANTOM_INSIDE_CAPACITY * (uint32_t)sizeof(uint32_t));
+}
+
+/* 0x00128A40: destroy a box volume (vtable 0x00237460): it becomes the base class, whose destructor
+ * (0x00129A40, not readable yet) does the work. */
+#define BOX_BODY_VTABLE         0x00237460u
+#define PHANTOM_BODY_DESTROY_VA 0x00129A40u      /* thiscall () */
+
+static void box_body_destroy(uint32_t body_va)
+{
+    PhantomBody *body = GUEST(PhantomBody, body_va);
+    body->vtable = BOX_BODY_VTABLE;
+    body->part_vtable = PHANTOM_BODY_PART_VTABLE;
+    guest_thiscall(PHANTOM_BODY_DESTROY_VA, body_va, 0, NULL);
+}
+
+/* thiscall; the destructor is a tail jump with a plain ret; neither caller reads a result */
+void contact_glue_box_body_destroy(void)
+{
+    box_body_destroy(g_ecx);
+    guest_return(0);
+}
+
+/* 0x00128DE0: is anything inside a phantom body? The phantom is asked with a collector that only
+ * notes that it was told of something. */
+#define ANY_HIT_VTABLE 0x00237520u
+typedef struct { uint32_t vtable; uint8_t was_hit; uint8_t unknown_0x05[3]; } AnyHitCollector;
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t find_touching; } PhantomFindVtable;       /* +0x30  (collector) */
+_Static_assert(offsetof(PhantomFindVtable, find_touching) == 0x30, "PhantomFindVtable layout");
+
+static bool phantom_body_touches(const PhantomBody *body, uint32_t collector_va)
+{
+    AnyHitCollector *collector = GUEST(AnyHitCollector, collector_va);
+    const uint32_t phantom = body->phantom;
+    collector->vtable = ANY_HIT_VTABLE;
+    collector->was_hit = 0;
+    guest_thiscall(GUEST(const PhantomFindVtable, GUEST_U32(phantom))->find_touching, phantom, 1, &collector_va);
+    return collector->was_hit != 0;
+}
+
+/* thiscall; plain ret; the frame is the collector. The answer is al, which is all both callers look at. */
+void contact_glue_phantom_body_touches(void)
+{
+    const uint32_t entry = g_esp, collector = entry - (uint32_t)sizeof(AnyHitCollector);
+    g_esp = collector;
+    const bool touches = phantom_body_touches(GUEST(const PhantomBody, g_ecx), collector);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (touches ? 1u : 0u);
+    guest_return(0);
+}
+
+/* ------------------------------------------------ entity bodies */
+
+typedef struct {
+    uint8_t  unknown_0x00[0x2C];
+    float    inverse_mass;       /* +0x2C */
+    uint32_t orientation[4];     /* +0x30  floats, as bits */
+    uint8_t  unknown_0x40[0x70];
+    uint32_t centre[4];          /* +0xB0 */
+} EntityMotion;
+_Static_assert(offsetof(EntityMotion, orientation) == 0x30, "EntityMotion layout");
+_Static_assert(offsetof(EntityMotion, centre) == 0xB0, "EntityMotion layout");
+typedef struct {
+    SharedPhysicsObject shared;  /* +0x00 */
+    uint8_t  unknown_0x08[0x34];
+    uint32_t motion;             /* +0x3C  EntityMotion * */
+    uint8_t  unknown_0x40[0x1C];
+    uint16_t contact_wait;       /* +0x5C  steps between two messages about a contact */
+    uint8_t  unknown_0x5E[2];
+    uint32_t listeners;          /* +0x60  pointers */
+    int32_t  listener_count;     /* +0x64 */
+} MovingEntity;
+_Static_assert(offsetof(MovingEntity, motion) == 0x3C, "MovingEntity layout");
+_Static_assert(offsetof(MovingEntity, contact_wait) == 0x5C, "MovingEntity layout");
+_Static_assert(offsetof(MovingEntity, listener_count) == 0x64, "MovingEntity layout");
+
+static const EntityMotion *entity_motion(uint32_t entity) { return GUEST(const EntityMotion, GUEST(const MovingEntity, entity)->motion); }
+
+/* 1 / the inverse mass; 0 for an inverse of 0, a body too heavy to move */
+static float motion_mass(const EntityMotion *motion)
+{
+    const float inverse = motion->inverse_mass;
+    return inverse == 0.0f ? 0.0f : *GUEST(const float, GAME_FLOAT_1_VA) / inverse;
+}
+
+/* 0x000755B0: give an entity a velocity: wake the group it sleeps in, then tell its motion. The method is the
+ * motion class's slot +0x50, which the callers give (0, 0, 0) to stop what +0x40 of the motion, its linear
+ * velocity, says is moving. */
+#define ENTITY_GROUP_AWAKE_VA 0x000BAF50u        /* thiscall (where the byte goes) -> that address */
+#define ENTITY_GROUP_WAKE_VA  0x000BAF70u        /* thiscall () */
+typedef struct { uint8_t unknown_0x00[0x44]; uint32_t group; } GroupedEntity;            /* +0x44  0 for none */
+_Static_assert(offsetof(GroupedEntity, group) == 0x44, "GroupedEntity layout");
+typedef struct { uint8_t unknown_0x00[0x50]; uint32_t set_velocity; } EntityMotionVtable;                  /* +0x50  (float[4]) */
+_Static_assert(offsetof(EntityMotionVtable, set_velocity) == 0x50, "EntityMotionVtable layout");
+
+static void entity_wake_and_set_velocity(uint32_t entity, uint32_t velocity, uint32_t awake_va)
+{
+    const uint32_t awake = guest_thiscall(ENTITY_GROUP_AWAKE_VA, entity, 1, &awake_va);
+    if (!*GUEST(const uint8_t, awake) && GUEST(const GroupedEntity, entity)->group)
+        guest_thiscall(ENTITY_GROUP_WAKE_VA, entity, 0, NULL);
+    const uint32_t motion = GUEST(const MovingEntity, entity)->motion;
+    guest_thiscall(GUEST(const EntityMotionVtable, GUEST_U32(motion))->set_velocity, motion, 1, &velocity);
+}
+
+/* thiscall, one argument, ret 4; one local, whose last byte is the answer's, and one saved register; the callers
+ * read no result. Those told that a group wakes write what they write: contact_writes_decline. */
+void contact_glue_entity_wake_and_set_velocity(void)
+{
+    const uint32_t entry = g_esp, velocity = guest_arg(0);
+    g_esp = entry - 8u;
+    entity_wake_and_set_velocity(g_ecx, velocity, entry - 1u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0012C4E0: a body's mass; of one that the game moves, the mass it had before (its motion of then is
+ * kept aside); 0 when it has no motion. */
+#define ENTITY_SAVED_MOTION_VA 0x000BA420u       /* thiscall () -> the motion kept aside, or 0 */
+
+static float entity_body_mass(uint32_t body_va)
+{
+    const bool keyframed = (guest_thiscall(game_body_vtable(body_va)->is_keyframed, body_va, 0, NULL) & 0xFFu) != 0;
+    const uint32_t entity = GUEST(const EntityBody, body_va)->entity;
+    const uint32_t motion = keyframed ? guest_thiscall(ENTITY_SAVED_MOTION_VA, entity, 0, NULL)
+                                      : GUEST(const MovingEntity, entity)->motion;
+    return motion ? motion_mass(GUEST(const EntityMotion, motion)) : *GUEST(const float, GAME_FLOAT_0_VA);
+}
+
+/* thiscall; plain ret; the mass on the x87 stack; a local and a saved register. Nothing is written: the
+ * classes' methods only look at the motion's kind. */
+void contact_glue_entity_body_mass(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    const float mass = entity_body_mass(g_ecx);
+    g_esp = entry;
+    guest_return_st0(mass);
+    guest_return(0);
+}
+
+/* 0x00132770 (slot +0x20 of the entity classes): where the body is, noted in the body: the entity's
+ * centre, less the body's own offset turned by its orientation:  p = centre - rotate(offset, q).
+ * Without an entity the place noted last is used, and the offset taken off it again (kept). */
+#define TURN_VECTOR_VA 0x000D5D30u               /* registers: out, vector; (four floats *) */
+typedef struct {
+    uint32_t vtable, simulated;  /* +0x00, +0x04 */
+    uint32_t unknown_0x08[2];
+    uint8_t  has_offset;         /* +0x10 */
+    uint8_t  unknown_0x11[3];
+    uint32_t offset[3];          /* +0x14 */
+    uint32_t entity;             /* +0x20 */
+    uint32_t unknown_0x24;
+    uint32_t position[3];        /* +0x28 */
+    uint32_t orientation[4];     /* +0x34  refreshed by the method that gives it */
+} PlacedBody;
+_Static_assert(offsetof(PlacedBody, offset) == 0x14, "PlacedBody layout");
+_Static_assert(offsetof(PlacedBody, position) == 0x28, "PlacedBody layout");
+_Static_assert(offsetof(PlacedBody, orientation) == 0x34, "PlacedBody layout");
+
+/* `turned_va`: room for the turned offset; returns the address of the position */
+static uint32_t entity_body_place(uint32_t body_va, uint32_t turned_va)
+{
+    PlacedBody *body = GUEST(PlacedBody, body_va);
+    const uint32_t position = body_va + (uint32_t)offsetof(PlacedBody, position);
+    if (body->entity)
+        memcpy(body->position, entity_motion(body->entity)->centre, sizeof body->position);
+    if (body->has_offset) {
+        const uint32_t orientation = guest_thiscall(game_body_vtable(body_va)->orientation, body_va, 0, NULL);
+        guest_call(TURN_VECTOR_VA, turned_va, body_va + (uint32_t)offsetof(PlacedBody, offset), 1, &orientation);
+        guest_call(SWEEP_SUBTRACT_VA, position, position, 1, &turned_va);
+    }
+    return position;
+}
+
+/* thiscall; plain ret; eax = the position; the 16-byte aligned frame is 0x1C bytes and a saved register,
+ * the turned offset 0x10 bytes into it */
+void contact_glue_entity_body_place(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x20u;
+    g_esp = frame;
+    g_eax = entity_body_place(g_ecx, frame + 0x10u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* the position, and the orientation: all six classes with this method have 0x00133220 for it */
+int contact_writes_entity_body_place(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(PlacedBody, position),
+                           (uint32_t)(sizeof(PlacedBody) - offsetof(PlacedBody, position)));
+}
+
+/* 0x00133270: destroy the common part of the entity classes: let go of the entity and become the base class. */
+#define ENTITY_BODY_VTABLE     0x00237B20u
+#define ENTITY_BODY_RELEASE_VA 0x001329E0u       /* thiscall () */
+
+static void entity_body_destroy(uint32_t body_va)
+{
+    EntityBody *body = GUEST(EntityBody, body_va);
+    body->vtable = ENTITY_BODY_VTABLE;
+    guest_thiscall(ENTITY_BODY_RELEASE_VA, body_va, 0, NULL);
+    body->vtable = GAME_BODY_BASE_VTABLE;
+}
+
+/* thiscall; plain ret; one saved register; no caller reads a result */
+void contact_glue_entity_body_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    entity_body_destroy(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0012AAE0 (slot +0x54 of every class): set the collision filter from its three parts, packed by the
+ * table of collision layers (0x00136330): (b << 6 | c & 63) << 5 | the number of the layer named a. */
+#define LAYER_TABLE_GET_VA   0x00132050u         /* () -> the table */
+#define FILTER_PACK_VA       0x00136330u         /* thiscall (three words) -> the filter word */
+#define CLASSES_HIT_VA       0x00136220u         /* thiscall (string) -> a bit for each class named */
+
+static void body_set_filter_parts(uint32_t body_va, const uint32_t parts[3])
+{
+    const GameBodyVtable *methods = game_body_vtable(body_va);
+    const uint32_t table = guest_thiscall(LAYER_TABLE_GET_VA, 0, 0, NULL);
+    const uint32_t filter = guest_thiscall(FILTER_PACK_VA, table, 3, parts);
+    guest_thiscall(methods->set_filter, body_va, 1, &filter);
+}
+
+/* thiscall, three arguments; ret 0xC; two saved registers. The method leaves no result. */
+void contact_glue_body_set_filter_parts(void)
+{
+    const uint32_t entry = g_esp, parts[3] = { guest_arg(0), guest_arg(1), guest_arg(2) };
+    g_esp = entry - 8u;
+    body_set_filter_parts(g_ecx, parts);
+    g_esp = entry;
+    guest_return(0x0C);
+}
+
+/* 0x001324F0 (slot +0x94 of the entity classes): make the body, with the classes it hits given as a string
+ * of their letters. The other four arguments are passed on. */
+typedef struct { uint32_t first, second, classes, fourth, fifth; } BodyMakeArguments;
+
+static void body_make_with_classes(uint32_t body_va, BodyMakeArguments a)
+{
+    const GameBodyVtable *methods = game_body_vtable(body_va);
+    const uint32_t table = guest_thiscall(LAYER_TABLE_GET_VA, 0, 0, NULL);
+    const uint32_t mask = guest_thiscall(CLASSES_HIT_VA, table, 1, &a.classes);
+    const uint32_t args[5] = { a.first, a.second, mask, a.fourth, a.fifth };
+    guest_thiscall(methods->make, body_va, 5, args);
+}
+
+/* thiscall, five arguments; ret 0x14; two saved registers */
+void contact_glue_body_make_with_classes(void)
+{
+    const uint32_t entry = g_esp;
+    const BodyMakeArguments a = { guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3), guest_arg(4) };
+    g_esp = entry - 8u;
+    body_make_with_classes(g_ecx, a);
+    g_esp = entry;
+    guest_return(0x14);
+}
+
+/* 0x00136CD0: a character's body (class 0x00238180) forgets the shapes it uses and lets go of its entity. */
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0x88]; uint32_t used; } CharacterBody;   /* +0x8C */
+_Static_assert(offsetof(CharacterBody, used) == 0x8C, "CharacterBody layout");
+
+static void character_body_clear(uint32_t body_va)
+{
+    const GameBodyVtable *methods = game_body_vtable(body_va);
+    GUEST(CharacterBody, body_va)->used = 0;
+    guest_thiscall(methods->release, body_va, 0, NULL);
+}
+
+/* thiscall; the method is a tail jump with a plain ret; neither caller reads a result */
+void contact_glue_character_body_clear(void)
+{
+    character_body_clear(g_ecx);
+    guest_return(0);
+}
+
+/* ------------------------------------------------ a limb: a body object over someone else's entity
+ *
+ * Class 0x002377C8. The part from +0x24 on is laid out unlike the other entity bodies' (PlacedBody). */
+#define LIMB_VTABLE 0x002377C8u
+#define LIMB_ATTRIBUTE_ITSELF 4u                 /* the entity's attribute that names its body object */
+typedef struct {
+    uint32_t vtable;             /* +0x00 */
+    uint32_t simulated;          /* +0x04  the entity again */
+    uint8_t  unknown_0x08[0x18];
+    uint32_t entity;             /* +0x20  MovingEntity * */
+    uint16_t contact_wait;       /* +0x24 */
+    uint8_t  unknown_0x26[2];
+    float    mass;               /* +0x28 */
+    uint32_t position[3];        /* +0x2C  floats, as bits */
+    uint32_t orientation[4];     /* +0x38 */
+    uint32_t listener;           /* +0x48  the first of the entity's */
+} Limb;
+_Static_assert(offsetof(Limb, entity) == 0x20, "Limb layout");
+_Static_assert(offsetof(Limb, mass) == 0x28, "Limb layout");
+_Static_assert(offsetof(Limb, orientation) == 0x38, "Limb layout");
+_Static_assert(offsetof(Limb, listener) == 0x48, "Limb layout");
+
+static bool limb_answers(uint32_t limb_va, uint32_t method)
+{
+    return (guest_thiscall(method, limb_va, 0, NULL) & 0xFFu) != 0;
+}
+
+/* 0x0012CE60: put a limb over an entity: the old one's reference is given up, the new one's taken, and
+ * what the limb keeps is read off it: the listener, the mass (1 when it does not move by itself), where
+ * it is and how it is turned. The limb's contact wait goes to the entity. */
+static void limb_set_entity(uint32_t limb_va, uint32_t entity)
+{
+    Limb *limb = GUEST(Limb, limb_va);
+    if (entity == limb->entity)
+        return;
+    if (limb->entity)
+        simulation_object_release(limb->entity);
+    limb->entity = entity;
+    limb->simulated = entity;
+    if (!entity)
+        return;
+    GUEST(MovingEntity, entity)->shared.uses++;
+    limb->listener = 0;
+    const MovingEntity *own = GUEST(const MovingEntity, limb->entity);
+    if (own->listener_count > 0)
+        limb->listener = GUEST_U32(own->listeners);
+    const bool moved = limb_answers(limb_va, game_body_vtable(limb_va)->is_keyframed)
+                       || limb_answers(limb_va, game_body_vtable(limb_va)->is_fixed);
+    limb->mass = moved ? *GUEST(const float, GAME_FLOAT_1_VA) : motion_mass(entity_motion(limb->entity));
+    GUEST(MovingEntity, limb->entity)->contact_wait = limb->contact_wait;
+    memcpy(limb->position, entity_motion(limb->entity)->centre, sizeof limb->position);
+    memcpy(limb->orientation, entity_motion(limb->entity)->orientation, sizeof limb->orientation);
+}
+
+/* thiscall (entity); ret 4; two saved registers; no caller reads a result */
+void contact_glue_limb_set_entity(void)
+{
+    const uint32_t entry = g_esp, entity = guest_arg(0);
+    g_esp = entry - 8u;
+    limb_set_entity(g_ecx, entity);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0012C6F0: destroy a limb. The entity leaves the world only when this limb is the one it names as its
+ * body object: many limbs are made for a moment over an entity that has another. */
+static void limb_destroy(uint32_t limb_va)
+{
+    static const uint32_t k_itself = LIMB_ATTRIBUTE_ITSELF, k_no[2] = { 0, 0 };
+    Limb *limb = GUEST(Limb, limb_va);
+    const GameBodyVtable *class_methods = GUEST(const GameBodyVtable, LIMB_VTABLE);
+    limb->vtable = LIMB_VTABLE;
+    if (limb->entity) {
+        if (guest_thiscall(class_methods->attribute, limb_va, 1, &k_itself) == limb_va)
+            guest_thiscall(game_body_vtable(limb_va)->set_in_world, limb_va, 2, k_no);
+        simulation_object_release(limb->entity);
+    }
+    limb->entity = 0;
+    limb->vtable = GAME_BODY_BASE_VTABLE;
+}
+
+/* thiscall; plain ret; one saved register; no caller reads a result */
+void contact_glue_limb_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    limb_destroy(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ------------------------------------------------ what stands in for a thing in the simulation
+ *
+ * A character or a ragdoll has a stand-in object (vtables 0x00235CA8 and 0x002371E0, 0x002376E8,
+ * 0x00237FA8; ragdolls 0x00237368, 0x00237880, 0x00237C18) that hands calls on to its bodies. */
+#define SET_MASS_VA             0x001325B0u      /* thiscall (mass) */
+#define SET_VELOCITY_VA         0x00075880u      /* thiscall (three floats *) */
+#define LIMB_SET_VELOCITY_VA    0x0012CF70u      /* thiscall (three floats *) */
+#define LIMB_SET_SPIN_VA        0x0012D0D0u      /* thiscall (three floats *) */
+#define BODY_SET_OWNER_LAYER_VA 0x001376B0u      /* thiscall (owner, layer name) */
+#define STEP_SECONDS_VA         0x00132140u      /* () -> on the x87 */
+#define SCALE_VECTOR_VA         0x000D4A10u      /* registers: out, vector; (factor) */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x14];
+    uint32_t body;               /* +0x18 */
+    uint32_t second_body;        /* +0x1C  0x00235CA8 and 0x002371E0 only; may be 0 */
+} StandIn;
+_Static_assert(offsetof(StandIn, body) == 0x18, "StandIn layout");
+typedef struct { uint8_t unknown_0x00[0x90]; uint32_t set_velocity; } StandInVtable;    /* +0x90  (three floats *) */
+_Static_assert(offsetof(StandInVtable, set_velocity) == 0x90, "StandInVtable layout");
+
+static bool body_is_made(uint32_t body) { return GUEST(const PlacedBody, body)->simulated != 0; }
+
+/* 0x00124870 (slot +0x24): the character's body gets a mass, once it is made. */
+static void stand_in_set_mass(const StandIn *stand_in, uint32_t mass_bits)
+{
+    if (body_is_made(stand_in->body))
+        guest_thiscall(SET_MASS_VA, stand_in->body, 1, &mass_bits);
+}
+
+/* 0x00125020 (slot +0x90): the same with a velocity. */
+static void stand_in_set_velocity(const StandIn *stand_in, uint32_t velocity)
+{
+    if (body_is_made(stand_in->body))
+        guest_thiscall(SET_VELOCITY_VA, stand_in->body, 1, &velocity);
+}
+
+/* 0x00135A20, 0x00135A40 (slots +0x90, +0x98 of 0x00237FA8): the velocity and the spin of a limb. */
+static void limb_stand_in_set_velocity(const StandIn *stand_in, uint32_t velocity)
+{
+    guest_thiscall(LIMB_SET_VELOCITY_VA, stand_in->body, 1, &velocity);
+}
+
+static void limb_stand_in_set_spin(const StandIn *stand_in, uint32_t spin)
+{
+    guest_thiscall(LIMB_SET_SPIN_VA, stand_in->body, 1, &spin);
+}
+
+/* All four: thiscall, one argument, handed on by a tail jump whose target pops it: ret 4; no result. */
+void contact_glue_stand_in_set_mass(void)          { stand_in_set_mass(GUEST(const StandIn, g_ecx), guest_arg(0)); guest_return(4); }
+void contact_glue_stand_in_set_velocity(void)      { stand_in_set_velocity(GUEST(const StandIn, g_ecx), guest_arg(0)); guest_return(4); }
+void contact_glue_limb_stand_in_set_velocity(void) { limb_stand_in_set_velocity(GUEST(const StandIn, g_ecx), guest_arg(0)); guest_return(4); }
+void contact_glue_limb_stand_in_set_spin(void)     { limb_stand_in_set_spin(GUEST(const StandIn, g_ecx), guest_arg(0)); guest_return(4); }
+
+/* 0x00124A70, 0x00124AA0, 0x00124B30 (slots +0x34, +0x1C, +0x20): the filter group, an attribute, the
+ * attribute 2: for both bodies, the first one once it is made. */
+static void stand_in_set_filter_group(const StandIn *stand_in, uint32_t group)
+{
+    const uint32_t body = stand_in->body;
+    if (body_is_made(body))
+        guest_thiscall(game_body_vtable(body)->set_filter_group, body, 1, &group);
+    const uint32_t second = stand_in->second_body;
+    if (second)
+        guest_thiscall(game_body_vtable(second)->set_filter_group, second, 1, &group);
+}
+
+static void stand_in_set_attribute(const StandIn *stand_in, uint32_t value, uint32_t key)
+{
+    const uint32_t body = stand_in->body, args[2] = { value, key };
+    if (body_is_made(body))
+        guest_thiscall(game_body_vtable(body)->set_attribute, body, 2, args);
+    const uint32_t second = stand_in->second_body;
+    if (second)
+        guest_thiscall(game_body_vtable(second)->set_attribute, second, 2, args);
+}
+
+static void stand_in_set_attribute_2(const StandIn *stand_in, uint32_t value)
+{
+    const uint32_t body = stand_in->body;
+    if (body_is_made(body))
+        guest_thiscall(game_body_vtable(body)->set_attribute_2, body, 1, &value);
+    const uint32_t second = stand_in->second_body;
+    if (second)
+        guest_thiscall(game_body_vtable(second)->set_attribute_2, second, 1, &value);
+}
+
+/* thiscall (one argument); ret 4; two saved registers; no result */
+void contact_glue_stand_in_set_filter_group(void)
+{
+    const uint32_t entry = g_esp, group = guest_arg(0);
+    g_esp = entry - 8u;
+    stand_in_set_filter_group(GUEST(const StandIn, g_ecx), group);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* thiscall (value, key); ret 8; three saved registers; no result */
+void contact_glue_stand_in_set_attribute(void)
+{
+    const uint32_t entry = g_esp, value = guest_arg(0), key = guest_arg(1);
+    g_esp = entry - 0x0Cu;
+    stand_in_set_attribute(GUEST(const StandIn, g_ecx), value, key);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* as the first */
+void contact_glue_stand_in_set_attribute_2(void)
+{
+    const uint32_t entry = g_esp, value = guest_arg(0);
+    g_esp = entry - 8u;
+    stand_in_set_attribute_2(GUEST(const StandIn, g_ecx), value);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0012B690 (slot +0x18 of 0x002376E8): hand the owner and the layer on to the plain routine. */
+static void proxy_set_owner_layer(uint32_t proxy, uint32_t owner, uint32_t layer)
+{
+    const uint32_t args[2] = { owner, layer };
+    guest_thiscall(BODY_SET_OWNER_LAYER_VA, proxy, 2, args);
+}
+
+/* a tail jump whose target pops both arguments: ret 8 */
+void contact_glue_proxy_set_owner_layer(void)
+{
+    proxy_set_owner_layer(g_ecx, guest_arg(0), guest_arg(1));
+    guest_return(8);
+}
+
+/* 0x0012B3D0 (slot +0x48 of 0x002376E8): bring the character to a place: at once, or with the speed that
+ * takes it there in one step:  v = (place - position) * (1 / step). */
+typedef struct { uint32_t velocity[3], position[3]; } ProxyMoveFrame;          /* floats, as bits */
+_Static_assert(offsetof(ProxyMoveFrame, position) == 0x0C, "ProxyMoveFrame layout");
+
+/* `factor`: where the original keeps the factor */
+static void proxy_move_to(uint32_t proxy_va, uint32_t place, bool at_once, uint32_t frame_va, float *factor)
+{
+    const uint32_t body = GUEST(const StandIn, proxy_va)->body;
+    if (at_once) {
+        guest_thiscall(game_body_vtable(body)->set_position, body, 1, &place);
+        return;
+    }
+    const uint32_t velocity = frame_va + (uint32_t)offsetof(ProxyMoveFrame, velocity);
+    const uint32_t position = frame_va + (uint32_t)offsetof(ProxyMoveFrame, position);
+    uint32_t bits;
+    memcpy(GUEST(ProxyMoveFrame, frame_va)->velocity, GUEST(const uint32_t, place), 3 * sizeof(uint32_t));
+    guest_thiscall(game_body_vtable(body)->get_position, body, 1, &position);
+    guest_call(SWEEP_SUBTRACT_VA, velocity, velocity, 1, &position);
+    guest_call(STEP_SECONDS_VA, velocity, velocity, 0, NULL);
+    *factor = (float)x87_div(*GUEST(const float, GAME_FLOAT_1_VA), guest_pop_st0());
+    memcpy(&bits, factor, sizeof bits);
+    guest_call(SCALE_VECTOR_VA, velocity, velocity, 1, &bits);
+    guest_thiscall(GUEST(const StandInVtable, GUEST_U32(proxy_va))->set_velocity, proxy_va, 1, &velocity);
+}
+
+/* thiscall (three floats *, a dword whose low byte counts); ret 8; no result. The frame is the two vectors
+ * and a saved register; the factor is kept in the second argument's slot. */
+void contact_glue_proxy_move_to(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(ProxyMoveFrame);
+    const uint32_t place = guest_arg(0);
+    const bool at_once = (guest_arg(1) & 0xFFu) != 0;
+    g_esp = frame - 4u;
+    proxy_move_to(g_ecx, place, at_once, frame, GUEST(float, entry + 8u));
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* A ragdoll is one body while it stands and a list of limbs once it has fallen apart. */
+typedef struct {
+    uint8_t  unknown_0x00[0x58];
+    uint32_t whole;              /* +0x58  0: use the limbs */
+    uint8_t  unknown_0x5C[0x2C];
+    uint32_t limbs;              /* +0x88  pointers */
+    uint32_t limb_count;         /* +0x8C */
+} RagdollBodies;
+_Static_assert(offsetof(RagdollBodies, whole) == 0x58, "RagdollBodies layout");
+_Static_assert(offsetof(RagdollBodies, limb_count) == 0x8C, "RagdollBodies layout");
+#define ATTRIBUTE_OWNER 1u
+
+/* 0x0012E960 (slot +0x18 of the ragdolls): the owner and the collision layer, for the body or each limb.
+ * The body is found again between the two calls. */
+static void body_at_set_owner_layer(uint32_t place, uint32_t owner, uint32_t layer)
+{
+    const uint32_t args[2] = { owner, ATTRIBUTE_OWNER };
+    guest_thiscall(game_body_vtable(GUEST_U32(place))->set_attribute, GUEST_U32(place), 2, args);
+    guest_thiscall(game_body_vtable(GUEST_U32(place))->set_layer, GUEST_U32(place), 1, &layer);
+}
+
+static uint32_t ragdoll_limbs_end(const RagdollBodies *bodies) { return bodies->limbs + bodies->limb_count * (uint32_t)sizeof(uint32_t); }
+
+static void ragdoll_set_owner_layer(uint32_t ragdoll_va, uint32_t owner, uint32_t layer)
+{
+    const RagdollBodies *bodies = GUEST(const RagdollBodies, ragdoll_va);
+    if (bodies->whole) {
+        body_at_set_owner_layer(ragdoll_va + (uint32_t)offsetof(RagdollBodies, whole), owner, layer);
+        return;
+    }
+    for (uint32_t limb = bodies->limbs; limb != ragdoll_limbs_end(bodies); limb += (uint32_t)sizeof(uint32_t))
+        body_at_set_owner_layer(limb, owner, layer);
+}
+
+/* thiscall (owner, layer name); ret 8; no result; one saved register, or four in the loop over the limbs */
+void contact_glue_ragdoll_set_owner_layer(void)
+{
+    const uint32_t entry = g_esp, owner = guest_arg(0), layer = guest_arg(1);
+    g_esp = entry - 0x10u;
+    ragdoll_set_owner_layer(g_ecx, owner, layer);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x0012EE70 (slot +0x44 of the ragdolls): is it in the world? Its body, or its first limb, says. */
+static uint32_t ragdoll_is_in_world(const RagdollBodies *bodies)
+{
+    const uint32_t body = bodies->whole ? bodies->whole : GUEST_U32(bodies->limbs);
+    return guest_thiscall(game_body_vtable(body)->is_in_world, body, 0, NULL);
+}
+
+/* thiscall; a tail jump with a plain ret; eax is the method's: al the answer, above it what the method
+ * left (0x0012AED0 of the entity bodies and the limbs loads eax itself). Nothing is written. */
+void contact_glue_ragdoll_is_in_world(void)
+{
+    g_eax = ragdoll_is_in_world(GUEST(const RagdollBodies, g_ecx));
+    guest_return(0);
+}
+
+/* ------------------------------------------------ this step's contacts: one contact, and the list's end */
+
+/* 0x00134920: fill in a contact from the two sides and the point of the simulation: where, the normal, the
+ * gap, both game objects (each known by its outermost side), the shapes' user data and the speed. */
+#define SIDE_OBJECT_VA 0x00133E80u               /* thiscall () -> game object */
+typedef struct {
+    uint32_t shape;              /* +0x00 */
+    uint16_t shape_key;          /* +0x04 */
+    uint8_t  unknown_0x06[6];
+    uint32_t parent;             /* +0x0C  the side this one is part of, or 0 */
+} NestedSide;
+_Static_assert(offsetof(NestedSide, parent) == 0x0C, "NestedSide layout");
+typedef struct { uint32_t position[3], gap, normal[4]; } SimulationContactPoint;       /* floats, as bits */
+_Static_assert(offsetof(SimulationContactPoint, normal) == 0x10, "SimulationContactPoint layout");
+
+static uint32_t outermost_side(uint32_t side)
+{
+    while (GUEST(const NestedSide, side)->parent)
+        side = GUEST(const NestedSide, side)->parent;
+    return side;
+}
+
+static uint32_t side_user_data(uint32_t side)
+{
+    return GUEST(const ShapeWithData, GUEST(const NestedSide, side)->shape)->user_data;
+}
+
+static void contact_event_fill(uint32_t event_va, uint32_t first, uint32_t second, uint32_t point_va)
+{
+    ContactEvent *event = GUEST(ContactEvent, event_va);
+    ContactPlace *place = GUEST(ContactPlace, event_va);
+    const SimulationContactPoint *point = GUEST(const SimulationContactPoint, point_va);
+    event->body[0] = guest_thiscall(SIDE_OBJECT_VA, outermost_side(first), 0, NULL);
+    event->body[1] = guest_thiscall(SIDE_OBJECT_VA, outermost_side(second), 0, NULL);
+    memcpy(place->normal, point->normal, sizeof place->normal);
+    memcpy(place->position, point->position, sizeof place->position);
+    memcpy(&place->gap, &point->gap, sizeof place->gap);
+    event->unknown_0x24 = GUEST(const NestedSide, second)->shape_key;
+    event->unknown_0x28[0] = side_user_data(first);
+    event->unknown_0x28[1] = side_user_data(second);
+    const uint32_t args[4] = { outermost_side(first), outermost_side(second), point_va,
+                               point_va + (uint32_t)offsetof(SimulationContactPoint, normal) };
+    guest_thiscall(RELATIVE_SPEED_VA, event_va, 4, args);
+}
+
+/* thiscall (side, side, point); ret 0xC; eax = the contact; four saved registers */
+void contact_glue_contact_event_fill(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const uint32_t first = guest_arg(0), second = guest_arg(1), point = guest_arg(2);
+    g_esp = entry - 0x10u;
+    contact_event_fill(self, first, second, point);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0x0C);
+}
+
+int contact_writes_contact_event_fill(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(ContactEvent));
+}
+
+/* 0x001346F0: destroy the list of this step's contacts: empty its four arrays, kept in place, then the
+ * base class (0x00133E00, not readable yet). */
+#define CONTACT_LIST_VTABLE         0x00237D4Cu
+#define CONTACT_LIST_VTABLE_0x04    0x00237D3Cu
+#define CONTACT_LIST_VTABLE_0x08    0x00237D0Cu
+#define INLINE_DWORDS_ERASE_VA      0x00133F50u  /* thiscall (first, last) */
+#define INLINE_CONTACTS_ERASE_VA    0x00133FB0u  /* thiscall (first, last) */
+#define CONTACT_LIST_BASE_DESTROY_VA 0x00133E00u /* thiscall () */
+typedef struct { int32_t count; uint32_t item[1]; } InlineArray;                       /* +0x04 */
+typedef struct {
+    uint32_t     vtable, vtable_0x04, vtable_0x08;
+    uint8_t      unknown_0x0C[8];
+    int32_t      contact_count;                  /* +0x0014 */
+    ContactEvent contact[LISTENER_CONTACTS];     /* +0x0018 */
+    int32_t      later_count;                    /* +0x3818 */
+    int32_t      later[50];
+    int32_t      count_0x38E4;                   /* +0x38E4 */
+    uint32_t     item_0x38E8[100];
+    int32_t      count_0x3A78;                   /* +0x3A78 */
+} ContactListParts;
+_Static_assert(offsetof(ContactListParts, later_count) == 0x3818, "ContactListParts layout");
+_Static_assert(offsetof(ContactListParts, count_0x38E4) == 0x38E4, "ContactListParts layout");
+_Static_assert(offsetof(ContactListParts, count_0x3A78) == 0x3A78, "ContactListParts layout");
+
+static void inline_array_empty(uint32_t array_va, uint32_t item_bytes, uint32_t erase_va)
+{
+    const uint32_t first = array_va + (uint32_t)offsetof(InlineArray, item);
+    const uint32_t all[2] = { first, first + (uint32_t)GUEST(const InlineArray, array_va)->count * item_bytes };
+    guest_thiscall(erase_va, array_va, 2, all);
+}
+
+static void contact_list_empty(uint32_t list_va)
+{
+    const uint32_t dword = (uint32_t)sizeof(uint32_t);
+    ContactListParts *list = GUEST(ContactListParts, list_va);
+    list->vtable = CONTACT_LIST_VTABLE;
+    list->vtable_0x04 = CONTACT_LIST_VTABLE_0x04;
+    list->vtable_0x08 = CONTACT_LIST_VTABLE_0x08;
+    inline_array_empty(list_va + (uint32_t)offsetof(ContactListParts, count_0x3A78), dword, INLINE_DWORDS_ERASE_VA);
+    inline_array_empty(list_va + (uint32_t)offsetof(ContactListParts, count_0x38E4), dword, INLINE_DWORDS_ERASE_VA);
+    inline_array_empty(list_va + (uint32_t)offsetof(ContactListParts, later_count), dword, INLINE_DWORDS_ERASE_VA);
+    inline_array_empty(list_va + (uint32_t)offsetof(ContactListParts, contact_count), (uint32_t)sizeof(ContactEvent),
+                       INLINE_CONTACTS_ERASE_VA);
+}
+
+static void contact_list_destroy_base(uint32_t list_va) { guest_thiscall(CONTACT_LIST_BASE_DESTROY_VA, list_va, 0, NULL); }
+
+/* thiscall; two saved registers, gone again when the base's destructor is jumped to; neither caller reads
+ * a result */
+void contact_glue_contact_list_destroy(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 8u;
+    contact_list_empty(self);
+    g_esp = entry;
+    contact_list_destroy_base(self);
+    guest_return(0);
+}
+
+/* ------------------------------------------------ the end of the level's physics
+ *
+ * 0x0005D3F0 takes the level's objects down; these three of its steps are the physics. */
+#define RAGDOLL_KEEPER_VA       0x00286880u      /* -> RagdollKeeper (memory.c) */
+#define SIMULATION_CLOSE_VA     0x0025A828u      /* holds a routine's address: () */
+typedef struct { uint8_t unknown_0x00[0x24]; uint32_t delete_self; } RagdollKeeperVtable;       /* +0x24  (1: free it) */
+_Static_assert(offsetof(RagdollKeeperVtable, delete_self) == 0x24, "RagdollKeeperVtable layout");
+
+/* 0x00132180: the keeper of the ragdolls */
+static void ragdoll_keeper_delete(void)
+{
+    static const uint32_t k_free_it = 1;
+    const uint32_t keeper = GUEST_U32(RAGDOLL_KEEPER_VA);
+    if (keeper)
+        guest_thiscall(GUEST(const RagdollKeeperVtable, GUEST_U32(keeper))->delete_self, keeper, 1, &k_free_it);
+    *GUEST(uint32_t, RAGDOLL_KEEPER_VA) = 0;
+}
+
+/* no arguments; plain ret; the caller reads no result */
+void contact_glue_ragdoll_keeper_delete(void)
+{
+    ragdoll_keeper_delete();
+    guest_return(0);
+}
+
+/* 0x00133E50: the list of contacts, counted by its part at +0x08. There is no test for a missing one. */
+#define CONTACT_LIST_COUNTED_PART 8u
+static void contact_list_release(void)
+{
+    simulation_object_release(GUEST_U32(CONTACT_LIST_VA) + CONTACT_LIST_COUNTED_PART);
+    *GUEST(uint32_t, CONTACT_LIST_VA) = 0;
+}
+
+/* as above */
+void contact_glue_contact_list_release(void)
+{
+    contact_list_release();
+    guest_return(0);
+}
+
+/* 0x00131AE0: destroy the object behind 0x00286884, which steps the simulation: its layer table and the
+ * things it shares go first, then its memory, and the simulation's library is closed. */
+typedef struct {
+    uint32_t world;              /* +0x00  shared; may be 0 */
+    uint32_t shared_0x04;        /* +0x04  shared */
+    uint32_t owned_0x08;         /* +0x08  this object's own; may be 0 */
+    uint32_t layers;             /* +0x0C  shared; may be 0 */
+    float    step_seconds;       /* +0x10 */
+    uint8_t  unknown_0x14;
+    uint8_t  owns_memory;        /* +0x15 */
+    uint8_t  unknown_0x16[2];
+    uint32_t memory;             /* +0x18 */
+} SimulationOwner;
+_Static_assert(offsetof(SimulationOwner, owns_memory) == 0x15, "SimulationOwner layout");
+_Static_assert(offsetof(SimulationOwner, memory) == 0x18, "SimulationOwner layout");
+
+static void simulation_owner_empty(const SimulationOwner *owner)
+{
+    static const uint32_t k_free_it = 1;
+    if (owner->owned_0x08)
+        guest_thiscall(GUEST(const SharedPhysicsObjectVtable, GUEST_U32(owner->owned_0x08))->delete_self,
+                       owner->owned_0x08, 1, &k_free_it);
+    simulation_object_release(owner->shared_0x04);
+    if (owner->layers)
+        simulation_object_release(owner->layers);
+    if (owner->world)
+        simulation_object_release(owner->world);
+    if (owner->owns_memory)
+        game_free(owner->memory);
+}
+
+static void simulation_close(void) { guest_thiscall(GUEST_U32(SIMULATION_CLOSE_VA), 0, 0, NULL); }
+
+/* thiscall; one saved register, gone again at the last call, a tail jump with a plain ret; the caller reads
+ * no result */
+void contact_glue_simulation_owner_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    simulation_owner_empty(GUEST(const SimulationOwner, g_ecx));
+    g_esp = entry;
+    simulation_close();
+    guest_return(0);
+}
+
+/* 0x00131B50: give the scripts their "Ragdoll" table (SetPoolSizes, SetGenericPoolSizes). */
+#define RAGDOLL_TABLE_NAME_VA 0x00237ACCu        /* "Ragdoll" */
+#define RAGDOLL_TABLE_OPEN_VA 0x00125A60u        /* registers: script state, name */
+
+static void ragdoll_table_open(uint32_t script)
+{
+    guest_call(RAGDOLL_TABLE_OPEN_VA, script, RAGDOLL_TABLE_NAME_VA, 0, NULL);
+}
+
+/* the script state in ecx; a tail jump with a plain ret; the caller reads no result */
+void contact_glue_ragdoll_table_open(void)
+{
+    ragdoll_table_open(g_ecx);
+    guest_return(0);
+}
+
+
+/* The simulated world's groups of bodies. A group is asleep or awake and has a place in one of two lists; the
+ * bodies that never move are all in one more, which has no place. */
+#define WORLD_WAKE_ISLAND_VA       0x000BC2F0u    /* thiscall (island) */
+#define WORLD_NOTE_JOIN_VA         0x000BC730u    /* thiscall (body, body): their groups are to be made one */
+#define WORLD_DROP_OBJECT_VA       0x000BB970u    /* thiscall (object) */
+#define ISLAND_BODY_REMOVE_VA      0x000C3A30u    /* thiscall (body) */
+#define ISLAND_CONSTRAINT_ADD_VA   0x000C46A0u    /* thiscall (constraint) */
+#define ISLAND_ACTION_ADD_VA       0x000C4710u    /* thiscall (action) */
+#define ENTITY_LISTS_CLOSE_UP_VA   0x000BBC50u    /* thiscall () */
+#define TELL_CONSTRAINT_ADDED_VA   0x000C5A50u    /* cdecl (world, constraint) */
+#define TELL_CONSTRAINT_REMOVED_VA 0x000C5AC0u    /* cdecl (world, constraint) */
+#define TELL_ACTION_ADDED_VA       0x000C57B0u    /* cdecl (world, action) */
+#define WORD_LIST_DOUBLE_VA        0x000B9FA0u    /* cdecl (list, element size): room for twice as many */
+enum { ISLAND_WITHOUT_PLACE = -1 };
+typedef struct {
+    uint8_t  unknown_0x00[0x24];
+    int32_t  place;              /* +0x24  in the world's list; -1: the group of what never moves */
+    uint8_t  unknown_0x28;
+    uint8_t  awake;              /* +0x29 */
+} IslandStanding;
+typedef struct {
+    uint8_t        unknown_0x000[8];
+    SimulationList awake;        /* +0x008  SimulationIsland *[] */
+    SimulationList asleep;       /* +0x014 */
+    uint8_t        unknown_0x020[0x0C];
+    uint32_t       fixed_island; /* +0x02C */
+    uint8_t        unknown_0x030[0xCC];
+    SimulationList leaving;      /* +0x0FC  constraints to take out when the world is open again */
+    uint8_t        unknown_0x108[0x0C];
+    SimulationList entities;     /* +0x114  whose lists of listeners have holes to close */
+    uint8_t        unknown_0x120[0x0C];
+    uint8_t        closed;       /* +0x12C  1: in the middle of a step */
+} IslandWorld;
+typedef struct { uint8_t unknown_0x00[8]; uint32_t world; } BodyOfWorld;                /* +0x08 */
+_Static_assert(offsetof(IslandStanding, awake) == 0x29, "IslandStanding layout");
+_Static_assert(offsetof(IslandWorld, fixed_island) == 0x2C, "IslandWorld layout");
+_Static_assert(offsetof(IslandWorld, leaving) == 0xFC, "IslandWorld layout");
+_Static_assert(offsetof(IslandWorld, entities) == 0x114, "IslandWorld layout");
+_Static_assert(offsetof(IslandWorld, closed) == 0x12C, "IslandWorld layout");
+
+static uint32_t body_island(uint32_t body) { return GUEST(const SimulationBody, body)->island; }
+
+static bool island_has_place(uint32_t island)
+{
+    return GUEST(const IslandStanding, island)->place != ISLAND_WITHOUT_PLACE;
+}
+
+static void island_wake_if_asleep(uint32_t world, uint32_t island)
+{
+    if (!GUEST(const IslandStanding, island)->awake)
+        guest_thiscall(WORLD_WAKE_ISLAND_VA, world, 1, &island);
+}
+
+static void shared_object_let_go(uint32_t object)
+{
+    static const uint32_t k_free_it = 1;
+    SharedPhysicsObject *shared = GUEST(SharedPhysicsObject, object);
+    if (--shared->uses == 0)
+        guest_thiscall(GUEST(const SharedPhysicsObjectVtable, shared->vtable)->delete_self, object, 1, &k_free_it);
+}
+
+/* 0x000BAF70: a body is made to move again: the world forgets it as one of its noted objects, and its group,
+ * if asleep, wakes. Nothing for a body in no world. */
+static void body_activate(uint32_t body)
+{
+    const uint32_t world = GUEST(const BodyOfWorld, body)->world;
+    if (!world)
+        return;
+    guest_thiscall(WORLD_DROP_OBJECT_VA, world, 1, &body);
+    const uint32_t island = body_island(body);
+    if (!GUEST(const IslandStanding, island)->awake && island_has_place(island))
+        guest_thiscall(WORLD_WAKE_ISLAND_VA, GUEST(const BodyOfWorld, body)->world, 1, &island);
+}
+
+/* thiscall; plain ret; one saved register; no caller reads a result. Listeners hear of the group that wakes:
+ * contact_writes_decline. */
+void contact_glue_body_activate(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    body_activate(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x000BC040: a body leaves the world: it is taken out of its group; a group left empty goes too, the last of
+ * its list taking its place. Then the entities noted meanwhile close up their lists and are let go. */
+static void island_list_take_out(SimulationList *list, const IslandStanding *island)
+{
+    uint32_t *islands = GUEST(uint32_t, list->block);
+    islands[island->place] = islands[list->count - 1];
+    const int32_t place = island->place;
+    GUEST(IslandStanding, GUEST(const uint32_t, list->block)[place])->place = place;
+    list->count--;
+}
+
+static void world_entities_close_up(IslandWorld *world)
+{
+    for (int32_t i = 0; i < world->entities.count; i++) {
+        guest_thiscall(ENTITY_LISTS_CLOSE_UP_VA, GUEST(const uint32_t, world->entities.block)[i], 0, NULL);
+        shared_object_let_go(GUEST(const uint32_t, world->entities.block)[i]);
+    }
+    world->entities.count = 0;
+}
+
+static void world_body_take_out(uint32_t world_va, uint32_t body)
+{
+    static const uint32_t k_free_it = 1;
+    IslandWorld *world = GUEST(IslandWorld, world_va);
+    const uint32_t island = body_island(body);
+    GUEST(BodyOfWorld, body)->world = 0;
+    guest_thiscall(ISLAND_BODY_REMOVE_VA, island, 1, &body);
+    if (island_has_place(island) && GUEST(const SimulationIsland, island)->bodies.count == 0) {
+        const IslandStanding *standing = GUEST(const IslandStanding, island);
+        island_list_take_out(standing->awake ? &world->awake : &world->asleep, standing);
+        guest_thiscall(GUEST(const SimulationIslandVtable, GUEST_U32(island))->delete_self, island, 1, &k_free_it);
+    }
+    world_entities_close_up(world);
+}
+
+/* thiscall (body); ret 4; two saved registers; neither caller reads a result. The group and the entities are
+ * freed through their classes: contact_writes_decline. */
+void contact_glue_world_body_take_out(void)
+{
+    const uint32_t entry = g_esp, body = guest_arg(0);
+    g_esp = entry - 8u;
+    world_body_take_out(g_ecx, body);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000BC110: take a constraint out of the world. In the middle of a step it is only noted, with a reference,
+ * and the answer is 0. */
+static void constraint_note_leaving(uint32_t leaving_va, uint32_t constraint)
+{
+    SimulationList *leaving = GUEST(SimulationList, leaving_va);
+    if (leaving->count == (int32_t)(leaving->capacity & ~LIST_NOT_OWN)) {
+        const uint32_t args[2] = { leaving_va, (uint32_t)sizeof(uint32_t) };
+        guest_call(WORD_LIST_DOUBLE_VA, 0, 0, 2, args);
+    }
+    GUEST(uint32_t, leaving->block)[leaving->count] = constraint;
+    leaving->count++;
+    GUEST(SimulationConstraint, constraint)->uses++;
+}
+
+static bool world_constraint_take_out(uint32_t world_va, uint32_t constraint)
+{
+    IslandWorld *world = GUEST(IslandWorld, world_va);
+    if (world->closed == 1) {
+        constraint_note_leaving(world_va + (uint32_t)offsetof(IslandWorld, leaving), constraint);
+        return false;
+    }
+    const uint32_t *body = GUEST(const SimulationConstraint, constraint)->body;
+    uint32_t island = body_island(body[0]);
+    if (!island_has_place(island))
+        island = body_island(body[1]);
+    const uint32_t told[2] = { world_va, constraint };
+    guest_call(TELL_CONSTRAINT_REMOVED_VA, 0, 0, 2, told);
+    guest_thiscall(GUEST(const SimulationIslandVtable, GUEST_U32(island))->constraint_left, island, 1, &constraint);
+    return true;
+}
+
+/* thiscall (answer *, constraint); ret 8; up to two saved registers; eax = where the answer went. The world's
+ * listeners are of many classes: contact_writes_decline. */
+void contact_glue_world_constraint_take_out(void)
+{
+    const uint32_t entry = g_esp, answer = guest_arg(0), constraint = guest_arg(1);
+    g_esp = entry - 8u;
+    *GUEST(uint8_t, answer) = world_constraint_take_out(g_ecx, constraint);
+    g_esp = entry;
+    g_eax = answer;
+    guest_return(8);
+}
+
+/* 0x000BC780: put a constraint in the world: in the group of its first body, or of the second when the first
+ * never moves; two groups that move are to become one. The group wakes. */
+static void world_constraint_add(uint32_t world, uint32_t constraint)
+{
+    const uint32_t *body = GUEST(const SimulationConstraint, constraint)->body;
+    const uint32_t first = body_island(body[0]), second = body_island(body[1]);
+    const uint32_t fixed = GUEST(const IslandWorld, world)->fixed_island;
+    const uint32_t island = first == fixed ? second : first;
+    if (first != fixed && second != fixed && first != second)
+        guest_thiscall(WORLD_NOTE_JOIN_VA, world, 2, body);
+    guest_thiscall(ISLAND_CONSTRAINT_ADD_VA, island, 1, &constraint);
+    island_wake_if_asleep(world, island);
+    const uint32_t told[2] = { world, constraint };
+    guest_call(TELL_CONSTRAINT_ADDED_VA, 0, 0, 2, told);
+}
+
+/* thiscall (constraint); ret 4; four saved registers; eax = the constraint. contact_writes_decline, as above. */
+void contact_glue_world_constraint_add(void)
+{
+    const uint32_t entry = g_esp, constraint = guest_arg(0);
+    g_esp = entry - 0x10u;
+    world_constraint_add(g_ecx, constraint);
+    g_esp = entry;
+    g_eax = constraint;
+    guest_return(4);
+}
+
+/* 0x000BD600: put an action (something that acts on bodies at every step) in the world, with a reference: in
+ * the group of the first of its bodies that moves, which wakes; the groups of the others are to join it. */
+#define WORLD_ACTION_HANDLER_VA 0x001AB3B8u
+enum { WORLD_ACTION_ROOM = 4 };
+typedef struct { SimulationList bodies; uint32_t room[WORLD_ACTION_ROOM]; } WorldActionBodies;          /* +0x0C */
+typedef struct { uint32_t vtable; uint16_t bytes, uses; uint32_t unknown_0x08, world; } WorldAction;    /* +0x0C */
+_Static_assert(sizeof(WorldActionBodies) == 0x1C, "WorldActionBodies layout");
+_Static_assert(offsetof(WorldAction, world) == 0x0C, "WorldAction layout");
+
+/* `first`: the body whose group has the action, 0 when none has it yet. Returns it. */
+static uint32_t world_action_take_body(uint32_t world, uint32_t action, uint32_t first, uint32_t body)
+{
+    const uint32_t island = body_island(body);
+    if (!island_has_place(island))
+        return first;
+    if (!first) {
+        guest_thiscall(ISLAND_ACTION_ADD_VA, island, 1, &action);
+        island_wake_if_asleep(world, island);
+        return body;
+    }
+    if (body_island(first) != island) {
+        const uint32_t pair[2] = { first, body };
+        guest_thiscall(WORLD_NOTE_JOIN_VA, world, 2, pair);
+    }
+    return first;
+}
+
+static void world_action_bodies_free(const SimulationList *bodies)
+{
+    if (bodies->capacity & LIST_NOT_OWN)
+        return;
+    const uint32_t args[3] = { bodies->block, bodies->capacity * (uint32_t)sizeof(uint32_t), ACTION_BODIES_TAG };
+    const uint32_t manager = GUEST_U32(PHYSICS_MEMORY_VA);
+    guest_thiscall(GUEST(const PhysicsMemoryVtable, GUEST_U32(manager))->release, manager, 3, args);
+}
+
+/* `work_va`: room for the list of bodies. Returns how many bodies it went through. */
+static int32_t world_action_add(uint32_t world, uint32_t action_va, uint32_t work_va)
+{
+    WorldAction *action = GUEST(WorldAction, action_va);
+    SimulationList *bodies = &GUEST(WorldActionBodies, work_va)->bodies;
+    uint32_t first = 0;
+    int32_t i = 0;
+    action->uses++;
+    bodies->block = work_va + (uint32_t)offsetof(WorldActionBodies, room);
+    bodies->count = 0;
+    bodies->capacity = LIST_NOT_OWN | WORLD_ACTION_ROOM;
+    guest_thiscall(GUEST(const JoiningActionVtable, action->vtable)->get_bodies, action_va, 1, &work_va);
+    action->world = world;
+    for (; i < bodies->count; i++)
+        first = world_action_take_body(world, action_va, first, GUEST(const uint32_t, bodies->block)[i]);
+    const uint32_t told[2] = { world, action_va };
+    guest_call(TELL_ACTION_ADDED_VA, 0, 0, 2, told);
+    world_action_bodies_free(bodies);
+    return i;
+}
+
+/* thiscall (action); ret 4; eax = the action. The frame: an exception record, linked into the thread's chain
+ * meanwhile, the list of bodies with room for four, up to four saved registers. The argument's slot is the
+ * original's counter. contact_writes_decline: listeners again. */
+void contact_glue_world_action_add(void)
+{
+    const uint32_t entry = g_esp, action = guest_arg(0), chain = GUEST_U32(g_fs_base), counter_va = entry + 4u;
+    GUEST_U32(entry - 0x04u) = 0;
+    GUEST_U32(entry - 0x08u) = WORLD_ACTION_HANDLER_VA;
+    GUEST_U32(entry - 0x0Cu) = chain;
+    GUEST_U32(g_fs_base) = entry - 0x0Cu;
+    g_esp = entry - 0x38u;
+    GUEST_U32(counter_va) = (uint32_t)world_action_add(g_ecx, action, entry - 0x28u);
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    g_eax = action;
+    guest_return(4);
+}
+
+/* 0x000C6C90 (from 0x000C6D40): construct the contact between two bodies: the constraint inside it (+0x10)
+ * starts empty and takes the two bodies. */
+#define BODY_CONTACT_VTABLE       0x002320E0u
+#define BODY_CONTACT_HANDLER_VA   0x001ABA03u
+#define CONTACT_CONSTRAINT_NEW_VA 0x000C7BE0u     /* thiscall () */
+#define CONSTRAINT_FIRST_BODY_VA  0x000C7DE0u     /* thiscall (body) */
+#define CONSTRAINT_SECOND_BODY_VA 0x000C7E30u     /* thiscall (body) */
+#define BODY_CONTACT_CONSTRAINT   0x10u           /* BodyContact: the ContactConstraint inside */
+
+static void body_contact_construct(uint32_t self, uint32_t world, const uint32_t *bodies, uint32_t frame_state_va)
+{
+    BodyContact *contact = GUEST(BodyContact, self);
+    const uint32_t constraint = self + BODY_CONTACT_CONSTRAINT;
+    GUEST_U32(self) = BODY_CONTACT_VTABLE;
+    guest_thiscall(CONTACT_CONSTRAINT_NEW_VA, constraint, 0, NULL);
+    GUEST_U32(frame_state_va) = 1;                /* from here on an exception destroys the constraint too */
+    contact->world = world;
+    guest_thiscall(CONSTRAINT_FIRST_BODY_VA, constraint, 1, &bodies[0]);
+    guest_thiscall(CONSTRAINT_SECOND_BODY_VA, constraint, 1, &bodies[1]);
+    contact->steps_to_telling = 1;
+}
+
+/* thiscall (world, body, body); ret 0xC; eax = the object. The frame: an exception record, the object, two
+ * saved registers. The bodies' lists of constraints grow: contact_writes_decline. */
+void contact_glue_body_contact_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, world = guest_arg(0), chain = GUEST_U32(g_fs_base);
+    const uint32_t bodies[2] = { guest_arg(1), guest_arg(2) };
+    GUEST_U32(entry - 0x04u) = 0;
+    GUEST_U32(entry - 0x08u) = BODY_CONTACT_HANDLER_VA;
+    GUEST_U32(entry - 0x0Cu) = chain;
+    GUEST_U32(entry - 0x10u) = self;
+    GUEST_U32(g_fs_base) = entry - 0x0Cu;
+    g_esp = entry - 0x18u;
+    body_contact_construct(self, world, bodies, entry - 4u);
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    g_eax = self;
+    guest_return(12);
+}
+
+/* 0x000C6DB0 (through a table of functions): are two things left alone by each other: 1 when either of their
+ * bodies never moves or is moved by hand (its motion says 6). */
+enum { MOTION_KIND_BY_HAND = 6 };
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t get_kind; } KindMotionVtable;                      /* +0x18 */
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t motion; uint8_t fixed; } KindMotionBody;           /* +0x3C */
+_Static_assert(offsetof(KindMotionVtable, get_kind) == 0x18, "KindMotionVtable layout");
+_Static_assert(offsetof(KindMotionBody, fixed) == 0x40, "KindMotionBody layout");
+
+static bool body_moved_by_hand(const KindMotionBody *body)
+{
+    return guest_thiscall(GUEST(const KindMotionVtable, GUEST_U32(body->motion))->get_kind, body->motion, 0, NULL)
+           == MOTION_KIND_BY_HAND;
+}
+
+static bool things_leave_alone(const LinkedOwner *a, const LinkedOwner *b)
+{
+    const KindMotionBody *first = GUEST(const KindMotionBody, a->body), *second = GUEST(const KindMotionBody, b->body);
+    return first->fixed || second->fixed || body_moved_by_hand(first) || body_moved_by_hand(second);
+}
+
+/* a member function without use of its object (answer *, thing, thing); ret 0xC; one saved register; eax =
+ * where the answer went */
+void contact_glue_things_leave_alone(void)
+{
+    const uint32_t entry = g_esp, answer = guest_arg(0);
+    const LinkedOwner *a = GUEST(const LinkedOwner, guest_arg(1)), *b = GUEST(const LinkedOwner, guest_arg(2));
+    g_esp = entry - 4u;
+    *GUEST(uint8_t, answer) = things_leave_alone(a, b);
+    g_esp = entry;
+    g_eax = answer;
+    guest_return(12);
+}
+
+int contact_writes_things_leave_alone(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(uint8_t));     /* the motions' methods write nothing */
+}
+
+/* 0x000C7D20 (vtable 0x0023290C, the part of a contact constraint at +8 that hears of its bodies): a body goes:
+ * the constraint leaves its group, if it is in one. */
+static void constraint_leave_island(uint32_t constraint, uint32_t constraint_at)
+{
+    const uint32_t island = GUEST(const SimulationConstraint, constraint)->island;
+    if (!island)
+        return;
+    GUEST_U32(constraint_at) = constraint;
+    guest_thiscall(GUEST(const SimulationIslandVtable, GUEST_U32(island))->constraint_left, island, 1, &constraint);
+}
+
+/* thiscall (body, not read); ret 4, or a jump to the group's method, which also takes one argument: the
+ * constraint, put in the slot of the one given. No result. contact_writes_decline. */
+void contact_glue_constraint_leave_island(void)
+{
+    constraint_leave_island(g_ecx - (uint32_t)offsetof(SimulationConstraint, listener), g_esp + 4u);
+    guest_return(4);
+}
+
+/* 0x000C7A60 (from 0x000C6500): the constraint between two touching bodies gets one more point: the solver is
+ * told what it needs (the first two needed as much as they do when they go, 0x000C7870, and 0xB0 plus 0x30
+ * for each point before it), a record is added at the end of one list, and its state goes to the same number
+ * in the other. */
+#define CONTACT_POINT_ADDED      6u               /* two of the bits at +0x50 */
+#define CONTACT_PLACE_TAKE_VA    0x000C7A00u      /* thiscall (point): the first free place now names it */
+typedef struct {
+    uint8_t        unknown_0x00[0x20];
+    SimulationList places;       /* +0x20  uint8_t[] */
+    uint8_t        unknown_0x2C[8];
+    SimulationList kept;         /* +0x34  KeptContactPoint[] */
+    uint8_t        unknown_0x40[0x50];
+    SimulationList points;       /* +0x90  ContactPointState[] */
+} ContactPointLists;
+_Static_assert(offsetof(ContactPointLists, kept) == 0x34, "ContactPointLists layout");
+_Static_assert(offsetof(ContactPointLists, points) == offsetof(ContactConstraint, points), "ContactPointLists layout");
+
+static void contact_list_reserve(uint32_t list_va, int32_t count, uint32_t element_bytes)
+{
+    const SimulationList *list = GUEST(const SimulationList, list_va);
+    const int32_t capacity = (int32_t)(list->capacity & ~LIST_NOT_OWN), twice = (int32_t)((uint32_t)capacity * 2u);
+    if (capacity >= count)
+        return;
+    const uint32_t args[3] = { list_va, (uint32_t)(count < twice ? twice : count), element_bytes };
+    guest_call(PLACE_PAIRS_RESERVE_VA, 0, 0, 3, args);
+}
+
+/* Returns the address of the new state, at `number`. */
+static uint32_t contact_point_state_insert(uint32_t points_va, int32_t number)
+{
+    SimulationList *points = GUEST(SimulationList, points_va);
+    const int32_t last = points->count;
+    contact_list_reserve(points_va, last + 1, (uint32_t)sizeof(ContactPointState));
+    ContactPointState *state = GUEST(ContactPointState, points->block);
+    for (int32_t i = last; i > number; i--)
+        state[i] = state[i - 1];
+    points->count = last + 1;
+    state[number].unknown_0x00[0] = 0;
+    state[number].unknown_0x00[1] = 0;
+    state[number].unknown_0x18 = number > 0 && state[number - 1].unknown_0x18 == 0;
+    return points->block + (uint32_t)number * (uint32_t)sizeof(ContactPointState);
+}
+
+/* `needs_va`: room for what the point needs. Returns the place (the callee's result). */
+static uint32_t contact_point_add(uint32_t contact_va, uint32_t needs_va, uint32_t *kept_at, uint32_t *state_at)
+{
+    ContactConstraint *contact = GUEST(ContactConstraint, contact_va);
+    ContactPointLists *lists = GUEST(ContactPointLists, contact_va);
+    const bool second = contact->point_count == 1;
+    const uint32_t rows = (uint32_t)contact->point_count * 0x30u + 0xB0u;
+    *GUEST(SolverNeeds, needs_va) = second ? (SolverNeeds){ { rows, 0x50, 8, 2 } } : (SolverNeeds){ { rows, 0x30, 4, 1 } };
+    const uint32_t args[2] = { contact_va, needs_va }, island = contact->island;
+    guest_thiscall(GUEST(const SimulationIslandVtable, GUEST_U32(island))->needs_add, island, 2, args);
+    contact->flags |= CONTACT_POINT_ADDED;
+
+    const int32_t number = lists->kept.count;
+    contact_list_reserve(contact_va + (uint32_t)offsetof(ContactPointLists, kept), number + 1, (uint32_t)sizeof(KeptContactPoint));
+    lists->kept.count = number + 1;
+    const uint32_t kept = lists->kept.block + (uint32_t)number * (uint32_t)sizeof(KeptContactPoint);
+    const uint32_t state = contact_point_state_insert(contact_va + (uint32_t)offsetof(ContactPointLists, points), number);
+    *kept_at = kept;
+    *state_at = state;
+    const uint32_t point = (uint32_t)number;
+    return guest_thiscall(CONTACT_PLACE_TAKE_VA, contact_va + (uint32_t)offsetof(ContactPointLists, places), 1, &point);
+}
+
+/* thiscall (KeptContactPoint **, ContactPointState **); ret 8; nine words of its own and four saved registers;
+ * eax = the place. The lists may move to new blocks: contact_writes_decline. */
+void contact_glue_contact_point_add(void)
+{
+    const uint32_t entry = g_esp;
+    uint32_t *kept_at = GUEST(uint32_t, guest_arg(0)), *state_at = GUEST(uint32_t, guest_arg(1));
+    g_esp = entry - 0x34u;
+    const uint32_t place = contact_point_add(g_ecx, entry - 0x10u, kept_at, state_at);
+    g_esp = entry;
+    g_eax = place;
+    guest_return(8);
+}
+
+/* 0x000C4750 (vtable of the part of a group at +0x1C): two things came near each other. While the group goes
+ * through its pairs in order (0x000C3B20 is the other half), the new pair goes in at its place, unless it is
+ * there already. The group of a body from outside wakes and is to join this one, or, if it is not being
+ * stepped now, keeps the pair for later. What works on the pair comes from two tables, by a small number of
+ * each body and by the kinds of the two shapes. */
+#define ISLAND_PAIR_WAIT_VA 0x000C4600u           /* thiscall (LinkedPair *) */
+enum { PAIR_TAKER_ROW = 8, PAIR_AGENT_ROW = 32 };
+typedef struct {
+    uint32_t unknown_0x00[3];
+    uint32_t taker_maker[PAIR_TAKER_ROW * PAIR_TAKER_ROW];                     /* +0x00C  by the bodies' numbers */
+    uint8_t  unknown_0x10C[0x80];
+    uint32_t agent_maker[PAIR_AGENT_ROW * PAIR_AGENT_ROW];                     /* +0x18C  by the shapes' kinds */
+} PairMakers;
+typedef struct { uint8_t unknown_0x00[0x7C]; uint32_t makers_at; } MakingListener;     /* +0x7C  -> PairMakers * */
+typedef struct { uint8_t unknown_0x00[4]; uint32_t make; } TakerMakerVtable;           /* +0x04  (thing, thing, makers) */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t get_kind; } KindShapeVtable;     /* +0x14 */
+typedef struct { uint32_t shape; uint8_t unknown_0x04[0x1C]; uint32_t body; } ShapedThing;                /* +0x20 */
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t world; uint8_t unknown_0x24[0x0C]; uint8_t stepped; } PairIsland;
+typedef struct { uint8_t unknown_0x00[0x48]; int8_t number; } NumberedBody;            /* +0x48 */
+typedef struct { uint8_t unknown_0x00[0x250]; uint32_t filter; } FilteringWorld;       /* +0x250 */
+typedef struct { uint8_t unknown_0x00[4]; uint32_t passes; } PairFilterVtable;         /* +0x04  (answer *, thing, thing) */
+_Static_assert(offsetof(PairMakers, agent_maker) == 0x18C, "PairMakers layout");
+_Static_assert(offsetof(ShapedThing, body) == offsetof(LinkedOwner, body), "ShapedThing layout");
+_Static_assert(offsetof(PairIsland, stepped) == 0x30, "PairIsland layout");
+_Static_assert(offsetof(NumberedBody, number) == 0x48, "NumberedBody layout");
+
+/* moves the pass on to the new pair's place; true when the pair is there already */
+static bool island_pass_seek(IslandPairListener *pass, const SimulationIsland *island, const LinkedPair *pair)
+{
+    while (pass->next < pass->end && pair_comes_before(GUEST(const StepBodyPair, pass->next)->linked, pair)) {
+        *GUEST(StepBodyPair, pass->kept) = *GUEST(const StepBodyPair, pass->next);
+        pass->next += (uint32_t)sizeof(StepBodyPair);
+        pass->kept += (uint32_t)sizeof(StepBodyPair);
+    }
+    return island->pairs.count != 0 && pass->next != pass->end
+           && pair_is(GUEST(const StepBodyPair, pass->next)->linked, pair);
+}
+
+/* Bodies of two groups: true when the other group keeps the pair for later. */
+static bool island_pair_from_outside(uint32_t island_va, const uint32_t *body, uint32_t pair_va)
+{
+    const uint32_t first = body_island(body[0]), second = body_island(body[1]);
+    if (first == second)
+        return false;
+    const uint32_t other = first == island_va ? second : first, world_at = island_va + (uint32_t)offsetof(PairIsland, world);
+    if (island_has_place(other))
+        island_wake_if_asleep(GUEST_U32(world_at), other);
+    if (!GUEST(const PairIsland, other)->stepped) {
+        guest_thiscall(ISLAND_PAIR_WAIT_VA, other, 1, &pair_va);
+        return true;
+    }
+    if (!GUEST(const SimulationBody, body[0])->fixed && !GUEST(const SimulationBody, body[1])->fixed)
+        guest_thiscall(WORLD_NOTE_JOIN_VA, GUEST_U32(world_at), 2, body);
+    return false;
+}
+
+static uint32_t thing_shape_kind(uint32_t thing)
+{
+    const uint32_t shape = GUEST(const ShapedThing, thing)->shape;
+    return guest_thiscall(GUEST(const KindShapeVtable, GUEST_U32(shape))->get_kind, shape, 0, NULL);
+}
+
+/* Returns the taker; `makers_slot`: where the original keeps the tables' address meanwhile. */
+static uint32_t pair_agent_make(uint32_t makers_at_va, const uint32_t *thing, const uint32_t *body, StepBodyPair *entry,
+                                uint32_t *makers_slot)
+{
+    const uint32_t row = (uint32_t)(int32_t)GUEST(const NumberedBody, body[0])->number;
+    const uint32_t column = (uint32_t)(int32_t)GUEST(const NumberedBody, body[1])->number;
+    uint32_t makers_at = GUEST_U32(makers_at_va);
+    const uint32_t maker = GUEST(const PairMakers, GUEST_U32(makers_at))->taker_maker[row * PAIR_TAKER_ROW + column];
+    const uint32_t made_for[3] = { thing[0], thing[1], makers_at };
+    const uint32_t taker = guest_thiscall(GUEST(const TakerMakerVtable, GUEST_U32(maker))->make, maker, 3, made_for);
+    makers_at = GUEST_U32(makers_at_va);
+    const uint32_t makers = GUEST_U32(makers_at);
+    *makers_slot = makers;
+    const uint32_t first = thing_shape_kind(thing[0]), second = thing_shape_kind(thing[1]);
+    const uint32_t args[4] = { thing[0], thing[1], makers_at, taker };
+    entry->agent = guest_call(GUEST(const PairMakers, makers)->agent_maker[first * PAIR_AGENT_ROW + second], 0, 0, 4, args);
+    return taker;
+}
+
+static bool body_does_not_answer(uint32_t body_va)
+{
+    const KindMotionBody *body = GUEST(const KindMotionBody, body_va);
+    return body_moved_by_hand(body) || body->fixed;
+}
+
+/* The pair's last word: 0 when the world's filter lets the two push each other, -1 when it does not or
+ * neither can be pushed. `slot_va`: the second body, then the filter's answer. */
+static uint32_t pair_push_word(uint32_t world_va, const uint32_t *thing, uint32_t slot_va)
+{
+    const uint32_t first = GUEST(const ShapedThing, thing[0])->body, second = GUEST(const ShapedThing, thing[1])->body;
+    GUEST_U32(slot_va) = second;
+    if (body_does_not_answer(first) && body_does_not_answer(second))
+        return UINT32_MAX;
+    const uint32_t filter = GUEST(const FilteringWorld, world_va)->filter, args[3] = { slot_va, thing[0], thing[1] };
+    const uint32_t answer = guest_thiscall(GUEST(const PairFilterVtable, GUEST_U32(filter))->passes, filter, 3, args);
+    return *GUEST(const uint8_t, answer) ? 0u : UINT32_MAX;
+}
+
+static void island_pair_entered(uint32_t listener_va, uint32_t pair_va, uint32_t slot_va)
+{
+    const uint32_t island_va = listener_va - (uint32_t)offsetof(SimulationIsland, pair_listener);
+    const LinkedPair *pair = GUEST(const LinkedPair, pair_va);
+    IslandPairListener *pass = GUEST(IslandPairListener, listener_va);
+    if (island_pass_seek(pass, GUEST(const SimulationIsland, island_va), pair))
+        return;
+    StepBodyPair *entry = GUEST(StepBodyPair, pass->kept);
+    const uint32_t thing[2] = { pair->linked[0] - PAIR_LINK_OFFSET, pair->linked[1] - PAIR_LINK_OFFSET };   /* never 0 here */
+    entry->linked[0] = thing[0] + PAIR_LINK_OFFSET;
+    entry->linked[1] = thing[1] + PAIR_LINK_OFFSET;
+    const uint32_t body[2] = { GUEST(const ShapedThing, thing[0])->body, GUEST(const ShapedThing, thing[1])->body };
+    if (island_pair_from_outside(island_va, body, pair_va))
+        return;
+    const uint32_t makers_at_va = listener_va + (uint32_t)offsetof(MakingListener, makers_at);
+    const uint32_t taker = pair_agent_make(makers_at_va, thing, body, entry, GUEST(uint32_t, slot_va));
+    if (entry->agent && GUEST(const StepAgent, entry->agent)->second) {
+        entry->unknown_0x0C = pair_push_word(GUEST(const PairIsland, island_va)->world, thing, slot_va);
+    } else {
+        entry->agent = 0;
+        guest_thiscall(GUEST(const LeavingTakerVtable, GUEST_U32(taker))->leave, taker, 0, NULL);
+    }
+    pass->kept += (uint32_t)sizeof(StepBodyPair);
+}
+
+/* thiscall (LinkedPair *); ret 4; three words of its own and four saved registers; no result. The argument's
+ * slot is used again (pair_agent_make, pair_push_word). The agents are allocated: contact_writes_decline. */
+void contact_glue_island_pair_entered(void)
+{
+    const uint32_t entry = g_esp, pair = guest_arg(0);
+    g_esp = entry - 0x1Cu;
+    island_pair_entered(g_ecx, pair, entry + 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000BDF70 (from 0x000BE260, two groups become one): put the pairs of one group among those of another, both
+ * in the order of the things' numbers; a pair that both have stays once and the second one's agent goes. The
+ * first list's pairs are first copied to a scratch array. */
+#define PAIR_SCRATCH_CONSTRUCT_VA 0x000BCCE0u     /* thiscall (count) */
+#define PAIR_SCRATCH_DESTROY_VA   0x000BCD70u     /* thiscall () */
+#define PAIRS_MERGE_HANDLER_VA    0x001AB478u
+typedef struct {
+    uint32_t vtable, unknown_0x04;
+    uint32_t cursor;             /* +0x08  the next free byte */
+    int32_t  left;               /* +0x0C */
+    uint32_t chunk;              /* +0x10 */
+    uint32_t start;              /* +0x14 */
+} PairScratchManager;
+typedef struct { int32_t old, more, out, twice; } PairMerge;    /* how far each list is, and pairs found in both */
+_Static_assert(offsetof(PairScratchManager, start) == 0x14, "PairScratchManager layout");
+
+static const StepBodyPair *step_pair_at(const SimulationList *list, int32_t i)
+{
+    return &GUEST(const StepBodyPair, list->block)[i];
+}
+
+static bool step_pair_before(const StepBodyPair *a, const StepBodyPair *b)
+{
+    const LinkedPair other = { { b->linked[0], b->linked[1] } };
+    return pair_comes_before(a->linked, &other);
+}
+
+static bool step_pair_same(const StepBodyPair *a, const StepBodyPair *b)
+{
+    const LinkedPair other = { { b->linked[0], b->linked[1] } };
+    return pair_is(a->linked, &other);
+}
+
+static void step_pair_list_reserve(uint32_t list_va, int32_t count)
+{
+    contact_list_reserve(list_va, count, (uint32_t)sizeof(StepBodyPair));
+}
+
+static void step_pairs_copy(SimulationList *to, const SimulationList *from)
+{
+    for (int32_t i = 0; i < from->count; i++)
+        GUEST(StepBodyPair, to->block)[i] = *step_pair_at(from, i);
+}
+
+static PairMerge step_pairs_interleave(const SimulationList *list, const SimulationList *old, const SimulationList *more)
+{
+    PairMerge at = { 0, 0, 0, 0 };
+    while (at.old < old->count && at.more < more->count) {
+        const StepBodyPair *a = step_pair_at(old, at.old), *b = step_pair_at(more, at.more);
+        StepBodyPair *out = &GUEST(StepBodyPair, list->block)[at.out];
+        if (step_pair_before(a, b)) {
+            *out = *a;
+            at.old++;
+            at.out++;
+        } else if (step_pair_same(a, b)) {
+            pair_agent_leave(b->agent);
+            at.more++;
+            at.twice++;
+        } else {
+            *out = *b;
+            at.more++;
+            at.out++;
+        }
+    }
+    return at;
+}
+
+static void step_pairs_rest(const SimulationList *list, int32_t out, const SimulationList *from, int32_t i)
+{
+    for (; i < from->count; i++, out++)
+        GUEST(StepBodyPair, list->block)[out] = *step_pair_at(from, i);
+}
+
+/* `scratch_va`: room for the scratch array */
+static void step_pairs_merge(uint32_t list_va, const SimulationList *more, uint32_t scratch_va)
+{
+    SimulationList *list = GUEST(SimulationList, list_va), *old = GUEST(SimulationList, scratch_va);
+    const uint32_t wanted = (uint32_t)list->count;
+    guest_thiscall(PAIR_SCRATCH_CONSTRUCT_VA, scratch_va, 1, &wanted);
+    const int32_t count = list->count;
+    step_pair_list_reserve(scratch_va, count);
+    old->count = count;
+    step_pairs_copy(old, list);
+    const int32_t both = more->count + list->count;
+    step_pair_list_reserve(list_va, both);
+    list->count = both;
+
+    const PairMerge at = step_pairs_interleave(list, old, more);
+    const int32_t merged = old->count - at.twice + more->count;
+    step_pair_list_reserve(list_va, merged);
+    list->count = merged;
+    if (at.old == old->count)
+        step_pairs_rest(list, at.out, more, at.more);
+    else
+        step_pairs_rest(list, at.out, old, at.old);
+    guest_thiscall(PAIR_SCRATCH_DESTROY_VA, scratch_va, 0, NULL);
+}
+
+/* esi = the first list, one cdecl argument, the second; plain ret; no result. The frame: an exception record,
+ * the scratch array, six more words, three saved registers. */
+void contact_glue_step_pairs_merge(void)
+{
+    const uint32_t entry = g_esp, list = g_esi, more = guest_arg(0), chain = GUEST_U32(g_fs_base);
+    GUEST_U32(entry - 0x04u) = 0;
+    GUEST_U32(entry - 0x08u) = PAIRS_MERGE_HANDLER_VA;
+    GUEST_U32(entry - 0x0Cu) = chain;
+    GUEST_U32(g_fs_base) = entry - 0x0Cu;
+    g_esp = entry - 0x44u;
+    step_pairs_merge(list, GUEST(const SimulationList, more), entry - 0x20u);
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    guest_return(0);
+}
+
+static bool step_pairs_have_same(const SimulationList *list, const SimulationList *more)
+{
+    int32_t i = 0, j = 0;
+    while (i < list->count && j < more->count) {
+        const StepBodyPair *a = step_pair_at(list, i), *b = step_pair_at(more, j);
+        if (step_pair_before(a, b))
+            i++;
+        else if (step_pair_same(a, b))
+            return true;
+        else
+            j++;
+    }
+    return false;
+}
+
+/* The list and its block, the scratch stack's words and the part of it the copy lies in. -1 when the list has
+ * to move to a larger block, the scratch stack to another chunk, or a pair is in both (its agent is freed). */
+int contact_writes_step_pairs_merge(GuestRange *out, int max)
+{
+    const SimulationList *list = GUEST(const SimulationList, g_esi), *more = GUEST(const SimulationList, guest_arg(0));
+    const uint32_t manager_va = GUEST_U32(PHYSICS_MEMORY_VA);
+    const PairScratchManager *manager = GUEST(const PairScratchManager, manager_va);
+    const int32_t both = list->count + more->count;
+    const uint32_t copied = (uint32_t)list->count * (uint32_t)sizeof(StepBodyPair);
+    if ((int32_t)(list->capacity & ~LIST_NOT_OWN) < both || (int32_t)copied > manager->left)
+        return -1;
+    if (copied && (manager->start == 0 || manager->start == manager->cursor))
+        return -1;                                    /* the first piece of a chunk: giving it back frees the chunk */
+    if (step_pairs_have_same(list, more))
+        return -1;
+    int n = add_write_range(out, max, 0, g_esi, sizeof(SimulationList));
+    n = add_write_range(out, max, n, manager_va + (uint32_t)offsetof(PairScratchManager, cursor), 2 * sizeof(uint32_t));
+    if (both)
+        n = add_write_range(out, max, n, list->block, (uint32_t)both * (uint32_t)sizeof(StepBodyPair));
+    return copied ? add_write_range(out, max, n, manager->cursor, copied) : n;
+}
+
+
+/* 0x00124820: a character's stand-in (vtable 0x002371E0; StandIn, above) gives up its body, if that has been made,
+ * and its second one. */
+#define CHARACTER_BODY_CLEAR_VA   0x00136CD0u    /* thiscall () */
+#define STAND_IN_BASE_DESTROY_VA  0x00137690u    /* thiscall () */
+#define CHARACTER_STAND_IN_VTABLE 0x002371E0u
+typedef struct { uint8_t unknown_0x00[8]; uint32_t delete_object; } HeldBodyVtable;       /* +0x08  (free it too) */
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t unknown_0x14; } StandInWithBody;    /* cleared with the body */
+_Static_assert(offsetof(HeldBodyVtable, delete_object) == 0x08, "HeldBodyVtable layout");
+_Static_assert(offsetof(StandInWithBody, unknown_0x14) == 0x14, "StandInWithBody layout");
+
+static void held_body_delete(uint32_t body)
+{
+    const uint32_t free_it = 1;
+    guest_thiscall(GUEST(const HeldBodyVtable, GUEST_U32(body))->delete_object, body, 1, &free_it);
+}
+
+static void stand_in_drop_bodies(uint32_t stand_in_va)
+{
+    StandIn *stand_in = GUEST(StandIn, stand_in_va);
+    if (stand_in->body && body_is_made(stand_in->body)) {
+        GUEST(StandInWithBody, stand_in_va)->unknown_0x14 = 0;
+        guest_thiscall(CHARACTER_BODY_CLEAR_VA, stand_in->body, 0, NULL);
+        if (stand_in->body)
+            held_body_delete(stand_in->body);
+        stand_in->body = 0;
+    }
+    if (stand_in->second_body) {
+        held_body_delete(stand_in->second_body);
+        stand_in->second_body = 0;
+    }
+}
+
+/* thiscall, plain ret, one saved register; no caller reads a result. Deleting the bodies: contact_writes_decline. */
+void contact_glue_stand_in_drop_bodies(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    stand_in_drop_bodies(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00124EE0: its destructor: the same, then a body that was never made goes too. */
+static void stand_in_destroy(uint32_t stand_in_va)
+{
+    StandIn *stand_in = GUEST(StandIn, stand_in_va);
+    stand_in->vtable = CHARACTER_STAND_IN_VTABLE;
+    stand_in_drop_bodies(stand_in_va);
+    if (stand_in->body)
+        held_body_delete(stand_in->body);
+    stand_in->body = 0;
+}
+
+/* thiscall, two saved registers; ends in a jump to the destructor of the class under it (plain ret), with the
+ * stack as it was. No caller reads a result. contact_writes_decline. */
+void contact_glue_stand_in_destroy(void)
+{
+    const uint32_t entry = g_esp, stand_in = g_ecx;
+    g_esp = entry - 8u;
+    stand_in_destroy(stand_in);
+    g_esp = entry;
+    guest_thiscall(STAND_IN_BASE_DESTROY_VA, stand_in, 0, NULL);
+    guest_return(0);
+}
+
+
+/* 0x0012EC20 (slot +0x34 of the ragdolls): the group of collision filters, for the body or each limb. */
+static void body_set_filter_group(uint32_t body, uint32_t group)
+{
+    guest_thiscall(game_body_vtable(body)->set_filter_group, body, 1, &group);
+}
+
+static void ragdoll_set_filter_group(const RagdollBodies *bodies, uint32_t group)
+{
+    if (bodies->whole) {
+        body_set_filter_group(bodies->whole, group);
+        return;
+    }
+    for (uint32_t limb = bodies->limbs; limb != ragdoll_limbs_end(bodies); limb += (uint32_t)sizeof(uint32_t))
+        body_set_filter_group(GUEST_U32(limb), group);
+}
+
+/* thiscall (group); ret 4; no result; three saved registers in the loop, none left at the jump to the body's
+ * own method */
+void contact_glue_ragdoll_set_filter_group(void)
+{
+    const uint32_t entry = g_esp, group = guest_arg(0);
+    const RagdollBodies *bodies = GUEST(const RagdollBodies, g_ecx);
+    g_esp = bodies->whole ? entry : entry - 0x0Cu;
+    ragdoll_set_filter_group(bodies, group);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* ------------------------------------------------ phantom bodies of the four shapes, and their end */
+
+/* 0x00128950, 0x001289F0; 0x00134A10; 0x001314C0; 0x00135110: construct a phantom body that is a box, a sphere,
+ * a capsule or a set of corners. The shape itself is made later, from what is noted here. */
+#define PHANTOM_BODY_CONSTRUCT_VA 0x00129930u    /* thiscall (kind, a second word) */
+#define SPHERE_BODY_VTABLE        0x00237D90u
+#define CAPSULE_BODY_VTABLE       0x00237968u
+#define CORNERED_BODY_VTABLE      0x00237F00u
+#define SHAPE_CORNERS_CONSTRUCT_VA 0x00163C70u   /* thiscall () */
+enum { PHANTOM_IS_BOX = 1, PHANTOM_IS_SPHERE = 2, PHANTOM_IS_CAPSULE = 3, PHANTOM_IS_CORNERS = 6 };
+
+static void phantom_shape_construct(uint32_t body_va, uint32_t kind, uint32_t second, uint32_t vtable)
+{
+    const uint32_t args[2] = { kind, second };
+    guest_thiscall(PHANTOM_BODY_CONSTRUCT_VA, body_va, 2, args);
+    GUEST(PhantomBody, body_va)->vtable = vtable;
+    GUEST(PhantomBody, body_va)->part_vtable = PHANTOM_BODY_PART_VTABLE;
+}
+
+/* `size`: three floats; whole sizes are halved, half sizes are taken as they are */
+static void box_body_construct(uint32_t body_va, const uint32_t *size, bool is_half, uint32_t second)
+{
+    const float half = 0.5f;
+    uint32_t half_bits;
+    const uint32_t half_size = body_va + (uint32_t)offsetof(BoxBody, half_size);
+    phantom_shape_construct(body_va, PHANTOM_IS_BOX, second, BOX_BODY_VTABLE);
+    memcpy(GUEST(uint32_t, half_size), size, 3 * sizeof(uint32_t));
+    memcpy(&half_bits, &half, sizeof half_bits);
+    if (!is_half)
+        guest_call(SCALE_VECTOR_VA, half_size, half_size, 1, &half_bits);
+}
+
+static void sphere_body_construct(uint32_t body_va, float radius, uint32_t second)
+{
+    phantom_shape_construct(body_va, PHANTOM_IS_SPHERE, second, SPHERE_BODY_VTABLE);
+    GUEST(RoundBody, body_va)->radius = radius;
+}
+
+static void capsule_body_construct(uint32_t body_va, float radius, float height, uint32_t second, uint8_t axis)
+{
+    RoundBody *body = GUEST(RoundBody, body_va);
+    phantom_shape_construct(body_va, PHANTOM_IS_CAPSULE, second, CAPSULE_BODY_VTABLE);
+    body->radius = radius;
+    body->height = height;
+    body->axis = axis;
+}
+
+static void cornered_body_construct(uint32_t body_va, uint32_t second)
+{
+    phantom_shape_construct(body_va, PHANTOM_IS_CORNERS, second, CORNERED_BODY_VTABLE);
+    guest_thiscall(SHAPE_CORNERS_CONSTRUCT_VA, body_va + (uint32_t)offsetof(CorneredBody, corners), 0, NULL);
+}
+
+/* All five: thiscall; eax = the body; one saved register. */
+/* (x, y, z, a byte: these are half sizes, second word); ret 0x14 */
+void contact_glue_box_body_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, second = guest_arg(4);
+    const uint32_t size[3] = { guest_arg(0), guest_arg(1), guest_arg(2) };
+    const bool is_half = (guest_arg(3) & 0xFFu) != 0;
+    g_esp = entry - 4u;
+    box_body_construct(self, size, is_half, second);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0x14);
+}
+
+/* (three floats *, the byte, second word); ret 0xC */
+void contact_glue_box_body_construct_from(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, size = guest_arg(0), second = guest_arg(2);
+    const bool is_half = (guest_arg(1) & 0xFFu) != 0;
+    g_esp = entry - 4u;
+    box_body_construct(self, GUEST(const uint32_t, size), is_half, second);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0x0C);
+}
+
+/* (radius, second word); ret 8 */
+void contact_glue_sphere_body_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, second = guest_arg(1);
+    const float radius = *GUEST(const float, entry + 4u);
+    g_esp = entry - 4u;
+    sphere_body_construct(self, radius, second);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(8);
+}
+
+/* (radius, height, second word, a byte: the axis); ret 0x10 */
+void contact_glue_capsule_body_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, second = guest_arg(2), axis = guest_arg(3);
+    const float radius = *GUEST(const float, entry + 4u), height = *GUEST(const float, entry + 8u);
+    g_esp = entry - 4u;
+    capsule_body_construct(self, radius, height, second, (uint8_t)axis);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0x10);
+}
+
+/* (second word); ret 4 */
+void contact_glue_cornered_body_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, second = guest_arg(0);
+    g_esp = entry - 4u;
+    cornered_body_construct(self, second);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* the body, its list's block, and the words after the body that each shape has */
+enum { CORNERS_PART_BYTES = 0x10 };              /* a ShapeCorners and its capacity (0x00163C70) */
+static int phantom_shape_writes(GuestRange *out, int max, uint32_t more_bytes)
+{
+    const int n = contact_writes_phantom_body_construct(out, max);
+    return add_write_range(out, max, n, g_ecx + (uint32_t)sizeof(PhantomBody), more_bytes);
+}
+int contact_writes_box_body_construct(GuestRange *out, int max)      { return phantom_shape_writes(out, max, sizeof(float) * 3); }
+int contact_writes_sphere_body_construct(GuestRange *out, int max)   { return phantom_shape_writes(out, max, sizeof(float)); }
+int contact_writes_capsule_body_construct(GuestRange *out, int max)  { return phantom_shape_writes(out, max, sizeof(float) * 2 + 1); }
+int contact_writes_cornered_body_construct(GuestRange *out, int max) { return phantom_shape_writes(out, max, CORNERS_PART_BYTES); }
+
+/* 0x00129A40: destroy a phantom body: its phantom goes, then the list of what is inside. */
+#define PHANTOM_BODY_RELEASE_VA 0x00128E60u      /* thiscall () */
+#define INSIDE_LIST_ERASE_VA    0x00011C50u      /* thiscall (first, last) on the list at +0x4C */
+
+static void phantom_body_destroy(uint32_t body_va)
+{
+    PhantomBody *body = GUEST(PhantomBody, body_va);
+    body->vtable = PHANTOM_BODY_VTABLE;
+    body->part_vtable = PHANTOM_BODY_PART_VTABLE;
+    guest_thiscall(PHANTOM_BODY_RELEASE_VA, body_va, 0, NULL);
+    const uint32_t all[2] = { body->inside, body->inside + body->inside_count * (uint32_t)sizeof(uint32_t) };
+    guest_thiscall(INSIDE_LIST_ERASE_VA, body_va + (uint32_t)offsetof(PhantomBody, inside_count), 2, all);
+    game_free(body->inside);
+    body->vtable = GAME_BODY_BASE_VTABLE;
+}
+
+/* thiscall; plain ret; two saved registers; no caller reads a result */
+void contact_glue_phantom_body_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    phantom_body_destroy(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ------------------------------------------------ a limb's mass, place and speed limits */
+
+/* 0x0012C340, 0x0012C480, 0x0012CE10 (slots +0x20, +0x30, +0x34 of the limbs): where a limb is, noted in the
+ * limb, less its offset turned with it; how it is turned, copied out or noted. */
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint8_t  has_offset;         /* +0x10 */
+    uint8_t  unknown_0x11[3];
+    uint32_t offset[3];          /* +0x14  floats, as bits */
+} OffsetLimb;
+_Static_assert(offsetof(OffsetLimb, offset) == 0x14, "OffsetLimb layout");
+
+static uint32_t limb_note_position(uint32_t limb_va, uint32_t turned_va)
+{
+    Limb *limb = GUEST(Limb, limb_va);
+    const uint32_t position = limb_va + (uint32_t)offsetof(Limb, position);
+    memcpy(limb->position, entity_motion(limb->entity)->centre, sizeof limb->position);
+    if (GUEST(const OffsetLimb, limb_va)->has_offset) {
+        const uint32_t orientation = guest_thiscall(game_body_vtable(limb_va)->orientation, limb_va, 0, NULL);
+        guest_call(TURN_VECTOR_VA, turned_va, limb_va + (uint32_t)offsetof(OffsetLimb, offset), 1, &orientation);
+        guest_call(SWEEP_SUBTRACT_VA, position, position, 1, &turned_va);
+    }
+    return position;
+}
+
+/* thiscall; plain ret; eax = the position. The 16-byte aligned frame is 0x18 bytes and two saved registers;
+ * the turned offset is 0x14 bytes into it. */
+void contact_glue_limb_note_position(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x20u;
+    g_esp = frame;
+    const uint32_t position = limb_note_position(g_ecx, frame + 0x14u);
+    g_esp = entry;
+    g_eax = position;
+    guest_return(0);
+}
+
+/* what a limb keeps of its place: the orientation too, which asking for it notes */
+int contact_writes_limb_note_position(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Limb, position),
+                           offsetof(Limb, listener) - offsetof(Limb, position));
+}
+
+static void limb_orientation(const Limb *limb, uint32_t *out)
+{
+    memcpy(out, entity_motion(limb->entity)->orientation, sizeof limb->orientation);
+}
+
+/* thiscall (out); ret 4; eax = out */
+void contact_glue_limb_orientation(void)
+{
+    const uint32_t out = guest_arg(0);
+    limb_orientation(GUEST(const Limb, g_ecx), GUEST(uint32_t, out));
+    g_eax = out;
+    guest_return(4);
+}
+
+int contact_writes_limb_orientation(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(float) * 4);
+}
+
+/* thiscall; plain ret; eax = the orientation kept */
+void contact_glue_limb_note_orientation(void)
+{
+    Limb *limb = GUEST(Limb, g_ecx);
+    limb_orientation(limb, limb->orientation);
+    g_eax = g_ecx + (uint32_t)offsetof(Limb, orientation);
+    guest_return(0);
+}
+
+int contact_writes_limb_note_orientation(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Limb, orientation), sizeof(float) * 4);
+}
+
+/* 0x0012C530, 0x0012C550: two numbers of the limb's entity (0x0012F950 and 0x0012F8F0 give them to a whole
+ * ragdoll). `value`: a float's bits. 0x0012C650: how many steps to wait between two messages about a contact;
+ * the limb keeps it for its next entity. */
+typedef struct {
+    uint8_t  unknown_0x00[0x4C];
+    uint32_t value_0x4C, value_0x50;             /* floats, as bits */
+} TunedEntity;
+_Static_assert(offsetof(TunedEntity, value_0x50) == 0x50, "TunedEntity layout");
+
+static void limb_set_entity_4c(const Limb *limb, uint32_t value) { GUEST(TunedEntity, limb->entity)->value_0x4C = value; }
+static void limb_set_entity_50(const Limb *limb, uint32_t value) { GUEST(TunedEntity, limb->entity)->value_0x50 = value; }
+
+static void limb_set_contact_wait(Limb *limb, uint16_t steps)
+{
+    limb->contact_wait = steps;
+    if (limb->entity)
+        GUEST(MovingEntity, limb->entity)->contact_wait = steps;
+}
+
+/* All three: thiscall (a value); ret 4; no caller reads a result. */
+void contact_glue_limb_set_entity_4c(void) { limb_set_entity_4c(GUEST(const Limb, g_ecx), guest_arg(0)); guest_return(4); }
+void contact_glue_limb_set_entity_50(void) { limb_set_entity_50(GUEST(const Limb, g_ecx), guest_arg(0)); guest_return(4); }
+void contact_glue_limb_set_contact_wait(void)
+{
+    limb_set_contact_wait(GUEST(Limb, g_ecx), (uint16_t)guest_arg(0));
+    guest_return(4);
+}
+
+int contact_writes_limb_set_entity_4c(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, GUEST(const Limb, g_ecx)->entity + (uint32_t)offsetof(TunedEntity, value_0x4C), sizeof(float));
+}
+
+int contact_writes_limb_set_entity_50(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, GUEST(const Limb, g_ecx)->entity + (uint32_t)offsetof(TunedEntity, value_0x50), sizeof(float));
+}
+
+int contact_writes_limb_set_contact_wait(GuestRange *out, int max)
+{
+    const uint32_t entity = GUEST(const Limb, g_ecx)->entity;
+    const int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Limb, contact_wait), sizeof(uint16_t));
+    return entity ? add_write_range(out, max, n, entity + (uint32_t)offsetof(MovingEntity, contact_wait), sizeof(uint16_t)) : n;
+}
+
+/* 0x0012C570, 0x0012C5B0: two more of the entity's motion, or, while the game moves the limb, of the motion
+ * kept aside for afterwards; nothing for a limb without. 0x00135A70, 0x00135A80 (slots +0xA4 and +0xA8 of
+ * 0x00237FA8): the same for a thing of one body, which holds a limb. */
+#define LIMB_MOTION_SET_14_VA 0x0012C570u        /* thiscall (float) */
+#define LIMB_MOTION_SET_18_VA 0x0012C5B0u
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t value_0x14, value_0x18;             /* floats, as bits */
+    uint8_t  unknown_0x1C[4];
+    uint32_t mass_place[4];      /* +0x20  the centre of mass and the inverse mass */
+} TunedMotion;
+_Static_assert(offsetof(TunedMotion, value_0x18) == 0x18, "TunedMotion layout");
+_Static_assert(offsetof(TunedMotion, mass_place) == 0x20, "TunedMotion layout");
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t limb; } HoldsLimb;               /* +0x18 */
+_Static_assert(offsetof(HoldsLimb, limb) == 0x18, "HoldsLimb layout");
+
+/* the motion that is in force when forces move the limb; 0 for none */
+static uint32_t limb_own_motion(uint32_t limb_va)
+{
+    const Limb *limb = GUEST(const Limb, limb_va);
+    if (limb_answers(limb_va, game_body_vtable(limb_va)->is_keyframed))
+        return guest_thiscall(ENTITY_SAVED_MOTION_VA, limb->entity, 0, NULL);
+    return GUEST(const MovingEntity, limb->entity)->motion;
+}
+
+static void limb_motion_set_14(uint32_t limb_va, uint32_t value)
+{
+    const uint32_t motion = GUEST(const Limb, limb_va)->entity ? limb_own_motion(limb_va) : 0;
+    if (motion)
+        GUEST(TunedMotion, motion)->value_0x14 = value;
+}
+
+static void limb_motion_set_18(uint32_t limb_va, uint32_t value)
+{
+    const uint32_t motion = GUEST(const Limb, limb_va)->entity ? limb_own_motion(limb_va) : 0;
+    if (motion)
+        GUEST(TunedMotion, motion)->value_0x18 = value;
+}
+
+/* Both: thiscall (float); ret 4; one saved register; no caller reads a result. */
+void contact_glue_limb_motion_set_14(void)
+{
+    const uint32_t entry = g_esp, value = guest_arg(0);
+    g_esp = entry - 4u;
+    limb_motion_set_14(g_ecx, value);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void contact_glue_limb_motion_set_18(void)
+{
+    const uint32_t entry = g_esp, value = guest_arg(0);
+    g_esp = entry - 4u;
+    limb_motion_set_18(g_ecx, value);
+    g_esp = entry;
+    guest_return(4);
+}
+
+static void held_limb_motion_set_14(const HoldsLimb *thing, uint32_t value) { guest_thiscall(LIMB_MOTION_SET_14_VA, thing->limb, 1, &value); }
+static void held_limb_motion_set_18(const HoldsLimb *thing, uint32_t value) { guest_thiscall(LIMB_MOTION_SET_18_VA, thing->limb, 1, &value); }
+
+/* Both are tail jumps to those two: (float), ret 4. */
+void contact_glue_held_limb_motion_set_14(void) { held_limb_motion_set_14(GUEST(const HoldsLimb, g_ecx), guest_arg(0)); guest_return(4); }
+void contact_glue_held_limb_motion_set_18(void) { held_limb_motion_set_18(GUEST(const HoldsLimb, g_ecx), guest_arg(0)); guest_return(4); }
+
+/* The one float; and the limb's entity word, which is not written, for the paths that do nothing. Which motion
+ * it is follows from what the two kinds' methods return: 0x000C0DA0 is the kind of a motion that the game
+ * drives, and that motion has the one kept aside at +0xC0 (0x000BB700). */
+#define LIMB_IS_KEYFRAMED_VA      0x0012C5F0u    /* the only is_keyframed of the entity bodies and limbs */
+#define DRIVEN_MOTION_KIND_VA     0x000C0DA0u    /* () -> 6 */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t kind; } MotionKindVtable;        /* +0x18 */
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0xBC]; uint32_t kept_aside; } DrivenMotion;   /* +0xC0 */
+_Static_assert(offsetof(DrivenMotion, kept_aside) == 0xC0, "DrivenMotion layout");
+
+static int limb_motion_writes(GuestRange *out, int max, uint32_t limb_va, uint32_t field)
+{
+    const uint32_t entity = GUEST(const Limb, limb_va)->entity;
+    const int n = add_write_range(out, max, 0, limb_va + (uint32_t)offsetof(Limb, entity), sizeof(uint32_t));
+    if (!entity)
+        return n;
+    if (game_body_vtable(limb_va)->is_keyframed != LIMB_IS_KEYFRAMED_VA)
+        return -1;
+    uint32_t motion = GUEST(const MovingEntity, entity)->motion;
+    const DrivenMotion *driven = GUEST(const DrivenMotion, motion);
+    if (GUEST(const MotionKindVtable, driven->vtable)->kind == DRIVEN_MOTION_KIND_VA)
+        motion = driven->kept_aside;
+    return motion ? add_write_range(out, max, n, motion + field, sizeof(float)) : n;
+}
+
+int contact_writes_limb_motion_set_14(GuestRange *out, int max) { return limb_motion_writes(out, max, g_ecx, (uint32_t)offsetof(TunedMotion, value_0x14)); }
+int contact_writes_limb_motion_set_18(GuestRange *out, int max) { return limb_motion_writes(out, max, g_ecx, (uint32_t)offsetof(TunedMotion, value_0x18)); }
+
+int contact_writes_held_limb_motion_set_14(GuestRange *out, int max)
+{
+    return limb_motion_writes(out, max, GUEST(const HoldsLimb, g_ecx)->limb, (uint32_t)offsetof(TunedMotion, value_0x14));
+}
+
+int contact_writes_held_limb_motion_set_18(GuestRange *out, int max)
+{
+    return limb_motion_writes(out, max, GUEST(const HoldsLimb, g_ecx)->limb, (uint32_t)offsetof(TunedMotion, value_0x18));
+}
+
+/* 0x0012C190: give a limb another mass. How it resists turning is scaled with it; the centre stays. The limb
+ * keeps the number also when it has no motion. */
+#define MASS_CHANGE_VA 0x000C8680u               /* cdecl (new mass / old, MassProperties *) */
+typedef struct {
+    float    volume, mass;       /* +0x00  the volume is left 0 */
+    uint8_t  unknown_0x08[8];
+    uint32_t centre[4];          /* +0x10 */
+    float    inertia[12];        /* +0x20  three rows */
+} MassProperties;
+_Static_assert(offsetof(MassProperties, inertia) == 0x20, "MassProperties layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t set_mass;           /* +0x1C  (float) */
+    uint8_t  unknown_0x20[4];
+    uint32_t get_inertia;        /* +0x24  (three rows *) */
+    uint8_t  unknown_0x28[4];
+    uint32_t set_inertia;        /* +0x2C  (three rows *) */
+    uint8_t  unknown_0x30[0x0C];
+    uint32_t set_centre;         /* +0x3C  (four floats *) */
+} MotionMassVtable;
+_Static_assert(offsetof(MotionMassVtable, get_inertia) == 0x24, "MotionMassVtable layout");
+_Static_assert(offsetof(MotionMassVtable, set_centre) == 0x3C, "MotionMassVtable layout");
+
+static const MotionMassVtable *motion_mass_vtable(uint32_t motion) { return GUEST(const MotionMassVtable, GUEST_U32(motion)); }
+
+/* 0x000C8680 scales the old mass and inertia in the properties; what comes out is given back to the motion. */
+static void motion_change_mass(uint32_t motion, float mass, uint32_t properties_va)
+{
+    MassProperties *properties = GUEST(MassProperties, properties_va);
+    const uint32_t centre = properties_va + (uint32_t)offsetof(MassProperties, centre);
+    const uint32_t inertia = properties_va + (uint32_t)offsetof(MassProperties, inertia);
+    uint32_t scale[2] = { 0, properties_va };
+    properties->volume = properties->mass = 0.0f;
+    memset(properties->inertia, 0, sizeof properties->inertia);
+    memcpy(properties->centre, GUEST(const TunedMotion, motion)->mass_place, sizeof properties->centre);
+    guest_thiscall(motion_mass_vtable(motion)->get_inertia, motion, 1, &inertia);
+    const float old = motion_mass(GUEST(const EntityMotion, motion)), factor = mass / old;
+    properties->mass = old;
+    memcpy(&scale[0], &factor, sizeof factor);
+    guest_thiscall(MASS_CHANGE_VA, 0, 2, scale);
+    guest_thiscall(motion_mass_vtable(motion)->set_centre, motion, 1, &centre);
+    memcpy(&scale[0], &properties->mass, sizeof properties->mass);
+    guest_thiscall(motion_mass_vtable(motion)->set_mass, motion, 1, scale);
+    guest_thiscall(motion_mass_vtable(motion)->set_inertia, motion, 1, &inertia);
+}
+
+static void limb_set_mass(uint32_t limb_va, float mass, uint32_t properties_va)
+{
+    const uint32_t motion = limb_own_motion(limb_va);
+    if (motion)
+        motion_change_mass(motion, mass, properties_va);
+    GUEST(Limb, limb_va)->mass = mass;
+}
+
+/* thiscall (float); ret 4; no caller reads a result. The 16-byte aligned frame is 0x58 bytes and two saved
+ * registers; the properties are 0x10 bytes into it. */
+void contact_glue_limb_set_mass(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x60u;
+    const float mass = *GUEST(const float, entry + 4u);
+    g_esp = frame;
+    limb_set_mass(g_ecx, mass, frame + 0x10u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00135190 (slot +0x24 of 0x00237FA8, a thing of one body): the same for its limb. `mass`: a float's bits */
+#define LIMB_SET_MASS_VA 0x0012C190u
+
+static void held_limb_set_mass(const HoldsLimb *thing, uint32_t mass) { guest_thiscall(LIMB_SET_MASS_VA, thing->limb, 1, &mass); }
+
+/* a tail jump: (float), ret 4 */
+void contact_glue_held_limb_set_mass(void) { held_limb_set_mass(GUEST(const HoldsLimb, g_ecx), guest_arg(0)); guest_return(4); }
+
+/* 0x00135670: the thing's owner, for the thing and as an attribute of its body. */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    uint32_t body;               /* +0x18 */
+    uint8_t  unknown_0x1C[0x14];
+    uint32_t owner;              /* +0x30 */
+} OwnedStandIn;
+_Static_assert(offsetof(OwnedStandIn, owner) == 0x30, "OwnedStandIn layout");
+
+static void one_body_set_owner(OwnedStandIn *thing, uint32_t owner)
+{
+    const uint32_t args[2] = { owner, ATTRIBUTE_OWNER };
+    thing->owner = owner;
+    guest_thiscall(game_body_vtable(thing->body)->set_attribute, thing->body, 2, args);
+}
+
+/* thiscall (owner); ret 4; no caller reads a result */
+void contact_glue_one_body_set_owner(void)
+{
+    one_body_set_owner(GUEST(OwnedStandIn, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+/* 0x0012D3D0: how many constraints hold a limb's entity. Not counted: those of kind 0xB, those of kind 0xC
+ * unless their byte at +0x2C is 0, and, when asked so, those that are in no group. */
+enum { CONSTRAINT_KIND_B = 0x0B, CONSTRAINT_KIND_C = 0x0C };
+typedef struct {
+    uint8_t  unknown_0x00[0x88];
+    uint32_t constraints;        /* +0x88  addresses, some 0 */
+    int32_t  constraint_count;   /* +0x8C */
+} ConstrainedEntity;
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x10];
+    uint32_t group;              /* +0x14 */
+    uint8_t  unknown_0x18[0x14];
+    uint8_t  flag_0x2C;
+} EntityConstraint;
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t kind; } EntityConstraintVtable;   /* +0x20  () */
+_Static_assert(offsetof(ConstrainedEntity, constraint_count) == 0x8C, "ConstrainedEntity layout");
+_Static_assert(offsetof(EntityConstraint, group) == 0x14, "EntityConstraint layout");
+_Static_assert(offsetof(EntityConstraint, flag_0x2C) == 0x2C, "EntityConstraint layout");
+_Static_assert(offsetof(EntityConstraintVtable, kind) == 0x20, "EntityConstraintVtable layout");
+
+static uint32_t limb_constraint(const Limb *limb, int32_t index)
+{
+    return GUEST(const uint32_t, GUEST(const ConstrainedEntity, limb->entity)->constraints)[index];
+}
+
+static uint32_t limb_constraint_kind(const Limb *limb, int32_t index)
+{
+    const uint32_t constraint = limb_constraint(limb, index);
+    const uint32_t vtable = GUEST(const EntityConstraint, constraint)->vtable;
+    return guest_thiscall(GUEST(const EntityConstraintVtable, vtable)->kind, constraint, 0, NULL);
+}
+
+static bool limb_constraint_counts(const Limb *limb, int32_t index, bool only_grouped)
+{
+    const uint32_t constraint = limb_constraint(limb, index);
+    if (!constraint || (only_grouped && !GUEST(const EntityConstraint, constraint)->group))
+        return false;
+    if (limb_constraint_kind(limb, index) == CONSTRAINT_KIND_C
+        && !GUEST(const EntityConstraint, limb_constraint(limb, index))->flag_0x2C)
+        return true;
+    return limb_constraint_kind(limb, index) != CONSTRAINT_KIND_B
+           && limb_constraint_kind(limb, index) != CONSTRAINT_KIND_C;
+}
+
+static uint32_t limb_constraint_count(const Limb *limb, bool only_grouped)
+{
+    uint32_t count = 0;
+    for (int32_t i = 0; i < GUEST(const ConstrainedEntity, limb->entity)->constraint_count; i++)
+        if (limb_constraint_counts(limb, i, only_grouped))
+            count++;
+    return count;
+}
+
+/* thiscall (a byte: leave out those in no group); ret 4; four saved registers. The kind methods only return a
+ * number: nothing is written. */
+void contact_glue_limb_constraint_count(void)
+{
+    const uint32_t entry = g_esp;
+    const bool only_grouped = (guest_arg(0) & 0xFFu) != 0;
+    g_esp = entry - 0x10u;
+    const uint32_t count = limb_constraint_count(GUEST(const Limb, g_ecx), only_grouped);
+    g_esp = entry;
+    g_eax = count;
+    guest_return(4);
+}
+
+/* 0x00132100: the simulation's gravity. */
+typedef struct { uint8_t unknown_0x00[0xE0]; float gravity[3]; } GravityWorld;         /* +0xE0 */
+_Static_assert(offsetof(GravityWorld, gravity) == 0xE0, "GravityWorld layout");
+
+static void simulation_gravity(float *out)
+{
+    const SimulationOwner *simulation = GUEST(const SimulationOwner, GUEST_U32(SIMULATION_VA));
+    memcpy(out, GUEST(const GravityWorld, simulation->world)->gravity, sizeof(float) * 3);
+}
+
+/* `out` in ecx; plain ret; no caller reads a result */
+void contact_glue_simulation_gravity(void)
+{
+    simulation_gravity(GUEST(float, g_ecx));
+    guest_return(0);
+}
+
+int contact_writes_simulation_gravity(GuestRange *out, int max) { return add_write_range(out, max, 0, g_ecx, sizeof(float) * 3); }
+
+/* 0x00134510: hear of a contact point of the simulation: add a contact between two game objects to this
+ * step's list, and its number to the list for later when neither is fixed and the game moves at least one.
+ * A full list takes no more. */
+#define CONTACT_EVENT_FILL_VA   0x00134920u      /* thiscall (side, side, point) */
+#define CONTACT_INSERT_VA       0x0007D600u      /* thiscall (place *, place, contact) */
+#define LATER_APPEND_VA         0x00134340u      /* thiscall (place *, value *) */
+enum { LATER_CONTACTS = 50 };
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t side[2];            /* +0x08 */
+    uint8_t  unknown_0x10[4];
+    uint32_t point;              /* +0x14  SimulationContactPoint * */
+} ContactPointEvent;
+_Static_assert(offsetof(ContactPointEvent, point) == 0x14, "ContactPointEvent layout");
+typedef struct {
+    uint8_t      saved[0x10];    /* four registers */
+    uint32_t     later_place;    /* +0x10 */
+    ContactEvent contact;        /* +0x14 */
+} ContactHeardFrame;
+_Static_assert(offsetof(ContactHeardFrame, contact) == 0x14, "ContactHeardFrame layout");
+_Static_assert(sizeof(ContactHeardFrame) == 0x4C, "ContactHeardFrame size");
+
+/* `scratch`: a word the insertion's place and then the contact's number are put in */
+static void contact_list_add(uint32_t list_va, uint32_t contact_va, uint32_t scratch)
+{
+    const int32_t count = GUEST(const ContactListParts, list_va)->contact_count;
+    const uint32_t end = list_va + (uint32_t)offsetof(ContactListParts, contact) + (uint32_t)count * (uint32_t)sizeof(ContactEvent);
+    const uint32_t args[3] = { scratch, end, contact_va };
+    guest_thiscall(CONTACT_INSERT_VA, list_va + (uint32_t)offsetof(ContactListParts, contact_count), 3, args);
+}
+
+static bool contact_waits(const ContactEvent *contact)
+{
+    if (limb_answers(contact->body[1], game_body_vtable(contact->body[1])->is_fixed)
+        || limb_answers(contact->body[0], game_body_vtable(contact->body[0])->is_fixed))
+        return false;
+    return limb_answers(contact->body[1], game_body_vtable(contact->body[1])->is_keyframed)
+           || limb_answers(contact->body[0], game_body_vtable(contact->body[0])->is_keyframed);
+}
+
+static void contact_point_heard(uint32_t list_va, const ContactPointEvent *event, uint32_t frame_va, uint32_t scratch)
+{
+    const ContactListParts *list = GUEST(const ContactListParts, list_va);
+    const uint32_t contact = frame_va + (uint32_t)offsetof(ContactHeardFrame, contact);
+    if (list->contact_count == LISTENER_CONTACTS)
+        return;
+    const uint32_t first = guest_thiscall(NODE_ATTRIBUTE_VA, event->side[0], 0, NULL);
+    const uint32_t second = guest_thiscall(NODE_ATTRIBUTE_VA, event->side[1], 0, NULL);
+    if (!first || !second)
+        return;
+    const uint32_t args[3] = { event->side[0], event->side[1], event->point };
+    guest_thiscall(CONTACT_EVENT_FILL_VA, contact, 3, args);
+    contact_list_add(list_va, contact, scratch);
+    if (list->later_count == LATER_CONTACTS || !contact_waits(GUEST(const ContactEvent, contact)))
+        return;
+    const uint32_t later[2] = { frame_va + (uint32_t)offsetof(ContactHeardFrame, later_place), scratch };
+    GUEST_U32(scratch) = (uint32_t)list->contact_count - 1u;
+    guest_thiscall(LATER_APPEND_VA, list_va + (uint32_t)offsetof(ContactListParts, later_count), 2, later);
+}
+
+/* thiscall (event); ret 4; a frame of 0x3C bytes and four saved registers. The argument's slot is the scratch
+ * word. The slot has no result. */
+void contact_glue_contact_point_heard(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(ContactHeardFrame), event = guest_arg(0);
+    g_esp = frame;
+    contact_point_heard(g_ecx, GUEST(const ContactPointEvent, event), frame, entry + 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* the argument's slot, both counts and the next place of both lists; a full list has no next place */
+int contact_writes_contact_point_heard(GuestRange *out, int max)
+{
+    const ContactListParts *list = GUEST(const ContactListParts, g_ecx);
+    const uint32_t later = g_ecx + (uint32_t)offsetof(ContactListParts, later);
+    int n = add_write_range(out, max, 0, g_esp + 4u, sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ContactListParts, contact_count), sizeof(int32_t));
+    if (list->contact_count == LISTENER_CONTACTS)
+        return n;
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ContactListParts, contact)
+                                         + (uint32_t)list->contact_count * (uint32_t)sizeof(ContactEvent), sizeof(ContactEvent));
+    if (list->later_count == LATER_CONTACTS)
+        return n;
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ContactListParts, later_count), sizeof(int32_t));
+    return add_write_range(out, max, n, later + (uint32_t)list->later_count * (uint32_t)sizeof(uint32_t), sizeof(uint32_t));
+}
+
+/* 0x00136600, 0x00136D40 (slot +0x08 of 0x002380C0 and 0x00238180): destroy an entity body of two classes; bit
+ * 0 of the flags frees it. The second, a character's, has a list of shapes of its own. */
+#define THING_BODY_VTABLE      0x002380C0u
+#define CHARACTER_BODY_VTABLE_238180 0x00238180u
+#define ENTITY_BODY_END_VA     0x00133270u       /* thiscall () */
+typedef struct { uint32_t vtable; uint8_t unknown_0x04[0x84]; uint32_t shapes; } BodyWithShapes;     /* +0x88 */
+_Static_assert(offsetof(BodyWithShapes, shapes) == 0x88, "BodyWithShapes layout");
+
+static uint32_t thing_body_delete(uint32_t body_va, uint32_t flags)
+{
+    GUEST_U32(body_va) = THING_BODY_VTABLE;
+    guest_thiscall(ENTITY_BODY_END_VA, body_va, 0, NULL);
+    return memory_finish_delete(body_va, flags);
+}
+
+static uint32_t character_body_delete(uint32_t body_va, uint32_t flags)
+{
+    BodyWithShapes *body = GUEST(BodyWithShapes, body_va);
+    const uint32_t shapes = body->shapes;
+    body->vtable = CHARACTER_BODY_VTABLE_238180;
+    game_free(shapes);
+    body->shapes = 0;
+    guest_thiscall(ENTITY_BODY_END_VA, body_va, 0, NULL);
+    return memory_finish_delete(body_va, flags);
+}
+
+/* Both: thiscall (flags); ret 4; eax = the object; one saved register. */
+void contact_glue_thing_body_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    const uint32_t result = thing_body_delete(self, flags);
+    g_esp = entry;
+    g_eax = result;
+    guest_return(4);
+}
+
+void contact_glue_character_body_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    const uint32_t result = character_body_delete(self, flags);
+    g_esp = entry;
+    g_eax = result;
+    guest_return(4);
+}
+
+/* 0x00136F10: give a compound body one more shape, moved and turned: the shape is wrapped in a transform, which
+ * takes over its reference and its user data. A shape whose user data has a bit of 0x240 and not 0x20 is
+ * wrapped once more in a pair with this step's contact list, which then hears of its contacts; the rest go
+ * the usual way. Returns the number of shapes. */
+#define TRANSFORM_SHAPE_CONSTRUCT_VA 0x00165160u /* thiscall (shape) */
+#define PLACED_QUAT_TO_MATRIX_VA     0x000B8690u /* thiscall (rows), (quaternion) */
+#define SHAPE_PAIR_MAKE_VA           0x00132B00u /* registers: shape, listener */
+#define COMPOUND_ADD_PART_VA         0x00136E70u /* thiscall (shape, word) */
+#define COMPOUND_WORDS_ALLOC_VA      0x0006B6F0u /* cdecl (bytes) */
+enum { SHAPE_REPORTS_ITSELF = 0x240, SHAPE_REPORTS_NOT = 0x20, COMPOUND_WORDS_BYTES = 0xCC };
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[4];
+    uint32_t user_data;          /* +0x08 */
+    uint32_t unknown_0x0C;
+    uint32_t rows[12];           /* +0x10  the turn */
+    uint32_t position[4];        /* +0x40 */
+} TransformShape;
+_Static_assert(sizeof(TransformShape) == 0x50, "TransformShape size");
+typedef struct {
+    uint8_t  unknown_0x00[0x88];
+    uint32_t shapes;             /* +0x88  addresses */
+    uint32_t count;              /* +0x8C */
+    uint32_t words;              /* +0x90  a count and as many words, 0 until the first shape */
+} CompoundBodyShapes;
+_Static_assert(offsetof(CompoundBodyShapes, words) == 0x90, "CompoundBodyShapes layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x0C]; /* the saved registers */
+    uint32_t word_place;         /* +0x0C */
+    uint32_t quaternion[4];      /* +0x10 */
+    uint32_t position[4];        /* +0x20 */
+    uint32_t rows[12];           /* +0x30 */
+    uint8_t  unknown_0x60[0x10];
+} TransformShapeFrame;
+_Static_assert(sizeof(TransformShapeFrame) == 0x70, "TransformShapeFrame size");
+typedef struct { uint32_t shape, position, quaternion, word_va; } CompoundShapeArguments;
+
+static uint32_t transform_shape_make(const CompoundShapeArguments *a, uint32_t frame_va)
+{
+    TransformShapeFrame *frame = GUEST(TransformShapeFrame, frame_va);
+    const uint32_t quaternion = frame_va + (uint32_t)offsetof(TransformShapeFrame, quaternion);
+    const uint32_t block = shape_take_memory((uint32_t)sizeof(TransformShape));
+    const uint32_t made = block ? guest_thiscall(TRANSFORM_SHAPE_CONSTRUCT_VA, block, 1, &a->shape) : 0;
+    TransformShape *transform = GUEST(TransformShape, made);
+    memcpy(frame->position, GUEST(const uint32_t, a->position), 3 * sizeof(uint32_t));
+    frame->position[3] = 0;
+    memcpy(frame->quaternion, GUEST(const uint32_t, a->quaternion), sizeof frame->quaternion);
+    guest_thiscall(PLACED_QUAT_TO_MATRIX_VA, frame_va + (uint32_t)offsetof(TransformShapeFrame, rows), 1, &quaternion);
+    memcpy(transform->rows, frame->rows, sizeof transform->rows);
+    memcpy(transform->position, frame->position, sizeof transform->position);
+    transform->user_data = GUEST(const ShapeWithData, a->shape)->user_data;
+    return made;
+}
+
+static void compound_body_words_make(CompoundBodyShapes *body)
+{
+    static const uint32_t k_bytes = COMPOUND_WORDS_BYTES;
+    const uint32_t words = guest_thiscall(COMPOUND_WORDS_ALLOC_VA, 0, 1, &k_bytes);
+    if (words)
+        GUEST_U32(words) = 0;
+    body->words = words;
+}
+
+static uint32_t compound_body_add_shape(uint32_t body_va, const CompoundShapeArguments *a, uint32_t frame_va)
+{
+    CompoundBodyShapes *body = GUEST(CompoundBodyShapes, body_va);
+    const uint32_t transform = transform_shape_make(a, frame_va);
+    const ShapeWithData *made = GUEST(const ShapeWithData, transform);
+    simulation_object_release(a->shape);
+    if (!(made->user_data & SHAPE_REPORTS_ITSELF) || (made->user_data & SHAPE_REPORTS_NOT)) {
+        const uint32_t usual[2] = { transform, GUEST_U32(a->word_va) };
+        return guest_thiscall(COMPOUND_ADD_PART_VA, body_va, 2, usual);
+    }
+    const uint32_t pair = guest_call(SHAPE_PAIR_MAKE_VA, transform, GUEST_U32(CONTACT_LIST_VA), 0, NULL);
+    GUEST(ShapeWithData, pair)->user_data = made->user_data;
+    GUEST(uint32_t, body->shapes)[body->count] = pair;
+    body->count++;
+    if (!body->words)
+        compound_body_words_make(body);
+    const uint32_t append[2] = { frame_va + (uint32_t)offsetof(TransformShapeFrame, word_place), a->word_va };
+    guest_thiscall(LATER_APPEND_VA, body->words, 2, append);
+    return body->count;
+}
+
+/* thiscall (shape, three floats *, quaternion *, a word that goes with the shape); ret 0x10. The 16-byte
+ * aligned frame is 0x64 bytes and three saved registers. The word is read where it was passed. */
+void contact_glue_compound_body_add_shape(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const uint32_t frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(TransformShapeFrame);
+    const CompoundShapeArguments a = { guest_arg(0), guest_arg(1), guest_arg(2), entry + 0x10u };
+    g_esp = frame;
+    const uint32_t count = compound_body_add_shape(self, &a, frame);
+    g_esp = entry;
+    g_eax = count;
+    guest_return(0x10);
+}
+
+/* ------------------------------------------------ ragdolls: poses between the drawn skeleton and the bodies
+ *
+ * A ragdoll stands between the skeleton that is drawn (bones, in the model's space) and the bodies of the
+ * simulation (one a limb, in the world's). Poses go to and fro as arrays of transforms, made for the moment
+ * in the memory manager's stack of short-lived blocks. */
+
+/* ------------------------------------------------ poses and the arrays they are made of */
+
+typedef struct {
+    uint32_t position[4];        /* +0x00  floats, as bits; the fourth is 0 */
+    uint32_t orientation[4];     /* +0x10  a quaternion */
+} PoseTransform;
+_Static_assert(sizeof(PoseTransform) == 0x20, "PoseTransform size");
+
+#define POSE_ARRAY_NOT_OWN 0x80000000u           /* in `capacity`: the block is not the array's to free */
+typedef struct {
+    uint32_t data;               /* +0x00 */
+    int32_t  count;              /* +0x04 */
+    uint32_t capacity;           /* +0x08  elements, and POSE_ARRAY_NOT_OWN */
+} PoseArray;
+_Static_assert(sizeof(PoseArray) == 0x0C, "PoseArray size");
+
+/* 0x00237334: for each bone the number of the bone it hangs on, -1 for none */
+typedef struct {
+    uint32_t  vtable;
+    uint16_t  unknown_0x04, unknown_0x06;        /* +0x06  1 at first: a count of uses */
+    PoseArray parents;           /* +0x08  int16_t */
+} BoneParents;
+_Static_assert(sizeof(BoneParents) == 0x14, "BoneParents size");
+
+/* 0x0023733C: which bone each limb is, and a byte that says to leave the limb out */
+typedef struct {
+    uint32_t  vtable;            /* PoseMapperVtable * */
+    uint16_t  unknown_0x04, unknown_0x06;
+    PoseArray bones;             /* +0x08  int32_t */
+    PoseArray left_out;          /* +0x14  bytes */
+} PoseMapper;
+_Static_assert(offsetof(PoseMapper, left_out) == 0x14, "PoseMapper layout");
+typedef struct {
+    uint32_t delete_self;
+    uint32_t bones_to_limbs;     /* +0x04  (bone pose, limb pose *) */
+    uint32_t limbs_to_bones;     /* +0x08  (limb pose, bone pose *) */
+} PoseMapperVtable;
+
+/* 0x00237338: the transforms of a skeleton's bones */
+typedef struct {
+    uint32_t  vtable;
+    uint16_t  unknown_0x04, unknown_0x06;
+    uint32_t  skeleton;          /* +0x08  BoneParents * */
+    PoseArray transforms;        /* +0x0C  PoseTransform */
+} BonePose;
+_Static_assert(offsetof(BonePose, transforms) == 0x0C, "BonePose layout");
+
+/* ------------------------------------------------ the memory manager */
+
+#define POSE_MEMORY_VA        0x00270A80u        /* -> PoseMemory */
+#define POSE_MEMORY_KIND      0x12u
+#define POSE_MEMORY_TAKE_VA   0x00181520u        /* the only manager's methods */
+#define POSE_MEMORY_GIVE_VA   0x00181540u
+#define POSE_STACK_OPEN_VA    0x000B8D40u
+#define POSE_STACK_CLOSE_VA   0x000B8DB0u
+#define POSE_ARRAY_RESERVE_VA 0x000B9F30u        /* cdecl (array, capacity, element bytes) */
+typedef struct {
+    uint32_t vtable;             /* PoseMemoryVtable * */
+    uint32_t unknown_0x04;
+    uint32_t next;               /* +0x08  the short-lived blocks' stack: its free end */
+    int32_t  left;               /* +0x0C  bytes */
+    uint32_t chunk;              /* +0x10  what is to be freed */
+    uint32_t base;               /* +0x14  the first block of this chunk; 0 when there is no chunk */
+} PoseMemory;
+_Static_assert(offsetof(PoseMemory, base) == 0x14, "PoseMemory layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t take;               /* +0x10  (bytes, kind) -> block */
+    uint32_t give;               /* +0x14  (block, bytes, kind) */
+    uint8_t  unknown_0x18[0x0C];
+    uint32_t stack_open;         /* +0x24  (bytes) -> block: from a new chunk */
+    uint32_t stack_close;        /* +0x28  (block, bytes): back to the chunk before */
+} PoseMemoryVtable;
+_Static_assert(offsetof(PoseMemoryVtable, take) == 0x10, "PoseMemoryVtable layout");
+_Static_assert(offsetof(PoseMemoryVtable, stack_open) == 0x24, "PoseMemoryVtable layout");
+
+/* what the chunk before is remembered by, at the start of a new one */
+typedef struct { uint32_t next, left, chunk, base; } PoseChunkHead;
+enum { POSE_CHUNK_LEAST = 0x1000, POSE_BLOCK_EXTRA = 0x10 };     /* the manager's `take` asks for 16 bytes more */
+
+static const PoseMemoryVtable *pose_memory_vtable(uint32_t memory_va)
+{
+    return GUEST(const PoseMemoryVtable, GUEST(const PoseMemory, memory_va)->vtable);
+}
+
+static uint32_t pose_memory_take(uint32_t bytes)
+{
+    const uint32_t memory = GUEST_U32(POSE_MEMORY_VA), args[2] = { bytes, POSE_MEMORY_KIND };
+    return guest_thiscall(pose_memory_vtable(memory)->take, memory, 2, args);
+}
+
+static void pose_memory_give(uint32_t block, uint32_t bytes)
+{
+    const uint32_t memory = GUEST_U32(POSE_MEMORY_VA), args[3] = { block, bytes, POSE_MEMORY_KIND };
+    guest_thiscall(pose_memory_vtable(memory)->give, memory, 3, args);
+}
+
+static bool pose_memory_is_known(void)
+{
+    const PoseMemoryVtable *methods = pose_memory_vtable(GUEST_U32(POSE_MEMORY_VA));
+    return methods->take == POSE_MEMORY_TAKE_VA && methods->give == POSE_MEMORY_GIVE_VA
+           && methods->stack_open == POSE_STACK_OPEN_VA && methods->stack_close == POSE_STACK_CLOSE_VA;
+}
+
+static int32_t pose_array_room(const PoseArray *array) { return (int32_t)(array->capacity & ~POSE_ARRAY_NOT_OWN); }
+
+/* room for `count` elements: at least twice what there was */
+static void pose_array_reserve(uint32_t array_va, int32_t count, uint32_t element_bytes)
+{
+    const int32_t room = pose_array_room(GUEST(const PoseArray, array_va)), twice = (int32_t)((uint32_t)room * 2u);
+    const uint32_t args[3] = { array_va, (uint32_t)(count >= twice ? count : twice), element_bytes };
+    if (room < count)
+        guest_thiscall(POSE_ARRAY_RESERVE_VA, 0, 3, args);
+}
+
+/* Make an array a copy of another. The old elements are not kept when it has to grow. */
+static void pose_array_assign(PoseArray *to, const PoseArray *from, uint32_t element_bytes)
+{
+    const int32_t room = pose_array_room(to);
+    if (room < from->count) {
+        if (!(to->capacity & POSE_ARRAY_NOT_OWN))
+            pose_memory_give(to->data, (uint32_t)room * element_bytes);
+        to->data = pose_memory_take((uint32_t)from->count * element_bytes);
+        to->capacity = (uint32_t)from->count;
+    }
+    to->count = from->count;
+    for (int32_t i = 0, count = from->count; i < count; i++) {
+        const uint32_t at = (uint32_t)i * element_bytes;
+        memcpy(GUEST(uint8_t, to->data + at), GUEST(const uint8_t, from->data + at), element_bytes);
+    }
+}
+
+/* 0x00127140: construct a skeleton's list of parents from an array of them. */
+#define BONE_PARENTS_VTABLE 0x00237334u
+
+static void bone_parents_construct(BoneParents *list, const PoseArray *parents)
+{
+    list->unknown_0x06 = 1;
+    list->vtable = BONE_PARENTS_VTABLE;
+    list->parents.data = 0;
+    list->parents.count = 0;
+    list->parents.capacity = POSE_ARRAY_NOT_OWN;
+    pose_array_assign(&list->parents, parents, (uint32_t)sizeof(int16_t));
+}
+
+/* thiscall (array); ret 4; eax = the list; two saved registers */
+void ragdoll_glue_bone_parents_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, parents = guest_arg(0);
+    g_esp = entry - 8u;
+    bone_parents_construct(GUEST(BoneParents, self), GUEST(const PoseArray, parents));
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* The object and one allocation, with its block; nothing is freed, the array starts out empty. -1 for
+ * another manager and where the heap has to grow (memory_alloc_16_object_writes). */
+int ragdoll_writes_bone_parents_construct(GuestRange *out, int max)
+{
+    const int32_t count = GUEST(const PoseArray, guest_arg(0))->count;
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(BoneParents));
+    if (count <= 0)
+        return n;
+    if (!pose_memory_is_known())
+        return -1;
+    return memory_alloc_16_object_writes(out, max, n, (uint32_t)count * (uint32_t)sizeof(int16_t) + POSE_BLOCK_EXTRA);
+}
+
+/* 0x00127860, 0x001278F0, 0x001276F0: copy a list of parents, a mapper, a pose: all but the class word. */
+static void bone_parents_assign(BoneParents *to, const BoneParents *from)
+{
+    to->unknown_0x04 = from->unknown_0x04;
+    to->unknown_0x06 = from->unknown_0x06;
+    pose_array_assign(&to->parents, &from->parents, (uint32_t)sizeof(int16_t));
+}
+
+static void pose_mapper_assign(PoseMapper *to, const PoseMapper *from)
+{
+    to->unknown_0x04 = from->unknown_0x04;
+    to->unknown_0x06 = from->unknown_0x06;
+    pose_array_assign(&to->bones, &from->bones, (uint32_t)sizeof(int32_t));
+    pose_array_assign(&to->left_out, &from->left_out, (uint32_t)sizeof(uint8_t));
+}
+
+static void bone_pose_assign(BonePose *to, const BonePose *from)
+{
+    to->unknown_0x04 = from->unknown_0x04;
+    to->unknown_0x06 = from->unknown_0x06;
+    to->skeleton = from->skeleton;
+    pose_array_assign(&to->transforms, &from->transforms, (uint32_t)sizeof(PoseTransform));
+}
+
+/* All three: thiscall (the other one); ret 4; eax = the object. Two saved registers, three for a pose. */
+void ragdoll_glue_bone_parents_assign(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, from = guest_arg(0);
+    g_esp = entry - 8u;
+    bone_parents_assign(GUEST(BoneParents, self), GUEST(const BoneParents, from));
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+void ragdoll_glue_pose_mapper_assign(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, from = guest_arg(0);
+    g_esp = entry - 8u;
+    pose_mapper_assign(GUEST(PoseMapper, self), GUEST(const PoseMapper, from));
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+void ragdoll_glue_bone_pose_assign(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, from = guest_arg(0);
+    g_esp = entry - 0x0Cu;
+    bone_pose_assign(GUEST(BonePose, self), GUEST(const BonePose, from));
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* A free with an allocation after it, for a mapper twice: no one entry state names them. The other
+ * routines with this one call methods of classes that are not bounded. */
+int ragdoll_writes_decline(GuestRange *out, int max) { (void)out; (void)max; return -1; }
+
+/* 0x00127B80, 0x00127BF0: an empty array with room for a number of transforms from the stack of short-lived
+ * blocks, and its end. */
+typedef struct {
+    PoseArray array;             /* +0x00 */
+    uint32_t  block;             /* +0x0C */
+    int32_t   count;             /* +0x10  transforms there is room for */
+} ShortLivedPose;
+_Static_assert(sizeof(ShortLivedPose) == 0x14, "ShortLivedPose size");
+enum { POSE_STACK_ALIGN = 0x10 };
+
+static int32_t short_lived_bytes(int32_t count)
+{
+    return (int32_t)(((uint32_t)count * (uint32_t)sizeof(PoseTransform) + (POSE_STACK_ALIGN - 1u))
+                     & ~(POSE_STACK_ALIGN - 1u));
+}
+
+static uint32_t short_lived_take(int32_t count)
+{
+    const uint32_t memory_va = GUEST_U32(POSE_MEMORY_VA), bytes = (uint32_t)short_lived_bytes(count);
+    PoseMemory *memory = GUEST(PoseMemory, memory_va);
+    if ((int32_t)bytes > memory->left)
+        return guest_thiscall(pose_memory_vtable(memory_va)->stack_open, memory_va, 1, &bytes);
+    const uint32_t block = memory->next;
+    memory->next = block + bytes;
+    memory->left -= (int32_t)bytes;
+    return block;
+}
+
+static void short_lived_pose_construct(ShortLivedPose *pose, int32_t count)
+{
+    pose->array.data = 0;
+    pose->array.count = 0;
+    pose->array.capacity = POSE_ARRAY_NOT_OWN;
+    const uint32_t block = short_lived_take(count);
+    pose->array.data = block;
+    pose->block = block;
+    pose->count = count;
+    pose->array.capacity = (uint32_t)count | POSE_ARRAY_NOT_OWN;
+}
+
+/* thiscall (count); ret 4; eax = the pose; two saved registers */
+void ragdoll_glue_short_lived_pose_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const int32_t count = (int32_t)guest_arg(0);
+    g_esp = entry - 8u;
+    short_lived_pose_construct(GUEST(ShortLivedPose, self), count);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+/* the manager's four words about its chunk: next, left, chunk, base */
+static int pose_stack_ranges(GuestRange *out, int max, int n)
+{
+    return add_write_range(out, max, n, GUEST_U32(POSE_MEMORY_VA) + (uint32_t)offsetof(PoseMemory, next),
+                           sizeof(PoseMemory) - offsetof(PoseMemory, next));
+}
+
+/* The pose and the manager's words. When the chunk is full also the allocation of a new one, declared with
+ * its block, whose head is written; -1 only where memory_alloc_16_object_writes declines. */
+int ragdoll_writes_short_lived_pose_construct(GuestRange *out, int max)
+{
+    const PoseMemory *memory = GUEST(const PoseMemory, GUEST_U32(POSE_MEMORY_VA));
+    const int32_t bytes = short_lived_bytes((int32_t)guest_arg(0));
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(ShortLivedPose));
+    n = pose_stack_ranges(out, max, n);
+    if (bytes <= memory->left)
+        return n;
+    if (!pose_memory_is_known())
+        return -1;
+    const uint32_t chunk = (uint32_t)(bytes > POSE_CHUNK_LEAST ? bytes : POSE_CHUNK_LEAST);
+    return memory_alloc_16_object_writes(out, max, n, chunk + (uint32_t)sizeof(PoseChunkHead) + POSE_BLOCK_EXTRA);
+}
+
+/* does the block go back by closing the chunk? When it is the chunk's first, or there is no chunk */
+static bool short_lived_closes_chunk(const ShortLivedPose *pose, const PoseMemory *memory)
+{
+    return short_lived_bytes(pose->count) != 0 && (pose->block == memory->base || memory->base == 0);
+}
+
+static void short_lived_pose_destroy(const ShortLivedPose *pose)
+{
+    const uint32_t memory_va = GUEST_U32(POSE_MEMORY_VA), bytes = (uint32_t)short_lived_bytes(pose->count);
+    PoseMemory *memory = GUEST(PoseMemory, memory_va);
+    if (short_lived_closes_chunk(pose, memory)) {
+        const uint32_t args[2] = { pose->block, bytes };
+        guest_thiscall(pose_memory_vtable(memory_va)->stack_close, memory_va, 2, args);
+    } else {
+        memory->next -= bytes;
+        memory->left += (int32_t)bytes;
+    }
+    if (!(pose->array.capacity & POSE_ARRAY_NOT_OWN))
+        pose_memory_give(pose->array.data, (uint32_t)pose_array_room(&pose->array) * (uint32_t)sizeof(PoseTransform));
+}
+
+/* thiscall; plain ret; two saved registers; no caller reads a result */
+void ragdoll_glue_short_lived_pose_destroy(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    short_lived_pose_destroy(GUEST(const ShortLivedPose, g_ecx));
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* The manager's words, and up to two frees: the chunk, and the array's own block when it outgrew the room. */
+int ragdoll_writes_short_lived_pose_destroy(GuestRange *out, int max)
+{
+    const ShortLivedPose *pose = GUEST(const ShortLivedPose, g_ecx);
+    const PoseMemory *memory = GUEST(const PoseMemory, GUEST_U32(POSE_MEMORY_VA));
+    const bool closes = short_lived_closes_chunk(pose, memory);
+    const uint32_t own = pose->array.capacity & POSE_ARRAY_NOT_OWN ? 0 : pose->array.data;
+    const uint32_t chunk = closes ? memory->base - (uint32_t)sizeof(PoseChunkHead) : 0;
+    const int n = pose_stack_ranges(out, max, 0);
+    if (!pose_memory_is_known())
+        return -1;
+    if (own && chunk)
+        return memory_free_two_writes(out, max, n, chunk, own);
+    return own || chunk ? memory_free_writes(out, max, n, own ? own : chunk) : n;
+}
+
+/* ------------------------------------------------ the ragdoll */
+
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t name;               /* +0x04  the CRC of its name */
+    uint8_t  unknown_0x08[0x18];
+    uint32_t position[3];        /* +0x20  floats, as bits */
+    uint8_t  unknown_0x2C[0x14];
+    uint32_t orientation[4];     /* +0x40 */
+    uint8_t  unknown_0x50[0xA0];
+} SkeletonBone;
+_Static_assert(offsetof(SkeletonBone, position) == 0x20, "SkeletonBone layout");
+_Static_assert(offsetof(SkeletonBone, orientation) == 0x40, "SkeletonBone layout");
+_Static_assert(sizeof(SkeletonBone) == 0xF0, "SkeletonBone size");
+typedef struct { uint8_t unknown_0x00[0x4C]; uint32_t bones; } DrawnSkeleton;          /* +0x4C  SkeletonBone[] */
+_Static_assert(offsetof(DrawnSkeleton, bones) == 0x4C, "DrawnSkeleton layout");
+
+/* how hard the ragdoll pulls one limb towards a pose; which number is which is not known */
+typedef struct { float gain[3], limit[2]; } LimbPull;
+_Static_assert(sizeof(LimbPull) == 0x14, "LimbPull size");
+
+/* 0x00237368, and 0x00237C18, which can pull its limbs towards a pose (+0x188 on) */
+typedef struct {
+    uint32_t  vtable;
+    uint8_t   unknown_0x04[0x14];
+    uint32_t  entities;          /* +0x18  addresses */
+    uint32_t  entity_count;      /* +0x1C */
+    uint8_t   unknown_0x20[0x40];
+    uint32_t  position[3];       /* +0x60  floats, as bits: where its owner is */
+    uint32_t  orientation[4];    /* +0x6C */
+    uint8_t   unknown_0x7C[0x0C];
+    uint32_t  limbs;             /* +0x88  addresses of body objects */
+    uint8_t   unknown_0x8C[8];
+    uint32_t  class_name;        /* +0x94  a CRC */
+    uint8_t   unknown_0x98[4];
+    uint8_t   is_made;           /* +0x9C */
+    uint8_t   unknown_0x9D[0x0B];
+    uint32_t  motor;             /* +0xA8 */
+    uint8_t   unknown_0xAC[0x28];
+    PoseMapper mapper;           /* +0xD4 */
+    uint8_t   unknown_0xF4[0x1C];
+    uint32_t  owner;             /* +0x110  PlacedOwner * */
+    uint32_t  skeleton;          /* +0x114  DrawnSkeleton * */
+    uint8_t   unknown_0x118[4];
+    uint32_t  limb_count;        /* +0x11C */
+    uint32_t  bone_count;        /* +0x120 */
+    uint8_t   unknown_0x124[0x24];
+    PoseArray corrections;       /* +0x148  for each bone the address of a matrix, or 0 */
+    uint8_t   moves_bones;       /* +0x154  the pose's positions count, not only its turns */
+    uint8_t   has_root;          /* +0x155  bone 1 stays in place and the owner is moved instead */
+    uint8_t   unknown_0x156[0x0A];
+    uint32_t  saved_position[3];     /* +0x160  where the owner is to be put */
+    uint32_t  saved_orientation[4];  /* +0x16C */
+    uint8_t   unknown_0x17C[0x0C];
+    uint32_t  pulls;             /* +0x188  LimbPull[limb_count] */
+    uint32_t  pull_rate;         /* +0x18C  a float; the motor is handed 1 / this */
+} Ragdoll;
+_Static_assert(offsetof(Ragdoll, position) == 0x60, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, limbs) == 0x88, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, class_name) == 0x94, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, is_made) == 0x9C, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, motor) == 0xA8, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, mapper) == 0xD4, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, owner) == 0x110, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, limb_count) == 0x11C, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, corrections) == 0x148, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, moves_bones) == 0x154, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, saved_position) == 0x160, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, saved_orientation) == 0x16C, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, pulls) == 0x188, "Ragdoll layout");
+_Static_assert(offsetof(Ragdoll, pull_rate) == 0x18C, "Ragdoll layout");
+
+/* the part of a character or a thing that knows where it is */
+typedef struct { uint8_t unknown_0x00[0x18]; uint32_t place; } PlacedOwner;            /* +0x18  that part's vtable */
+_Static_assert(offsetof(PlacedOwner, place) == 0x18, "PlacedOwner layout");
+typedef struct {
+    uint32_t position;           /* +0x00  () -> three floats */
+    uint32_t orientation;        /* +0x04  () -> four floats */
+    uint32_t set_position;       /* +0x08  (three floats *, 1) */
+    uint32_t set_orientation;    /* +0x0C  (four floats *, 1) */
+} OwnerPlaceVtable;
+#define OWNER_POSITION_VA    0x00011F20u         /* the only method of all the classes: an address in the owner's node */
+#define OWNER_ORIENTATION_VA 0x00011F30u
+
+/* of a limb's body object (class 0x002377C8, contact.c) */
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t get_position;       /* +0x1C  (three floats *) */
+    uint32_t position;           /* +0x20  () -> three floats */
+    uint8_t  unknown_0x24[0x0C];
+    uint32_t get_orientation;    /* +0x30  (four floats *) */
+    uint32_t orientation;        /* +0x34  () -> four floats */
+} LimbPlaceVtable;
+_Static_assert(offsetof(LimbPlaceVtable, position) == 0x20, "LimbPlaceVtable layout");
+_Static_assert(offsetof(LimbPlaceVtable, get_orientation) == 0x30, "LimbPlaceVtable layout");
+#define LIMB_GET_POSITION_VA    0x0012C3E0u
+#define LIMB_POSITION_VA        0x0012C340u
+#define LIMB_GET_ORIENTATION_VA 0x0012C480u
+#define LIMB_ORIENTATION_VA     0x0012CE10u
+/* what a limb keeps of the answers */
+typedef struct { uint8_t unknown_0x00[0x2C]; uint32_t position[3], orientation[4]; } LimbKeptPlace;
+_Static_assert(offsetof(LimbKeptPlace, orientation) == 0x38, "LimbKeptPlace layout");
+
+#define RAGDOLL_ORIGIN_VA  0x00278BECu           /* three floats */
+#define RAGDOLL_NO_TURN_VA 0x002509CCu           /* four floats: 0, 0, 0, 1 */
+#define MATRIX_FROM_PLACE_VA 0x000D5FD0u         /* thiscall (matrix), (position, quaternion, scale) */
+#define MATRIX_INVERSE_VA  0x000D6110u           /* registers: out, matrix */
+#define MATRIX_MULTIPLY_VA 0x000D6480u           /* registers: out, a; (b) */
+#define MATRIX_TO_QUAT_VA  0x000D5710u           /* registers: out, matrix */
+#define QUAT_TO_MATRIX_VA  0x000D58C0u           /* registers: out, quaternion */
+#define QUAT_NORMALIZE_VA  0x000D5CC0u           /* thiscall (quaternion) */
+typedef struct { float row[4][4]; } RagdollMatrix;
+
+static const OwnerPlaceVtable *owner_place_vtable(uint32_t owner)
+{
+    return GUEST(const OwnerPlaceVtable, GUEST(const PlacedOwner, owner)->place);
+}
+static uint32_t owner_place(uint32_t owner) { return owner + (uint32_t)offsetof(PlacedOwner, place); }
+
+static uint32_t first_limb(const Ragdoll *ragdoll) { return GUEST_U32(ragdoll->limbs); }
+static const LimbPlaceVtable *limb_place_vtable(uint32_t limb) { return GUEST(const LimbPlaceVtable, GUEST_U32(limb)); }
+
+static uint32_t bone_address(const Ragdoll *ragdoll, uint32_t index)
+{
+    return GUEST(const DrawnSkeleton, ragdoll->skeleton)->bones + index * (uint32_t)sizeof(SkeletonBone);
+}
+
+/* 0x00126190: put the owner where the ragdoll was saved to be. The ragdoll notes only the position (kept). */
+static void ragdoll_put_owner_back(uint32_t ragdoll_va)
+{
+    Ragdoll *ragdoll = GUEST(Ragdoll, ragdoll_va);
+    const uint32_t position[2] = { ragdoll_va + (uint32_t)offsetof(Ragdoll, saved_position), 1 };
+    const uint32_t orientation[2] = { ragdoll_va + (uint32_t)offsetof(Ragdoll, saved_orientation), 1 };
+    memcpy(ragdoll->position, ragdoll->saved_position, sizeof ragdoll->position);
+    guest_thiscall(owner_place_vtable(ragdoll->owner)->set_position, owner_place(ragdoll->owner), 2, position);
+    guest_thiscall(owner_place_vtable(ragdoll->owner)->set_orientation, owner_place(ragdoll->owner), 2, orientation);
+}
+
+/* thiscall; plain ret; one saved register; no caller reads a result */
+void ragdoll_glue_put_owner_back(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    ragdoll_put_owner_back(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x001261E0, 0x001261F0, 0x00126200: ask the motor for the limbs' pose; turn a pose of the bones into one of
+ * the limbs and back. */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t limb_pose; } RagdollMotorVtable;    /* +0x08  (pose *) */
+_Static_assert(offsetof(RagdollMotorVtable, limb_pose) == 8, "RagdollMotorVtable layout");
+
+static void ragdoll_limb_pose(const Ragdoll *ragdoll, uint32_t pose)
+{
+    guest_thiscall(GUEST(const RagdollMotorVtable, GUEST_U32(ragdoll->motor))->limb_pose, ragdoll->motor, 1, &pose);
+}
+
+static void ragdoll_bones_to_limbs(uint32_t ragdoll_va, uint32_t bone_pose, uint32_t limb_pose)
+{
+    const uint32_t mapper = ragdoll_va + (uint32_t)offsetof(Ragdoll, mapper), args[2] = { bone_pose, limb_pose };
+    guest_thiscall(GUEST(const PoseMapperVtable, GUEST_U32(mapper))->bones_to_limbs, mapper, 2, args);
+}
+
+static void ragdoll_limbs_to_bones(uint32_t ragdoll_va, uint32_t limb_pose, uint32_t bone_pose)
+{
+    const uint32_t mapper = ragdoll_va + (uint32_t)offsetof(Ragdoll, mapper), args[2] = { limb_pose, bone_pose };
+    guest_thiscall(GUEST(const PoseMapperVtable, GUEST_U32(mapper))->limbs_to_bones, mapper, 2, args);
+}
+
+/* Tail jumps whose targets pop the caller's arguments: one for the motor (0x00189730, ret 4), two for the
+ * mapper (0x00189E70 and 0x00189FA0, ret 8). The caller, 0x00133B70, reads no result. */
+void ragdoll_glue_limb_pose(void)      { ragdoll_limb_pose(GUEST(const Ragdoll, g_ecx), guest_arg(0)); guest_return(4); }
+void ragdoll_glue_bones_to_limbs(void) { ragdoll_bones_to_limbs(g_ecx, guest_arg(0), guest_arg(1)); guest_return(8); }
+void ragdoll_glue_limbs_to_bones(void) { ragdoll_limbs_to_bones(g_ecx, guest_arg(0), guest_arg(1)); guest_return(8); }
+
+/* 0x00126210, 0x00126230 (slots +0x4C, +0x54): where the ragdoll's owner is, and how it is turned. */
+static void ragdoll_position(const Ragdoll *ragdoll, uint32_t *out)
+{
+    for (int i = 0; i < 3; i++)
+        out[i] = ragdoll->position[i];
+}
+
+static void ragdoll_orientation(const Ragdoll *ragdoll, uint32_t *out)
+{
+    for (int i = 0; i < 4; i++)
+        out[i] = ragdoll->orientation[i];
+}
+
+/* thiscall (out); ret 4; eax = out */
+void ragdoll_glue_position(void)
+{
+    const uint32_t out = guest_arg(0);
+    ragdoll_position(GUEST(const Ragdoll, g_ecx), GUEST(uint32_t, out));
+    g_eax = out;
+    guest_return(4);
+}
+
+void ragdoll_glue_orientation(void)
+{
+    const uint32_t out = guest_arg(0);
+    ragdoll_orientation(GUEST(const Ragdoll, g_ecx), GUEST(uint32_t, out));
+    g_eax = out;
+    guest_return(4);
+}
+
+int ragdoll_writes_position(GuestRange *out, int max)    { return add_write_range(out, max, 0, guest_arg(0), 3 * sizeof(uint32_t)); }
+int ragdoll_writes_orientation(GuestRange *out, int max) { return add_write_range(out, max, 0, guest_arg(0), 4 * sizeof(uint32_t)); }
+
+/* 0x00126300: where the owner has to stand for bone 1 of the skeleton to be where the first limb's body is:
+ *     owner = inverse(bone 1 in the model) * (the limb in the world)
+ * Nothing is done for a skeleton of one bone. */
+typedef struct {
+    uint8_t       unknown_0x00[0x14];
+    float         scale[3];      /* +0x14 */
+    RagdollMatrix owner;         /* +0x20 */
+    RagdollMatrix bone;          /* +0x60 */
+    RagdollMatrix limb;          /* +0xA0 */
+    RagdollMatrix bone_inverse;  /* +0xE0 */
+} OwnerPlaceFrame;
+_Static_assert(offsetof(OwnerPlaceFrame, owner) == 0x20, "OwnerPlaceFrame layout");
+_Static_assert(sizeof(OwnerPlaceFrame) == 0x120, "OwnerPlaceFrame size");
+
+static void owner_place_matrix(uint32_t frame_va, uint32_t matrix, uint32_t position, uint32_t orientation)
+{
+    const uint32_t args[3] = { position, orientation, frame_va + (uint32_t)offsetof(OwnerPlaceFrame, scale) };
+    float *scale = GUEST(OwnerPlaceFrame, frame_va)->scale;
+    scale[0] = scale[1] = scale[2] = *GUEST(const float, GAME_FLOAT_1_VA);
+    guest_thiscall(MATRIX_FROM_PLACE_VA, matrix, 3, args);
+}
+
+static void ragdoll_owner_place(const Ragdoll *ragdoll, uint32_t position, uint32_t orientation, uint32_t frame_va)
+{
+    const uint32_t owner = frame_va + (uint32_t)offsetof(OwnerPlaceFrame, owner);
+    const uint32_t bone = frame_va + (uint32_t)offsetof(OwnerPlaceFrame, bone);
+    const uint32_t limb = frame_va + (uint32_t)offsetof(OwnerPlaceFrame, limb);
+    const uint32_t bone_inverse = frame_va + (uint32_t)offsetof(OwnerPlaceFrame, bone_inverse);
+    if (ragdoll->bone_count <= 1)
+        return;
+    const uint32_t root = bone_address(ragdoll, 1);
+    owner_place_matrix(frame_va, bone, root + (uint32_t)offsetof(SkeletonBone, position),
+                       root + (uint32_t)offsetof(SkeletonBone, orientation));
+    guest_call(MATRIX_INVERSE_VA, bone_inverse, bone, 0, NULL);
+    guest_thiscall(limb_place_vtable(first_limb(ragdoll))->get_position, first_limb(ragdoll), 1, &position);
+    guest_thiscall(limb_place_vtable(first_limb(ragdoll))->get_orientation, first_limb(ragdoll), 1, &orientation);
+    owner_place_matrix(frame_va, limb, position, orientation);
+    guest_call(MATRIX_MULTIPLY_VA, owner, bone_inverse, 1, &limb);
+    memcpy(GUEST(uint32_t, position), GUEST(const OwnerPlaceFrame, frame_va)->owner.row[3], 3 * sizeof(uint32_t));
+    guest_call(MATRIX_TO_QUAT_VA, orientation, owner, 0, NULL);
+}
+
+/* thiscall (three floats *, four floats *); ret 8. The 16-byte aligned frame is 0x118 bytes and two saved
+ * registers. 0x00133B70 reads no result; 0x00128920, the other caller, hands up what is left in eax, for a
+ * slot (+0x64) whose other method, 0x00133B70, has no result either. */
+void ragdoll_glue_owner_place(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, position = guest_arg(0), orientation = guest_arg(1);
+    const uint32_t frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(OwnerPlaceFrame);
+    g_esp = frame;
+    ragdoll_owner_place(GUEST(const Ragdoll, self), position, orientation, frame);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* The two results, and the orientation that a limb keeps when it is asked for its position (0x0012C3E0 of
+ * class 0x002377C8, the class of every limb seen; -1 for another). */
+int ragdoll_writes_owner_place(GuestRange *out, int max)
+{
+    const Ragdoll *ragdoll = GUEST(const Ragdoll, g_ecx);
+    int n = add_write_range(out, max, 0, guest_arg(0), 3 * sizeof(uint32_t));
+    n = add_write_range(out, max, n, guest_arg(1), 4 * sizeof(uint32_t));
+    if (ragdoll->bone_count <= 1)
+        return n;
+    const uint32_t limb = first_limb(ragdoll);
+    const LimbPlaceVtable *methods = limb_place_vtable(limb);
+    if (methods->get_position != LIMB_GET_POSITION_VA || methods->get_orientation != LIMB_GET_ORIENTATION_VA
+        || methods->orientation != LIMB_ORIENTATION_VA)
+        return -1;
+    return add_write_range(out, max, n, limb + (uint32_t)offsetof(LimbKeptPlace, orientation), 4 * sizeof(uint32_t));
+}
+
+/* Some bones of one class of character are modelled the other way round than their limbs: their turn gets a
+ * correction, a matrix, on the way in and out. Both routines below have the two matrices at the same place. */
+typedef struct {
+    uint8_t       unknown_0x00[0x14];
+    uint32_t      read_turn[4];      /* +0x14  0x00126EF0 */
+    uint8_t       unknown_0x24[0x0C];
+    RagdollMatrix turn;              /* +0x30 */
+    RagdollMatrix corrected;         /* +0x70 */
+} CorrectionFrame;
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t set_turn[4]; } CorrectionFrameSet;  /* +0x20  0x00126410 */
+_Static_assert(offsetof(CorrectionFrame, read_turn) == 0x14, "CorrectionFrame layout");
+_Static_assert(offsetof(CorrectionFrame, turn) == 0x30, "CorrectionFrame layout");
+_Static_assert(sizeof(CorrectionFrame) == 0xB0, "CorrectionFrame size");
+_Static_assert(offsetof(CorrectionFrameSet, set_turn) == 0x20, "CorrectionFrameSet layout");
+
+/* `turn_va`: the quaternion, changed in place:  turn = normalize(correction * turn) */
+static void bone_turn_correct(const Ragdoll *ragdoll, uint32_t index, uint32_t turn_va, uint32_t frame_va)
+{
+    const uint32_t turn = frame_va + (uint32_t)offsetof(CorrectionFrame, turn);
+    const uint32_t corrected = frame_va + (uint32_t)offsetof(CorrectionFrame, corrected);
+    if (GUEST(const uint32_t, ragdoll->corrections.data)[index]) {
+        guest_call(QUAT_TO_MATRIX_VA, turn, turn_va, 0, NULL);
+        guest_call(MATRIX_MULTIPLY_VA, corrected, GUEST(const uint32_t, ragdoll->corrections.data)[index], 1, &turn);
+        guest_call(MATRIX_TO_QUAT_VA, turn_va, corrected, 0, NULL);
+    }
+    guest_thiscall(QUAT_NORMALIZE_VA, turn_va, 0, NULL);
+}
+
+/* 0x00126410: give a pose of the bones to the drawn skeleton. Bone 0 stays at the origin; so does bone 1 of a
+ * ragdoll with a root, whose place the ragdoll notes from the first limb's body. */
+static void bone_to_origin(uint32_t bone_va)
+{
+    SkeletonBone *bone = GUEST(SkeletonBone, bone_va);
+    memcpy(bone->position, GUEST(const uint32_t, RAGDOLL_ORIGIN_VA), sizeof bone->position);
+    memcpy(bone->orientation, GUEST(const uint32_t, RAGDOLL_NO_TURN_VA), sizeof bone->orientation);
+}
+
+static void ragdoll_note_limb_place(Ragdoll *ragdoll)
+{
+    uint32_t answer = guest_thiscall(limb_place_vtable(first_limb(ragdoll))->position, first_limb(ragdoll), 0, NULL);
+    memcpy(ragdoll->position, GUEST(const uint32_t, answer), sizeof ragdoll->position);
+    answer = guest_thiscall(limb_place_vtable(first_limb(ragdoll))->orientation, first_limb(ragdoll), 0, NULL);
+    memcpy(ragdoll->orientation, GUEST(const uint32_t, answer), sizeof ragdoll->orientation);
+}
+
+static void ragdoll_pose_to_bones(Ragdoll *ragdoll, const PoseArray *pose, uint32_t frame_va)
+{
+    const uint32_t turn_va = frame_va + (uint32_t)offsetof(CorrectionFrameSet, set_turn);
+    uint32_t *turn = GUEST(uint32_t, turn_va), first = 1;
+    bone_to_origin(bone_address(ragdoll, 0));
+    if (ragdoll->has_root) {
+        bone_to_origin(bone_address(ragdoll, 1));
+        ragdoll_note_limb_place(ragdoll);
+        first = 2;
+    }
+    for (uint32_t i = first; i < (uint32_t)pose->count; i++) {
+        SkeletonBone *bone = GUEST(SkeletonBone, bone_address(ragdoll, i));
+        memcpy(turn, GUEST(const PoseTransform, pose->data)[i].orientation, sizeof bone->orientation);
+        bone_turn_correct(ragdoll, i, turn_va, frame_va);
+        if (ragdoll->moves_bones)
+            memcpy(bone->position, GUEST(const PoseTransform, pose->data)[i].position, sizeof bone->position);
+        memcpy(bone->orientation, turn, sizeof bone->orientation);
+    }
+}
+
+/* thiscall (array of transforms); ret 4. The 16-byte aligned frame is 0xA4 bytes and three saved registers. No
+ * caller reads a result (0x001338B0, slot +0x5C, hands it up; the slot is 0x00029B30 in the other classes,
+ * which does nothing). */
+void ragdoll_glue_pose_to_bones(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, pose = guest_arg(0);
+    const uint32_t frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(CorrectionFrame);
+    g_esp = frame;
+    ragdoll_pose_to_bones(GUEST(Ragdoll, self), GUEST(const PoseArray, pose), frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+static int bone_place_ranges(GuestRange *out, int max, int n, uint32_t bone)
+{
+    return add_write_range(out, max, n, bone + (uint32_t)offsetof(SkeletonBone, position),
+                           offsetof(SkeletonBone, unknown_0x50) - offsetof(SkeletonBone, position));
+}
+
+static int ragdoll_place_ranges(GuestRange *out, int max, int n, uint32_t ragdoll_va)
+{
+    return add_write_range(out, max, n, ragdoll_va + (uint32_t)offsetof(Ragdoll, position),
+                           offsetof(Ragdoll, unknown_0x7C) - offsetof(Ragdoll, position));
+}
+
+/* Each bone's place; with a root the ragdoll's own and what the first limb keeps of its answers (class
+ * 0x002377C8, -1 for another). */
+int ragdoll_writes_pose_to_bones(GuestRange *out, int max)
+{
+    const Ragdoll *ragdoll = GUEST(const Ragdoll, g_ecx);
+    const uint32_t count = (uint32_t)GUEST(const PoseArray, guest_arg(0))->count, first = ragdoll->has_root ? 2 : 1;
+    int n = 0;
+    for (uint32_t i = 0; i < first || i < count; i++)
+        if ((n = bone_place_ranges(out, max, n, bone_address(ragdoll, i))) < 0)
+            return -1;
+    if (!ragdoll->has_root)
+        return n;
+    const uint32_t limb = first_limb(ragdoll);
+    const LimbPlaceVtable *methods = limb_place_vtable(limb);
+    if (methods->position != LIMB_POSITION_VA || methods->orientation != LIMB_ORIENTATION_VA)
+        return -1;
+    n = ragdoll_place_ranges(out, max, n, g_ecx);
+    return add_write_range(out, max, n, limb + (uint32_t)offsetof(LimbKeptPlace, position),
+                           sizeof(LimbKeptPlace) - offsetof(LimbKeptPlace, position));
+}
+
+/* 0x00126EF0: read the pose of the bones off the drawn skeleton. Transform 0 is where the owner is, noted in
+ * the ragdoll too; transform 1 of a ragdoll with a root is no turn at the origin. */
+static void ragdoll_note_owner_place(Ragdoll *ragdoll)
+{
+    uint32_t answer = guest_thiscall(owner_place_vtable(ragdoll->owner)->position, owner_place(ragdoll->owner), 0, NULL);
+    memcpy(ragdoll->position, GUEST(const uint32_t, answer), sizeof ragdoll->position);
+    answer = guest_thiscall(owner_place_vtable(ragdoll->owner)->orientation, owner_place(ragdoll->owner), 0, NULL);
+    memcpy(ragdoll->orientation, GUEST(const uint32_t, answer), sizeof ragdoll->orientation);
+}
+
+static void pose_transform_set(PoseTransform *transform, const uint32_t *position, const uint32_t *orientation)
+{
+    memcpy(transform->position, position, 3 * sizeof(uint32_t));
+    transform->position[3] = 0;
+    memcpy(transform->orientation, orientation, sizeof transform->orientation);
+}
+
+static void ragdoll_pose_from_bones(Ragdoll *ragdoll, uint32_t pose_va, uint32_t frame_va)
+{
+    PoseArray *pose = GUEST(PoseArray, pose_va);
+    CorrectionFrame *frame = GUEST(CorrectionFrame, frame_va);
+    const int32_t bones = (int32_t)ragdoll->bone_count;
+    uint32_t position[3], first = 1;
+    pose_array_reserve(pose_va, bones, (uint32_t)sizeof(PoseTransform));
+    pose->count = bones;
+    ragdoll_note_owner_place(ragdoll);
+    pose_transform_set(GUEST(PoseTransform, pose->data), ragdoll->position, ragdoll->orientation);
+    if (ragdoll->has_root) {
+        PoseTransform *root = &GUEST(PoseTransform, pose->data)[1];
+        memset(root, 0, sizeof *root);
+        root->orientation[3] = GUEST_U32(GAME_FLOAT_1_VA);
+        first = 2;
+    }
+    for (uint32_t i = first; i < (uint32_t)pose->count; i++) {
+        const SkeletonBone *bone = GUEST(const SkeletonBone, bone_address(ragdoll, i));
+        memcpy(position, bone->position, sizeof position);
+        memcpy(frame->read_turn, bone->orientation, sizeof frame->read_turn);
+        bone_turn_correct(ragdoll, i, frame_va + (uint32_t)offsetof(CorrectionFrame, read_turn), frame_va);
+        pose_transform_set(&GUEST(PoseTransform, pose->data)[i], position, frame->read_turn);
+    }
+}
+
+/* thiscall (array of transforms *); ret 4; the frame as above; no caller reads a result */
+void ragdoll_glue_pose_from_bones(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, pose = guest_arg(0);
+    const uint32_t frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(CorrectionFrame);
+    g_esp = frame;
+    ragdoll_pose_from_bones(GUEST(Ragdoll, self), pose, frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The array's count and transforms, and the ragdoll's own place. -1 when the array has to grow, which the
+ * callers rule out by making it with room for all bones (0x00127B80), and for an owner of another kind. */
+int ragdoll_writes_pose_from_bones(GuestRange *out, int max)
+{
+    const Ragdoll *ragdoll = GUEST(const Ragdoll, g_ecx);
+    const uint32_t pose_va = guest_arg(0), first = ragdoll->has_root ? 2 : 1;
+    const PoseArray *pose = GUEST(const PoseArray, pose_va);
+    const uint32_t transforms = ragdoll->bone_count > first ? ragdoll->bone_count : first;
+    const OwnerPlaceVtable *methods = owner_place_vtable(ragdoll->owner);
+    if (pose_array_room(pose) < (int32_t)ragdoll->bone_count || methods->position != OWNER_POSITION_VA
+        || methods->orientation != OWNER_ORIENTATION_VA)
+        return -1;
+    int n = add_write_range(out, max, 0, pose_va, sizeof(PoseArray));
+    n = ragdoll_place_ranges(out, max, n, g_ecx);
+    return add_write_range(out, max, n, pose->data, transforms * (uint32_t)sizeof(PoseTransform));
+}
+
+/* 0x00127790: find the bones that need a correction: two, known by name, of one class of character. */
+#define CORRECTED_CLASS         0x98C0517Fu      /* CRCs; the names are not known */
+#define CORRECTED_BONE_1        0xFBE65802u
+#define CORRECTED_BONE_2        0xE1A14C3Bu
+#define CORRECTION_1_VA         0x002593C0u      /* a matrix: x and y turned round */
+#define CORRECTION_2_VA         0x00259380u      /* a matrix: x and z turned round */
+
+static void corrections_resize(uint32_t corrections_va, int32_t old_count, int32_t count)
+{
+    const PoseArray *corrections = GUEST(const PoseArray, corrections_va);
+    if (count <= old_count)
+        return;
+    pose_array_reserve(corrections_va, count, (uint32_t)sizeof(uint32_t));
+    for (int32_t i = old_count; i < count; i++)
+        GUEST(uint32_t, corrections->data)[i] = 0;
+}
+
+static void ragdoll_find_corrections(uint32_t ragdoll_va)
+{
+    Ragdoll *ragdoll = GUEST(Ragdoll, ragdoll_va);
+    const int32_t bones = (int32_t)ragdoll->bone_count;
+    corrections_resize(ragdoll_va + (uint32_t)offsetof(Ragdoll, corrections), ragdoll->corrections.count, bones);
+    ragdoll->corrections.count = bones;
+    for (uint32_t i = 0; i < ragdoll->bone_count; i++) {
+        const uint32_t name = GUEST(const SkeletonBone, bone_address(ragdoll, i))->name;
+        uint32_t *correction = &GUEST(uint32_t, ragdoll->corrections.data)[i];
+        if (*correction)
+            *correction = 0;
+        if (ragdoll->class_name != CORRECTED_CLASS)
+            continue;
+        if (name == CORRECTED_BONE_1)
+            *correction = CORRECTION_1_VA;
+        else if (name == CORRECTED_BONE_2)
+            *correction = CORRECTION_2_VA;
+    }
+}
+
+/* thiscall; plain ret; four saved registers; neither caller reads a result. The array grows once for each
+ * ragdoll, at its first call: ragdoll_writes_decline. */
+void ragdoll_glue_find_corrections(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x10u;
+    ragdoll_find_corrections(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x001337D0: every limb is pulled with full strength again. */
+#define PULL_LIMIT_VA 0x0022A9F8u                /* 10000.0f */
+
+static void ragdoll_reset_pulls(const Ragdoll *ragdoll)
+{
+    const float one = *GUEST(const float, GAME_FLOAT_1_VA), limit = *GUEST(const float, PULL_LIMIT_VA);
+    for (uint32_t i = 0; i < ragdoll->limb_count; i++) {
+        LimbPull *pull = &GUEST(LimbPull, ragdoll->pulls)[i];
+        pull->gain[0] = pull->gain[1] = pull->gain[2] = one;
+        pull->limit[0] = pull->limit[1] = limit;
+    }
+}
+
+/* thiscall; plain ret; both callers put their own result in eax */
+void ragdoll_glue_reset_pulls(void)
+{
+    ragdoll_reset_pulls(GUEST(const Ragdoll, g_ecx));
+    guest_return(0);
+}
+
+/* the array; and its address, which is not written, for a ragdoll without limbs */
+int ragdoll_writes_reset_pulls(GuestRange *out, int max)
+{
+    const Ragdoll *ragdoll = GUEST(const Ragdoll, g_ecx);
+    const int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Ragdoll, pulls), sizeof(uint32_t));
+    if (ragdoll->limb_count > READABLE_SNAP_BYTES / sizeof(LimbPull))
+        return -1;
+    return add_write_range(out, max, n, ragdoll->pulls, ragdoll->limb_count * (uint32_t)sizeof(LimbPull));
+}
+
+/* 0x001338D0 (slot +0x58 of 0x00237C18): start from the pose on the screen, as the plain ragdoll does. */
+#define RAGDOLL_START_VA 0x00127E50u             /* thiscall () */
+
+static void pulled_ragdoll_start(uint32_t ragdoll) { guest_thiscall(RAGDOLL_START_VA, ragdoll, 0, NULL); }
+
+/* a tail jump with a plain ret; the slot's callers read no result */
+void ragdoll_glue_pulled_start(void)
+{
+    pulled_ragdoll_start(g_ecx);
+    guest_return(0);
+}
+
+/* 0x001338E0 (slot +0x60 of the same): how fast the limbs are pulled. `rate`: a float's bits */
+static void ragdoll_set_pull_rate(Ragdoll *ragdoll, uint32_t rate) { ragdoll->pull_rate = rate; }
+
+/* thiscall (float); ret 4; eax is left alone */
+void ragdoll_glue_set_pull_rate(void)
+{
+    ragdoll_set_pull_rate(GUEST(Ragdoll, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
+int ragdoll_writes_set_pull_rate(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(Ragdoll, pull_rate), sizeof(uint32_t));
+}
+
+/* 0x0012D7F0 (slot +0x0C of the ragdolls): has it been made? */
+static uint8_t ragdoll_is_made(const Ragdoll *ragdoll) { return ragdoll->is_made; }
+
+/* thiscall; plain ret; the byte in al, the rest of eax is the caller's */
+void ragdoll_glue_is_made(void)
+{
+    g_eax = (g_eax & ~0xFFu) | ragdoll_is_made(GUEST(const Ragdoll, g_ecx));
+    guest_return(0);
+}
+
+int ragdoll_writes_none(GuestRange *out, int max) { (void)out; (void)max; return 0; }
+
+/* 0x0012FE80 (slot +0xAC of the ragdolls): is the simulation's object behind a body one of the ragdoll's?
+ * *place = where the search stopped. */
+typedef struct { uint32_t vtable, simulated; } BodyOfRagdoll;                          /* +0x04 */
+
+static bool ragdoll_has_entity(const Ragdoll *ragdoll, const BodyOfRagdoll *body, uint32_t *place)
+{
+    const uint32_t end = ragdoll->entities + ragdoll->entity_count * (uint32_t)sizeof(uint32_t);
+    for (*place = ragdoll->entities; *place != end; *place += (uint32_t)sizeof(uint32_t))
+        if (GUEST_U32(*place) == body->simulated)
+            return true;
+    return false;
+}
+
+/* thiscall (body object); ret 4; the answer in al, above it the place where the search stopped */
+void ragdoll_glue_has_entity(void)
+{
+    uint32_t place;
+    const bool found = ragdoll_has_entity(GUEST(const Ragdoll, g_ecx), GUEST(const BodyOfRagdoll, guest_arg(0)), &place);
+    g_eax = (place & ~0xFFu) | (found ? 1u : 0u);
+    guest_return(4);
+}
+
+/* 0x00135520 (slot +0x64 of 0x00237FA8, a thing that is one body): the owner goes where the body is, and the
+ * bone the body stands for goes back to the origin. Only for a body that forces move. */
+#define MARK_UP_TREE_VA 0x000E27D0u              /* thiscall (flags): on the node and those above it */
+enum { BONE_HAS_MOVED = 2 };
+typedef struct {
+    uint32_t vtable;             /* OneBodyStandInVtable * */
+    uint8_t  unknown_0x04[0x14];
+    uint32_t body;               /* +0x18 */
+    uint8_t  unknown_0x1C[0x14];
+    uint32_t owner;              /* +0x30  PlacedOwner *, may be 0 */
+    uint32_t bone;               /* +0x34  SkeletonBone *, may be 0 */
+} OneBodyStandIn;
+_Static_assert(offsetof(OneBodyStandIn, body) == 0x18, "OneBodyStandIn layout");
+_Static_assert(offsetof(OneBodyStandIn, bone) == 0x34, "OneBodyStandIn layout");
+typedef struct { uint8_t unknown_0x00[0x6C]; uint32_t moves_freely; } OneBodyStandInVtable;     /* +0x6C  () -> bool */
+_Static_assert(offsetof(OneBodyStandInVtable, moves_freely) == 0x6C, "OneBodyStandInVtable layout");
+
+static void one_body_owner_follow(const OneBodyStandIn *thing)
+{
+    const OwnerPlaceVtable *methods = owner_place_vtable(thing->owner);
+    uint32_t args[2] = { 0, 1 };
+    args[0] = guest_thiscall(limb_place_vtable(thing->body)->position, thing->body, 0, NULL);
+    guest_thiscall(methods->set_position, owner_place(thing->owner), 2, args);
+    methods = owner_place_vtable(thing->owner);
+    args[0] = guest_thiscall(limb_place_vtable(thing->body)->orientation, thing->body, 0, NULL);
+    guest_thiscall(methods->set_orientation, owner_place(thing->owner), 2, args);
+}
+
+static void one_body_follow(uint32_t thing_va)
+{
+    static const uint32_t k_moved = BONE_HAS_MOVED;
+    const OneBodyStandIn *thing = GUEST(const OneBodyStandIn, thing_va);
+    if (!(guest_thiscall(GUEST(const OneBodyStandInVtable, thing->vtable)->moves_freely, thing_va, 0, NULL) & 0xFFu))
+        return;
+    if (!thing->owner)
+        return;
+    one_body_owner_follow(thing);
+    if (!thing->bone)
+        return;
+    bone_to_origin(thing->bone);
+    guest_thiscall(MARK_UP_TREE_VA, thing->bone, 1, &k_moved);
+}
+
+/* thiscall; plain ret; one saved register, two while the owner is moved; the slot has no result */
+void ragdoll_glue_one_body_follow(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    one_body_follow(g_ecx);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00135690 (slot +0x0C of the same): has it been made? */
+typedef struct { uint8_t unknown_0x00[0x2C]; uint8_t is_made; } OneBodyMade;           /* +0x2C */
+_Static_assert(offsetof(OneBodyMade, is_made) == 0x2C, "OneBodyMade layout");
+static uint8_t one_body_is_made(const OneBodyMade *thing) { return thing->is_made; }
+
+/* thiscall; plain ret; the byte in al, the rest of eax is the caller's */
+void ragdoll_glue_one_body_is_made(void)
+{
+    g_eax = (g_eax & ~0xFFu) | one_body_is_made(GUEST(const OneBodyMade, g_ecx));
+    guest_return(0);
+}
+
+/* 0x000B8510 (capsule), 0x000B85F0 (sphere): make a copy of a shape in new memory: the first of the four routines
+ * in the tables at 0x00231020 and 0x00231058 that the physics keeps for each kind of shape. */
+#define CAPSULE_COPY_CONSTRUCT_VA 0x000B8000u /* thiscall (capsule *) -> itself */
+#define SPHERE_COPY_CONSTRUCT_VA  0x000B8380u /* thiscall (sphere *) -> itself */
+#define CAPSULE_COPY_HANDLER_VA   0x001AAF4Bu
+#define SPHERE_COPY_HANDLER_VA    0x001AAF8Bu
+static uint32_t capsule_shape_copy(uint32_t from) { return guest_thiscall(CAPSULE_COPY_CONSTRUCT_VA, shape_block(CAPSULE_BYTES), 1, &from); }
+static uint32_t sphere_shape_copy(uint32_t from)  { return guest_thiscall(SPHERE_COPY_CONSTRUCT_VA, shape_block(SPHERE_BYTES), 1, &from); }
+
+/* The exception record both put on the chain, over one word that keeps the new shape for the handler */
+static uint32_t glue_shape_copy_frame_enter(uint32_t entry, uint32_t handler)
+{
+    const uint32_t chain = GUEST_U32(g_fs_base);
+    GUEST_U32(entry - 0x04u) = 0xFFFFFFFFu;
+    GUEST_U32(entry - 0x08u) = handler;
+    GUEST_U32(entry - 0x0Cu) = chain;
+    GUEST_U32(entry - 0x10u) = g_ecx;
+    GUEST_U32(g_fs_base) = entry - 0x0Cu;
+    g_esp = entry - 0x10u;
+    return chain;
+}
+
+/* cdecl (the shape to copy); plain ret; eax = the copy */
+void contact_glue_capsule_shape_copy(void)
+{
+    const uint32_t entry = g_esp, from = guest_arg(0), chain = glue_shape_copy_frame_enter(entry, CAPSULE_COPY_HANDLER_VA);
+    g_eax = capsule_shape_copy(from);
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    guest_return(0);
+}
+
+void contact_glue_sphere_shape_copy(void)
+{
+    const uint32_t entry = g_esp, from = guest_arg(0), chain = glue_shape_copy_frame_enter(entry, SPHERE_COPY_HANDLER_VA);
+    g_eax = sphere_shape_copy(from);
+    GUEST_U32(g_fs_base) = chain;
+    g_esp = entry;
+    guest_return(0);
+}
+
+
+/* ------------------------------------------------ moving the simulation's entities and the limbs over them
+ *
+ * All of these wake the entity's group first (0x000BAF70) and then hand the vector to its motion. */
+#define ENTITY_IS_AWAKE_VA 0x000BAF50u           /* thiscall (answer *) -> answer *; an entity in no group is not */
+#define ENTITY_WAKE_VA     0x000BAF70u           /* thiscall () */
+typedef struct {
+    uint8_t  unknown_0x00[8];
+    uint32_t world;              /* +0x08  0: not in one */
+    uint8_t  unknown_0x0C[0x30];
+    uint32_t motion;             /* +0x3C */
+    uint8_t  stays_in_world;     /* +0x40  not 0: not to be moved while it is in the world */
+    uint8_t  unknown_0x41[3];
+    uint32_t group;              /* +0x44  0 for none */
+} PushedEntity;
+_Static_assert(offsetof(PushedEntity, world) == 0x08, "PushedEntity layout");
+_Static_assert(offsetof(PushedEntity, motion) == 0x3C, "PushedEntity layout");
+_Static_assert(offsetof(PushedEntity, group) == 0x44, "PushedEntity layout");
+
+/* what a motion can be told; each takes the address of four floats */
+typedef struct {
+    uint8_t  unknown_0x00[0x40];
+    uint32_t set_position;       /* +0x40 */
+    uint32_t set_orientation;    /* +0x44 */
+    uint8_t  unknown_0x48[8];
+    uint32_t set_velocity;       /* +0x50 */
+    uint32_t set_spin;           /* +0x54 */
+    uint32_t unknown_0x58;
+    uint32_t add_impulse;        /* +0x5C */
+    uint8_t  unknown_0x60[0x0C];
+    uint32_t add_force;          /* +0x6C */
+    uint32_t add_torque;         /* +0x70 */
+} PushedMotionVtable;
+_Static_assert(offsetof(PushedMotionVtable, set_velocity) == 0x50, "PushedMotionVtable layout");
+_Static_assert(offsetof(PushedMotionVtable, add_impulse) == 0x5C, "PushedMotionVtable layout");
+_Static_assert(offsetof(PushedMotionVtable, add_torque) == 0x70, "PushedMotionVtable layout");
+
+static const PushedMotionVtable *pushed_motion_vtable(uint32_t entity_va)
+{
+    return GUEST(const PushedMotionVtable, GUEST_U32(GUEST(const PushedEntity, entity_va)->motion));
+}
+
+/* `answer_va`: room for one byte */
+static void entity_wake(uint32_t entity_va, uint32_t answer_va)
+{
+    const PushedEntity *entity = GUEST(const PushedEntity, entity_va);
+    const uint32_t answer = guest_thiscall(ENTITY_IS_AWAKE_VA, entity_va, 1, &answer_va);
+    if (!*GUEST(const uint8_t, answer) && entity->group)
+        guest_thiscall(ENTITY_WAKE_VA, entity_va, 0, NULL);
+}
+
+static void entity_tell_motion(uint32_t entity_va, uint32_t method, uint32_t vector)
+{
+    guest_thiscall(method, GUEST(const PushedEntity, entity_va)->motion, 1, &vector);
+}
+
+static bool entity_may_be_placed(const PushedEntity *entity) { return !entity->stays_in_world || !entity->world; }
+
+/* 0x001246A0: turn an entity with a torque. */
+static void entity_add_torque(uint32_t entity, uint32_t torque, uint32_t answer_va)
+{
+    entity_wake(entity, answer_va);
+    entity_tell_motion(entity, pushed_motion_vtable(entity)->add_torque, torque);
+}
+
+/* 0x00126150: give an entity an impulse at its centre. */
+static void entity_add_impulse(uint32_t entity, uint32_t impulse, uint32_t answer_va)
+{
+    entity_wake(entity, answer_va);
+    entity_tell_motion(entity, pushed_motion_vtable(entity)->add_impulse, impulse);
+}
+
+/* 0x0012BFC0, 0x0012C010: put an entity somewhere, and turn it. It wakes even when it may not be moved. */
+static void entity_set_position(uint32_t entity, uint32_t position, uint32_t answer_va)
+{
+    entity_wake(entity, answer_va);
+    if (entity_may_be_placed(GUEST(const PushedEntity, entity)))
+        entity_tell_motion(entity, pushed_motion_vtable(entity)->set_position, position);
+}
+
+static void entity_set_orientation(uint32_t entity, uint32_t orientation, uint32_t answer_va)
+{
+    entity_wake(entity, answer_va);
+    if (entity_may_be_placed(GUEST(const PushedEntity, entity)))
+        entity_tell_motion(entity, pushed_motion_vtable(entity)->set_orientation, orientation);
+}
+
+/* All four: thiscall (four floats *); ret 4; no caller reads a result. A local, whose last byte takes the
+ * answer, and one saved register. The entity's group wakes: contact_writes_decline. */
+void contact_glue_entity_add_torque(void)
+{
+    const uint32_t entry = g_esp, torque = guest_arg(0);
+    g_esp = entry - 8u;
+    entity_add_torque(g_ecx, torque, entry - 1u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void contact_glue_entity_add_impulse(void)
+{
+    const uint32_t entry = g_esp, impulse = guest_arg(0);
+    g_esp = entry - 8u;
+    entity_add_impulse(g_ecx, impulse, entry - 1u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void contact_glue_entity_set_position(void)
+{
+    const uint32_t entry = g_esp, position = guest_arg(0);
+    g_esp = entry - 8u;
+    entity_set_position(g_ecx, position, entry - 1u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void contact_glue_entity_set_orientation(void)
+{
+    const uint32_t entry = g_esp, orientation = guest_arg(0);
+    g_esp = entry - 8u;
+    entity_set_orientation(g_ecx, orientation, entry - 1u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0012C670: push an entity with a force at its centre. A line from the centre, as long as the force, is
+ * shown to whoever draws the simulation. */
+#define DEBUG_LINES_VA       0x002873F8u         /* -> what the lines are given to */
+#define DEBUG_LINES_TAG_VA   0x002873F4u
+#define DEBUG_LINE_ADD_VA    0x0018CBE0u         /* thiscall (from, to, colour, tag) */
+#define FORCE_LINE_COLOUR    0xFFFF0000u         /* red */
+typedef struct {
+    uint8_t     saved_and_answer[0x10];          /* two registers; the last byte is room for an answer */
+    PhantomVec4 to, from;        /* +0x10, +0x20 */
+} ForceFrame;
+_Static_assert(offsetof(ForceFrame, from) == 0x20, "ForceFrame layout");
+
+static void entity_add_force(uint32_t entity, uint32_t force_va, uint32_t frame_va)
+{
+    ForceFrame *frame = GUEST(ForceFrame, frame_va);
+    const float *force = GUEST(const float, force_va);
+    const uint32_t line[4] = { frame_va + (uint32_t)offsetof(ForceFrame, from), frame_va + (uint32_t)offsetof(ForceFrame, to),
+                               FORCE_LINE_COLOUR, GUEST_U32(DEBUG_LINES_TAG_VA) };
+    memcpy(&frame->from, GUEST(const EntityMotion, GUEST(const PushedEntity, entity)->motion)->centre, sizeof frame->from);
+    for (int i = 0; i < 4; i++)
+        frame->to.lane[i] = frame->from.lane[i] + force[i];
+    guest_thiscall(DEBUG_LINE_ADD_VA, GUEST_U32(DEBUG_LINES_VA), 4, line);
+    entity_wake(entity, frame_va + (uint32_t)offsetof(ForceFrame, to) - 1u);
+    entity_tell_motion(entity, pushed_motion_vtable(entity)->add_force, force_va);
+}
+
+/* thiscall (four floats *); ret 4; no caller reads a result. The frame is aligned to 16 bytes. */
+void contact_glue_entity_add_force(void)
+{
+    const uint32_t entry = g_esp, force = guest_arg(0);
+    const uint32_t frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(ForceFrame);
+    g_esp = frame;
+    entity_add_force(g_ecx, force, frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0012CF70, 0x0012D0D0, 0x0012D230: a limb's velocity, how fast it turns, and a torque on it; the last not
+ * for a limb the game moves itself. Three floats come in, and go on to the entity with a 0 after them. */
+typedef struct {
+    uint8_t  saved_and_answer[0x10];             /* a register; the last byte is room for an answer */
+    uint32_t vector[4];          /* +0x10  floats, as bits */
+} LimbPushFrame;
+_Static_assert(sizeof(LimbPushFrame) == 0x20, "LimbPushFrame size");
+
+/* Makes the vector and wakes the entity. Returns the vector's address. */
+static uint32_t limb_push_prepare(uint32_t entity, const uint32_t *three, uint32_t frame_va)
+{
+    LimbPushFrame *frame = GUEST(LimbPushFrame, frame_va);
+    const uint32_t vector_va = frame_va + (uint32_t)offsetof(LimbPushFrame, vector);
+    memcpy(frame->vector, three, 3 * sizeof(uint32_t));
+    frame->vector[3] = 0;
+    entity_wake(entity, vector_va - 1u);
+    return vector_va;
+}
+
+static void limb_set_velocity(const Limb *limb, const uint32_t *velocity, uint32_t frame_va)
+{
+    const uint32_t entity = limb->entity, vector = limb_push_prepare(entity, velocity, frame_va);
+    entity_tell_motion(entity, pushed_motion_vtable(entity)->set_velocity, vector);
+}
+
+static void limb_set_spin(const Limb *limb, const uint32_t *spin, uint32_t frame_va)
+{
+    const uint32_t entity = limb->entity, vector = limb_push_prepare(entity, spin, frame_va);
+    entity_tell_motion(entity, pushed_motion_vtable(entity)->set_spin, vector);
+}
+
+static void limb_add_torque(uint32_t limb_va, const uint32_t *torque, uint32_t frame_va)
+{
+    if (limb_answers(limb_va, game_body_vtable(limb_va)->is_keyframed))
+        return;
+    const uint32_t entity = GUEST(const Limb, limb_va)->entity, vector = limb_push_prepare(entity, torque, frame_va);
+    entity_tell_motion(entity, pushed_motion_vtable(entity)->add_torque, vector);
+}
+
+static uint32_t limb_push_frame(uint32_t entry) { return ((entry - 4u) & ~15u) - (uint32_t)sizeof(LimbPushFrame); }
+
+/* All three: thiscall (three floats *); ret 4; no caller reads a result; a frame aligned to 16 bytes. */
+void contact_glue_limb_set_velocity(void)
+{
+    const uint32_t entry = g_esp, frame = limb_push_frame(entry), velocity = guest_arg(0);
+    g_esp = frame;
+    limb_set_velocity(GUEST(const Limb, g_ecx), GUEST(const uint32_t, velocity), frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void contact_glue_limb_set_spin(void)
+{
+    const uint32_t entry = g_esp, frame = limb_push_frame(entry), spin = guest_arg(0);
+    g_esp = frame;
+    limb_set_spin(GUEST(const Limb, g_ecx), GUEST(const uint32_t, spin), frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void contact_glue_limb_add_torque(void)
+{
+    const uint32_t entry = g_esp, frame = limb_push_frame(entry), torque = guest_arg(0);
+    g_esp = frame;
+    limb_add_torque(g_ecx, GUEST(const uint32_t, torque), frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* ------------------------------------------------ one number for a whole ragdoll
+ *
+ * 0x0012F950, 0x0012F8F0, 0x0012F9B0, 0x0012FA10 (slots +0xA0, +0x9C, +0xA4, +0xA8 of the ragdolls): the
+ * limb's method (0x0012C530, 0x0012C550, 0x0012C570, 0x0012C5B0) for the one body, or for every limb. */
+#define LIMB_SET_ENTITY_4C_VA 0x0012C530u        /* thiscall (float) */
+#define LIMB_SET_ENTITY_50_VA 0x0012C550u
+
+static void ragdoll_tell_limbs(const RagdollBodies *bodies, uint32_t limb_method, uint32_t value)
+{
+    if (bodies->whole) {
+        guest_thiscall(limb_method, bodies->whole, 1, &value);
+        return;
+    }
+    for (uint32_t limb = bodies->limbs; limb != ragdoll_limbs_end(bodies); limb += (uint32_t)sizeof(uint32_t))
+        guest_thiscall(limb_method, GUEST_U32(limb), 1, &value);
+}
+
+static void ragdoll_set_entity_4c(const RagdollBodies *bodies, uint32_t value) { ragdoll_tell_limbs(bodies, LIMB_SET_ENTITY_4C_VA, value); }
+static void ragdoll_set_entity_50(const RagdollBodies *bodies, uint32_t value) { ragdoll_tell_limbs(bodies, LIMB_SET_ENTITY_50_VA, value); }
+static void ragdoll_set_motion_14(const RagdollBodies *bodies, uint32_t value) { ragdoll_tell_limbs(bodies, LIMB_MOTION_SET_14_VA, value); }
+static void ragdoll_set_motion_18(const RagdollBodies *bodies, uint32_t value) { ragdoll_tell_limbs(bodies, LIMB_MOTION_SET_18_VA, value); }
+
+/* All four: thiscall (float); ret 4; no result. Three saved registers in the loop; for the one body a tail
+ * jump, whose callee does not look at the stack above its argument. */
+void ragdoll_glue_set_entity_4c(void)
+{
+    const uint32_t entry = g_esp, value = guest_arg(0);
+    g_esp = entry - 0x0Cu;
+    ragdoll_set_entity_4c(GUEST(const RagdollBodies, g_ecx), value);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void ragdoll_glue_set_entity_50(void)
+{
+    const uint32_t entry = g_esp, value = guest_arg(0);
+    g_esp = entry - 0x0Cu;
+    ragdoll_set_entity_50(GUEST(const RagdollBodies, g_ecx), value);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void ragdoll_glue_set_motion_14(void)
+{
+    const uint32_t entry = g_esp, value = guest_arg(0);
+    g_esp = entry - 0x0Cu;
+    ragdoll_set_motion_14(GUEST(const RagdollBodies, g_ecx), value);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void ragdoll_glue_set_motion_18(void)
+{
+    const uint32_t entry = g_esp, value = guest_arg(0);
+    g_esp = entry - 0x0Cu;
+    ragdoll_set_motion_18(GUEST(const RagdollBodies, g_ecx), value);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* The one float of each limb's entity or motion; and the ragdoll's word for the one body, which is not written,
+ * for a ragdoll without limbs. */
+typedef int (*LimbWrites)(GuestRange *out, int max, uint32_t limb, uint32_t field);
+
+static int limb_entity_writes(GuestRange *out, int max, uint32_t limb, uint32_t field)
+{
+    return add_write_range(out, max, 0, GUEST(const Limb, limb)->entity + field, sizeof(float));
+}
+
+static int ragdoll_limbs_writes(GuestRange *out, int max, LimbWrites limb_writes, uint32_t field)
+{
+    const RagdollBodies *bodies = GUEST(const RagdollBodies, g_ecx);
+    int n = add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(RagdollBodies, whole), sizeof(uint32_t));
+    if (bodies->whole) {
+        const int more = limb_writes(out + n, max - n, bodies->whole, field);
+        return more < 0 ? -1 : n + more;
+    }
+    for (uint32_t limb = bodies->limbs; limb != ragdoll_limbs_end(bodies); limb += (uint32_t)sizeof(uint32_t)) {
+        const int more = limb_writes(out + n, max - n, GUEST_U32(limb), field);
+        if (more < 0)
+            return -1;
+        n += more;
+    }
+    return n;
+}
+
+int ragdoll_writes_set_entity_4c(GuestRange *out, int max) { return ragdoll_limbs_writes(out, max, limb_entity_writes, (uint32_t)offsetof(TunedEntity, value_0x4C)); }
+int ragdoll_writes_set_entity_50(GuestRange *out, int max) { return ragdoll_limbs_writes(out, max, limb_entity_writes, (uint32_t)offsetof(TunedEntity, value_0x50)); }
+int ragdoll_writes_set_motion_14(GuestRange *out, int max) { return ragdoll_limbs_writes(out, max, limb_motion_writes, (uint32_t)offsetof(TunedMotion, value_0x14)); }
+int ragdoll_writes_set_motion_18(GuestRange *out, int max) { return ragdoll_limbs_writes(out, max, limb_motion_writes, (uint32_t)offsetof(TunedMotion, value_0x18)); }
+
+/* 0x0012F770, 0x0012F830 (slots +0x8C, +0x94): the velocity of a ragdoll, and how fast it turns: its one
+ * body's, or its first limb's; none (three zeros) while nothing of the ragdoll is awake. */
+#define LIMB_GET_VELOCITY_VA 0x0012D050u         /* thiscall (three floats *) */
+#define LIMB_GET_SPIN_VA     0x0012D1B0u
+typedef struct { uint8_t unknown_0x00[0x70]; uint32_t is_awake; } RagdollAwakeVtable;  /* +0x70  () -> bool */
+_Static_assert(offsetof(RagdollAwakeVtable, is_awake) == 0x70, "RagdollAwakeVtable layout");
+
+static void ragdoll_ask_limb(uint32_t ragdoll_va, uint32_t limb_method, uint32_t out)
+{
+    const RagdollBodies *bodies = GUEST(const RagdollBodies, ragdoll_va);
+    if (!limb_answers(ragdoll_va, GUEST(const RagdollAwakeVtable, GUEST_U32(ragdoll_va))->is_awake)) {
+        memcpy(GUEST(uint32_t, out), GUEST(const uint32_t, RAGDOLL_ORIGIN_VA), 3 * sizeof(uint32_t));
+        return;
+    }
+    guest_thiscall(limb_method, bodies->whole ? bodies->whole : GUEST_U32(bodies->limbs), 1, &out);
+}
+
+static void ragdoll_velocity(uint32_t ragdoll, uint32_t out) { ragdoll_ask_limb(ragdoll, LIMB_GET_VELOCITY_VA, out); }
+static void ragdoll_spin(uint32_t ragdoll, uint32_t out)     { ragdoll_ask_limb(ragdoll, LIMB_GET_SPIN_VA, out); }
+
+/* Both: thiscall (out); ret 4; eax = out, also from the limb's methods; one saved register. */
+void ragdoll_glue_velocity(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0);
+    g_esp = entry - 4u;
+    ragdoll_velocity(g_ecx, out);
+    g_esp = entry;
+    g_eax = out;
+    guest_return(4);
+}
+
+void ragdoll_glue_spin(void)
+{
+    const uint32_t entry = g_esp, out = guest_arg(0);
+    g_esp = entry - 4u;
+    ragdoll_spin(g_ecx, out);
+    g_esp = entry;
+    g_eax = out;
+    guest_return(4);
+}
+
+/* ------------------------------------------------ a ragdoll's limbs and what joins them */
+
+/* Of a ragdoll: what the simulation has of it, and which limbs it does without. */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C];
+    uint32_t looked_at;          /* +0x0C  the limb a search is at; the first otherwise */
+    uint8_t  unknown_0x10[0x14];
+    uint32_t constraints;        /* +0x24  EntityConstraint *[] */
+    uint32_t constraint_count;   /* +0x28 */
+    uint32_t unknown_0x2C;
+    uint32_t actions;            /* +0x30  WorldAction *[] */
+    uint32_t action_count;       /* +0x34 */
+    uint8_t  unknown_0x38[0x44];
+    float    mass;               /* +0x7C  all limbs together */
+    uint8_t  unknown_0x80[8];
+    uint32_t limbs;              /* +0x88  Limb *[] */
+    uint32_t limb_count;         /* +0x8C */
+    uint8_t  unknown_0x90[0x7C];
+    uint8_t  is_joined;          /* +0x10C  the joints go into the world with the limbs */
+    uint8_t  unknown_0x10D[0x23];
+    uint32_t left_out;           /* +0x130  bytes, one for each limb */
+} RagdollJoints;
+_Static_assert(offsetof(RagdollJoints, looked_at) == 0x0C, "RagdollJoints layout");
+_Static_assert(offsetof(RagdollJoints, constraints) == 0x24, "RagdollJoints layout");
+_Static_assert(offsetof(RagdollJoints, actions) == 0x30, "RagdollJoints layout");
+_Static_assert(offsetof(RagdollJoints, mass) == 0x7C, "RagdollJoints layout");
+_Static_assert(offsetof(RagdollJoints, limbs) == 0x88, "RagdollJoints layout");
+_Static_assert(offsetof(RagdollJoints, is_joined) == 0x10C, "RagdollJoints layout");
+_Static_assert(offsetof(RagdollJoints, left_out) == 0x130, "RagdollJoints layout");
+enum { WORD = sizeof(uint32_t) };
+
+static uint32_t joints_limbs_end(const RagdollJoints *r)       { return r->limbs + r->limb_count * WORD; }
+static uint32_t joints_constraints_end(const RagdollJoints *r) { return r->constraints + r->constraint_count * WORD; }
+static uint32_t joints_actions_end(const RagdollJoints *r)     { return r->actions + r->action_count * WORD; }
+static bool joints_limb_left_out(const RagdollJoints *r, uint32_t i) { return GUEST(const uint8_t, r->left_out)[i] != 0; }
+
+/* 0x001267B0 (slot +0x24 of the ragdolls): another mass for the whole. Every limb's mass is scaled alike, and
+ * the ragdoll's is added up again from what the limbs then answer. */
+#define LIMB_MASS_VA 0x0012C4E0u                 /* thiscall (); on the x87 */
+
+static double limb_ask_mass(uint32_t limb)
+{
+    guest_thiscall(LIMB_MASS_VA, limb, 0, NULL);
+    return guest_pop_st0();
+}
+
+static void ragdoll_set_mass(RagdollJoints *ragdoll, float mass)
+{
+    const float factor = mass / ragdoll->mass;
+    uint32_t i = 0;
+    ragdoll->mass = 0.0f;
+    for (uint32_t at = ragdoll->limbs; at != joints_limbs_end(ragdoll); at += WORD, i++) {
+        if (joints_limb_left_out(ragdoll, i))
+            continue;
+        const float limb_mass = (float)x87_mul(limb_ask_mass(GUEST_U32(at)), factor);
+        uint32_t bits;
+        memcpy(&bits, &limb_mass, sizeof bits);
+        guest_thiscall(LIMB_SET_MASS_VA, GUEST_U32(at), 1, &bits);
+        ragdoll->mass = (float)x87_add(limb_ask_mass(GUEST_U32(at)), ragdoll->mass);
+    }
+}
+
+/* thiscall (float); ret 4; no result; three saved registers. The factor is kept in the argument's slot. */
+void ragdoll_glue_set_mass(void)
+{
+    const uint32_t entry = g_esp;
+    RagdollJoints *ragdoll = GUEST(RagdollJoints, g_ecx);
+    const float mass = *GUEST(const float, entry + 4u);
+    *GUEST(float, entry + 4u) = mass / ragdoll->mass;
+    g_esp = entry - 0x0Cu;
+    ragdoll_set_mass(ragdoll, mass);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00126840, 0x0012EC80 (slot +0x40 of two classes of ragdoll): put the ragdoll in the simulation's world or
+ * take it out: its one body; or its limbs, its constraints and its actions. */
+#define SIMULATION_WORLD_VA          0x00132020u /* () -> the world */
+#define WORLD_CONSTRAINT_TAKE_OUT_VA 0x000BC110u /* thiscall (answer *, constraint) */
+#define WORLD_CONSTRAINT_ADD_VA      0x000BC780u /* thiscall (constraint) */
+#define WORLD_ACTION_TAKE_OUT_VA     0x000BB6A0u /* thiscall (action) */
+#define WORLD_ACTION_ADD_VA          0x000BD600u /* thiscall (action) */
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t inner; } WrappingConstraint;     /* +0x20  of kind C: the constraint inside */
+_Static_assert(offsetof(WrappingConstraint, inner) == 0x20, "WrappingConstraint layout");
+
+static void body_set_in_world(uint32_t body, uint32_t yes)
+{
+    const uint32_t args[2] = { yes, 0 };
+    guest_thiscall(game_body_vtable(body)->set_in_world, body, 2, args);
+}
+
+/* `answer_va`: a word that takes the world's answer, which is not looked at */
+static void world_let_constraint_go(uint32_t constraint, uint32_t answer_va)
+{
+    const uint32_t args[2] = { answer_va, constraint };
+    guest_thiscall(WORLD_CONSTRAINT_TAKE_OUT_VA, guest_thiscall(SIMULATION_WORLD_VA, 0, 0, NULL), 2, args);
+}
+
+static uint32_t constraint_group(uint32_t constraint) { return GUEST(const EntityConstraint, constraint)->group; }
+
+static uint32_t constraint_kind(uint32_t constraint)
+{
+    const uint32_t vtable = GUEST(const EntityConstraint, constraint)->vtable;
+    return guest_thiscall(GUEST(const EntityConstraintVtable, vtable)->kind, constraint, 0, NULL);
+}
+
+static void ragdoll_leave_world(const RagdollJoints *ragdoll, uint32_t answer_va)
+{
+    for (uint32_t at = ragdoll->constraints; at != joints_constraints_end(ragdoll); at += WORD)
+        if (constraint_group(GUEST_U32(at)))
+            world_let_constraint_go(GUEST_U32(at), answer_va);
+    for (uint32_t at = ragdoll->actions; at != joints_actions_end(ragdoll); at += WORD) {
+        const uint32_t action = GUEST_U32(at);
+        if (GUEST(const WorldAction, action)->world)
+            guest_thiscall(WORLD_ACTION_TAKE_OUT_VA, guest_thiscall(SIMULATION_WORLD_VA, 0, 0, NULL), 1, &action);
+    }
+    for (uint32_t at = ragdoll->limbs; at != joints_limbs_end(ragdoll); at += WORD)
+        body_set_in_world(GUEST_U32(at), 0);
+}
+
+/* The constraints and actions that are not in the world yet. A constraint inside another that the world has on
+ * its own as well is taken out. */
+static void ragdoll_join_limbs(const RagdollJoints *ragdoll, uint32_t answer_va)
+{
+    for (uint32_t at = ragdoll->constraints; at != joints_constraints_end(ragdoll); at += WORD) {
+        const uint32_t constraint = GUEST_U32(at);
+        if (!constraint_group(constraint))
+            guest_thiscall(WORLD_CONSTRAINT_ADD_VA, guest_thiscall(SIMULATION_WORLD_VA, 0, 0, NULL), 1, &constraint);
+    }
+    for (uint32_t at = ragdoll->constraints; at != joints_constraints_end(ragdoll); at += WORD) {
+        if (constraint_kind(GUEST_U32(at)) != CONSTRAINT_KIND_C)
+            continue;
+        const uint32_t inner = GUEST(const WrappingConstraint, GUEST_U32(at))->inner;
+        if (constraint_group(inner))
+            world_let_constraint_go(inner, answer_va);
+    }
+    for (uint32_t at = ragdoll->actions; at != joints_actions_end(ragdoll); at += WORD) {
+        const uint32_t action = GUEST_U32(at);
+        if (!GUEST(const WorldAction, action)->world)
+            guest_thiscall(WORLD_ACTION_ADD_VA, guest_thiscall(SIMULATION_WORLD_VA, 0, 0, NULL), 1, &action);
+    }
+}
+
+/* The first class: always done as asked; limbs left out stay out. */
+static void ragdoll_set_in_world(uint32_t ragdoll_va, uint32_t yes, uint32_t answer_va)
+{
+    const RagdollJoints *ragdoll = GUEST(const RagdollJoints, ragdoll_va);
+    const uint32_t whole = GUEST(const RagdollBodies, ragdoll_va)->whole;
+    uint32_t i = 0;
+    if (whole) {
+        body_set_in_world(whole, yes);
+        return;
+    }
+    if (!(yes & 0xFFu)) {
+        ragdoll_leave_world(ragdoll, answer_va);
+        return;
+    }
+    for (uint32_t at = ragdoll->limbs; at != joints_limbs_end(ragdoll); at += WORD, i++)
+        if (!joints_limb_left_out(ragdoll, i))
+            body_set_in_world(GUEST_U32(at), 1);
+    if (ragdoll->is_joined)
+        ragdoll_join_limbs(ragdoll, answer_va);
+}
+
+/* The other class: only when it is not so already, and with every limb. The answer has to be 1 to take it
+ * out, and 0 to put it in. */
+typedef struct { uint8_t unknown_0x00[0x44]; uint32_t is_in_world; } RagdollWorldVtable;        /* +0x44  () -> bool */
+_Static_assert(offsetof(RagdollWorldVtable, is_in_world) == 0x44, "RagdollWorldVtable layout");
+
+static uint8_t ragdoll_ask_in_world(uint32_t ragdoll_va)
+{
+    return (uint8_t)guest_thiscall(GUEST(const RagdollWorldVtable, GUEST_U32(ragdoll_va))->is_in_world, ragdoll_va, 0, NULL);
+}
+
+static void full_ragdoll_set_in_world(uint32_t ragdoll_va, uint32_t yes, uint32_t answer_va)
+{
+    const RagdollJoints *ragdoll = GUEST(const RagdollJoints, ragdoll_va);
+    const uint32_t whole = GUEST(const RagdollBodies, ragdoll_va)->whole;
+    const uint8_t wanted = (uint8_t)yes;
+    if (whole) {
+        body_set_in_world(whole, yes);
+    } else if (wanted == 0) {
+        if (ragdoll_ask_in_world(ragdoll_va) == 1)
+            ragdoll_leave_world(ragdoll, answer_va);
+    } else if (wanted == 1 && ragdoll_ask_in_world(ragdoll_va) == 0) {
+        for (uint32_t at = ragdoll->limbs; at != joints_limbs_end(ragdoll); at += WORD)
+            body_set_in_world(GUEST_U32(at), 1);
+        ragdoll_join_limbs(ragdoll, answer_va);
+    }
+}
+
+/* Both: thiscall (a dword whose low byte counts, a second one that is not used); ret 8; the slot's callers read
+ * no result. Two or three saved registers. The world's answers go into the first argument's slot. */
+void ragdoll_glue_set_in_world(void)
+{
+    const uint32_t entry = g_esp, yes = guest_arg(0);
+    g_esp = entry - 0x0Cu;
+    ragdoll_set_in_world(g_ecx, yes, entry + 4u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* for the one body this is a tail jump, made with the second argument's slot set to 0 */
+void ragdoll_glue_full_set_in_world(void)
+{
+    const uint32_t entry = g_esp, yes = guest_arg(0);
+    if (GUEST(const RagdollBodies, g_ecx)->whole)
+        GUEST_U32(entry + 8u) = 0;
+    g_esp = entry - 8u;
+    full_ragdoll_set_in_world(g_ecx, yes, entry + 4u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x001300A0 (from 0x00019C5D): one number for all of a ragdoll's joints of two kinds; what it does there is
+ * not known. The first kind just keeps it, the second (0x001848C0) tells whoever solves the joint. */
+#define JOINT_KIND_7_SET_VA 0x001848C0u          /* thiscall (float) */
+enum { JOINT_KIND_2 = 2, JOINT_KIND_7 = 7 };
+typedef struct { uint8_t unknown_0x00[0xD0]; uint32_t value; } JointOfKind2;           /* +0xD0  a float, as bits */
+_Static_assert(offsetof(JointOfKind2, value) == 0xD0, "JointOfKind2 layout");
+
+static void ragdoll_set_joint_value(const RagdollJoints *ragdoll, uint32_t value)
+{
+    for (uint32_t at = ragdoll->constraints; at != joints_constraints_end(ragdoll); at += WORD) {
+        const uint32_t kind = constraint_kind(GUEST_U32(at));
+        if (kind == JOINT_KIND_2)
+            GUEST(JointOfKind2, GUEST_U32(at))->value = value;
+        else if (kind == JOINT_KIND_7)
+            guest_thiscall(JOINT_KIND_7_SET_VA, GUEST_U32(at), 1, &value);
+    }
+}
+
+/* thiscall (float); ret 4; its caller reads no result; three saved registers */
+void ragdoll_glue_set_joint_value(void)
+{
+    const uint32_t entry = g_esp, value = guest_arg(0);
+    g_esp = entry - 0x0Cu;
+    ragdoll_set_joint_value(GUEST(const RagdollJoints, g_ecx), value);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00130100 (slot +0xC0 of the ragdolls): do all limbs answer yes to 0x001378C0, which looks at the limb
+ * noted in the ragdoll? The first is noted again afterwards; a ragdoll without limbs says no. */
+#define NOTED_LIMB_ASK_VA 0x001378C0u            /* thiscall () -> bool */
+
+static bool ragdoll_all_limbs_answer(uint32_t ragdoll_va)
+{
+    RagdollJoints *ragdoll = GUEST(RagdollJoints, ragdoll_va);
+    bool yes = false;
+    for (uint32_t at = ragdoll->limbs; at != joints_limbs_end(ragdoll); at += WORD) {
+        ragdoll->looked_at = GUEST_U32(at);
+        yes = limb_answers(ragdoll_va, NOTED_LIMB_ASK_VA);
+        if (!yes)
+            break;
+    }
+    ragdoll->looked_at = GUEST_U32(ragdoll->limbs);
+    return yes;
+}
+
+/* thiscall; plain ret; the answer in al only; two saved registers */
+void ragdoll_glue_all_limbs_answer(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    const bool yes = ragdoll_all_limbs_answer(g_ecx);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (yes ? 1u : 0u);
+    guest_return(0);
+}
+
+int ragdoll_writes_all_limbs_answer(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(RagdollJoints, looked_at), sizeof(uint32_t));
+}
+
+/* 0x00133900 (slot +0xB8 of 0x00237C18): the character goes into another state, and with it the strength its
+ * ragdoll is pulled with: none at all (0x00133840), or the first two limbs loose and the rest at three
+ * quarters. 0x001339E0 (slot +0xBC): it leaves the state: full strength (0x001337D0). Both answer yes. */
+#define RAGDOLL_LET_GO_VA      0x00133840u       /* thiscall () */
+#define RAGDOLL_RESET_PULLS_VA 0x001337D0u       /* thiscall () */
+#define PULL_LOOSE_LIMIT_VA    0x00229C44u       /* 100.0f */
+#define PULL_PART_VA           0x002294A8u       /* 0.75f */
+enum { RAGDOLL_STATES = 9, LOOSE_LIMBS = 2 };
+typedef enum { PULL_AS_BEFORE, PULL_NONE, PULL_PART } RagdollPull;
+typedef struct { uint8_t unknown_0x00[0x14]; uint32_t state; } RagdollStateMessage;    /* +0x14 */
+_Static_assert(offsetof(RagdollStateMessage, state) == 0x14, "RagdollStateMessage layout");
+static const uint8_t k_state_pull[RAGDOLL_STATES] = {
+    PULL_NONE, PULL_NONE, PULL_NONE, PULL_PART, PULL_PART, PULL_AS_BEFORE, PULL_AS_BEFORE, PULL_PART, PULL_PART,
+};
+
+static void ragdoll_pull_in_part(const Ragdoll *ragdoll)
+{
+    const float limit = *GUEST(const float, PULL_LOOSE_LIMIT_VA), part = *GUEST(const float, PULL_PART_VA);
+    for (uint32_t i = 0; i < ragdoll->limb_count; i++) {
+        LimbPull *pull = &GUEST(LimbPull, ragdoll->pulls)[i];
+        pull->gain[0] = 0.0f;
+        pull->gain[1] = pull->gain[2] = i < LOOSE_LIMBS ? 0.0f : part;
+        pull->limit[0] = pull->limit[1] = limit;
+    }
+}
+
+static bool ragdoll_enter_state(uint32_t ragdoll_va, const RagdollStateMessage *message)
+{
+    const uint8_t pull = message->state < RAGDOLL_STATES ? k_state_pull[message->state] : PULL_AS_BEFORE;
+    if (pull == PULL_NONE)
+        guest_thiscall(RAGDOLL_LET_GO_VA, ragdoll_va, 0, NULL);
+    else if (pull == PULL_PART)
+        ragdoll_pull_in_part(GUEST(const Ragdoll, ragdoll_va));
+    return true;
+}
+
+static bool ragdoll_leave_state(uint32_t ragdoll_va)
+{
+    guest_thiscall(RAGDOLL_RESET_PULLS_VA, ragdoll_va, 0, NULL);
+    return true;
+}
+
+/* Both: thiscall (message); ret 4; the answer in al only. The second does not look at its message. */
+void ragdoll_glue_enter_state(void)
+{
+    const bool done = ragdoll_enter_state(g_ecx, GUEST(const RagdollStateMessage, guest_arg(0)));
+    g_eax = (g_eax & ~0xFFu) | (done ? 1u : 0u);
+    guest_return(4);
+}
+
+void ragdoll_glue_leave_state(void)
+{
+    const bool done = ragdoll_leave_state(g_ecx);
+    g_eax = (g_eax & ~0xFFu) | (done ? 1u : 0u);
+    guest_return(4);
+}
+
+/* 0x001339F0 (slot +0xD8 of 0x00237C18): make what pulls the limbs towards a pose. */
+#define RAGDOLL_MOTOR_CONSTRUCT_VA 0x0018EB60u   /* thiscall (RagdollMotorInfo *) -> itself */
+#define RAGDOLL_MOTOR_KIND 0x0Bu
+enum { RAGDOLL_MOTOR_BYTES = 0x38 };
+typedef struct {
+    uint32_t entity_count;
+    uint32_t unknown_0x04;       /* 0 here */
+    uint32_t entities;           /* +0x08  0 when there are none */
+    uint32_t second_list;        /* +0x0C  the same */
+    uint32_t unknown_0x10;       /* 0 here */
+    uint32_t pulls;              /* +0x14 */
+} RagdollMotorInfo;
+_Static_assert(sizeof(RagdollMotorInfo) == 0x18, "RagdollMotorInfo size");
+typedef struct { uint8_t unknown_0x00[0x3C]; uint32_t second_list; int32_t second_count; } RagdollSecondList;    /* +0x3C */
+_Static_assert(offsetof(RagdollSecondList, second_count) == 0x40, "RagdollSecondList layout");
+
+static bool ragdoll_make_motor(uint32_t ragdoll_va, uint32_t info_va)
+{
+    Ragdoll *ragdoll = GUEST(Ragdoll, ragdoll_va);
+    const RagdollSecondList *more = GUEST(const RagdollSecondList, ragdoll_va);
+    const uint32_t manager = GUEST_U32(POSE_MEMORY_VA), args[2] = { RAGDOLL_MOTOR_BYTES, RAGDOLL_MOTOR_KIND };
+    *GUEST(RagdollMotorInfo, info_va) = (RagdollMotorInfo){
+        .entity_count = ragdoll->entity_count,
+        .entities = ragdoll->entity_count ? ragdoll->entities : 0,
+        .second_list = more->second_count > 0 ? more->second_list : 0,
+        .pulls = ragdoll->pulls,
+    };
+    const uint32_t block = guest_thiscall(pose_memory_vtable(manager)->take, manager, 2, args);
+    GUEST(ShapeHead, block)->bytes = RAGDOLL_MOTOR_BYTES;
+    const uint32_t motor = guest_thiscall(RAGDOLL_MOTOR_CONSTRUCT_VA, block, 1, &info_va);
+    ragdoll->motor = motor;
+    return motor != 0;
+}
+
+/* thiscall; plain ret; the answer in al only. The frame is the information and two saved registers. */
+void ragdoll_glue_make_motor(void)
+{
+    const uint32_t entry = g_esp, info = entry - (uint32_t)sizeof(RagdollMotorInfo);
+    g_esp = info - 8u;
+    const bool made = ragdoll_make_motor(g_ecx, info);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (made ? 1u : 0u);
+    guest_return(0);
+}
+
+/* 0x00133B70 (slot +0x64 of 0x00237C18): the skeleton takes the ragdoll's pose, while the limbs are pulled
+ * towards the pose the animation gives:
+ *     the bones' pose is read off the skeleton,
+ *     and, while a limb is awake, turned into one of the limbs and handed to the motor;
+ *     the limbs' pose, from the simulation, is turned back into one of the bones,
+ *     put on the skeleton, and the owner's place worked out from it. */
+#define RAGDOLL_POSE_FROM_BONES_VA 0x00126EF0u   /* thiscall (PoseArray *) */
+#define RAGDOLL_POSE_TO_BONES_VA   0x00126410u   /* thiscall (PoseArray *) */
+#define RAGDOLL_LIMB_POSE_VA       0x001261E0u   /* thiscall (BonePose *) */
+#define RAGDOLL_BONES_TO_LIMBS_VA  0x001261F0u   /* thiscall (bones, limbs) */
+#define RAGDOLL_LIMBS_TO_BONES_VA  0x00126200u   /* thiscall (limbs, bones) */
+#define RAGDOLL_OWNER_PLACE_VA     0x00126300u   /* thiscall (three floats *, four floats *) */
+#define BONE_POSE_CONSTRUCT_VA     0x00189BD0u   /* thiscall (BoneParents *, PoseArray *) */
+#define BONE_POSE_DESTROY_VA       0x00189CC0u   /* thiscall () */
+#define SHORT_LIVED_POSE_CONSTRUCT_VA 0x00127B80u        /* thiscall (count) */
+#define SHORT_LIVED_POSE_DESTROY_VA   0x00127BF0u        /* thiscall () */
+typedef struct {
+    uint8_t     unknown_0x000[0xAC];
+    BoneParents limb_parents;    /* +0xAC */
+    BoneParents bone_parents;    /* +0xC0 */
+    uint8_t     unknown_0x0D4[0xBC];
+    PoseArray   bone_transforms; /* +0x190  PoseTransform */
+    uint8_t     unknown_0x19C[8];
+    uint8_t     has_bone_pose;   /* +0x1A4 */
+} PulledRagdoll;
+_Static_assert(offsetof(PulledRagdoll, bone_parents) == 0xC0, "PulledRagdoll layout");
+_Static_assert(offsetof(PulledRagdoll, bone_transforms) == 0x190, "PulledRagdoll layout");
+_Static_assert(offsetof(PulledRagdoll, has_bone_pose) == 0x1A4, "PulledRagdoll layout");
+typedef struct {
+    uint32_t      saved[2];
+    ShortLivedPose limb_transforms;  /* +0x08 */
+    BonePose      limbs;         /* +0x1C */
+    BonePose      bones;         /* +0x34 */
+} PulledPoseFrame;
+_Static_assert(offsetof(PulledPoseFrame, limbs) == 0x1C, "PulledPoseFrame layout");
+_Static_assert(sizeof(PulledPoseFrame) == 0x4C, "PulledPoseFrame size");
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t pull_to; } PullingMotorVtable;   /* +0x0C  (pose *, float) */
+_Static_assert(offsetof(PullingMotorVtable, pull_to) == 0x0C, "PullingMotorVtable layout");
+
+static void pose_over_transforms(uint32_t pose, uint32_t parents, uint32_t transforms)
+{
+    const uint32_t args[2] = { parents, transforms };
+    guest_thiscall(BONE_POSE_CONSTRUCT_VA, pose, 2, args);
+}
+
+static void ragdoll_pull_to_pose(uint32_t ragdoll_va, uint32_t bone_pose, uint32_t limb_pose)
+{
+    const Ragdoll *ragdoll = GUEST(const Ragdoll, ragdoll_va);
+    const uint32_t poses[2] = { bone_pose, limb_pose };
+    const uint32_t rate = ragdoll_va + (uint32_t)offsetof(Ragdoll, pull_rate);
+    uint32_t pull[2] = { limb_pose, 0 };
+    guest_thiscall(RAGDOLL_BONES_TO_LIMBS_VA, ragdoll_va, 2, poses);
+    const float how_much = *GUEST(const float, GAME_FLOAT_1_VA) / *GUEST(const float, rate);
+    memcpy(&pull[1], &how_much, sizeof how_much);
+    guest_thiscall(GUEST(const PullingMotorVtable, GUEST_U32(ragdoll->motor))->pull_to, ragdoll->motor, 2, pull);
+}
+
+/* the bones' pose, and an empty one with room for the limbs' */
+static void pulled_poses_open(uint32_t ragdoll_va, uint32_t frame_va)
+{
+    const Ragdoll *ragdoll = GUEST(const Ragdoll, ragdoll_va);
+    const uint32_t limb_transforms = frame_va + (uint32_t)offsetof(PulledPoseFrame, limb_transforms);
+    const uint32_t bone_transforms = ragdoll_va + (uint32_t)offsetof(PulledRagdoll, bone_transforms);
+    guest_thiscall(RAGDOLL_POSE_FROM_BONES_VA, ragdoll_va, 1, &bone_transforms);
+    GUEST(PulledRagdoll, ragdoll_va)->has_bone_pose = 1;
+    pose_over_transforms(frame_va + (uint32_t)offsetof(PulledPoseFrame, bones),
+                         ragdoll_va + (uint32_t)offsetof(PulledRagdoll, bone_parents), bone_transforms);
+    guest_thiscall(SHORT_LIVED_POSE_CONSTRUCT_VA, limb_transforms, 1, &ragdoll->limb_count);
+    const int32_t limbs = (int32_t)ragdoll->limb_count;
+    pose_array_reserve(limb_transforms, limbs, (uint32_t)sizeof(PoseTransform));
+    GUEST(PoseArray, limb_transforms)->count = limbs;
+    pose_over_transforms(frame_va + (uint32_t)offsetof(PulledPoseFrame, limbs),
+                         ragdoll_va + (uint32_t)offsetof(PulledRagdoll, limb_parents), limb_transforms);
+}
+
+static void pulled_ragdoll_follow(uint32_t ragdoll_va, uint32_t frame_va)
+{
+    const uint32_t limbs = frame_va + (uint32_t)offsetof(PulledPoseFrame, limbs);
+    const uint32_t bones = frame_va + (uint32_t)offsetof(PulledPoseFrame, bones);
+    const uint32_t transforms = bones + (uint32_t)offsetof(BonePose, transforms), back[2] = { limbs, bones };
+    const uint32_t place[2] = { ragdoll_va + (uint32_t)offsetof(Ragdoll, saved_position),
+                                ragdoll_va + (uint32_t)offsetof(Ragdoll, saved_orientation) };
+    pulled_poses_open(ragdoll_va, frame_va);
+    if (limb_answers(ragdoll_va, GUEST(const RagdollAwakeVtable, GUEST_U32(ragdoll_va))->is_awake))
+        ragdoll_pull_to_pose(ragdoll_va, bones, limbs);
+    guest_thiscall(RAGDOLL_LIMB_POSE_VA, ragdoll_va, 1, &limbs);
+    guest_thiscall(RAGDOLL_LIMBS_TO_BONES_VA, ragdoll_va, 2, back);
+    guest_thiscall(RAGDOLL_POSE_TO_BONES_VA, ragdoll_va, 1, &transforms);
+    guest_thiscall(RAGDOLL_OWNER_PLACE_VA, ragdoll_va, 2, place);
+    guest_thiscall(BONE_POSE_DESTROY_VA, limbs, 0, NULL);
+    guest_thiscall(SHORT_LIVED_POSE_DESTROY_VA, frame_va + (uint32_t)offsetof(PulledPoseFrame, limb_transforms), 0, NULL);
+    guest_thiscall(BONE_POSE_DESTROY_VA, bones, 0, NULL);
+}
+
+/* thiscall; plain ret; the slot has no result */
+void ragdoll_glue_pulled_follow(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(PulledPoseFrame);
+    g_esp = frame;
+    pulled_ragdoll_follow(g_ecx, frame);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0012E630 (slot +0x64 of 0x00237880): the same for a ragdoll that is not pulled and knows the bone of each
+ * limb: every bone goes where its limb's body is. The ragdoll's own place is that of its root bone; a bone
+ * under another is placed relative to it:
+ *     place = limb's place * M,  turn = limb's turn (x) turn of M,
+ *     M = what 0x00013F00 gives for the root times what it gives for the bone above.
+ * A limb the game moves is passed over with its bone; for a limb without a bone the search stays at that empty
+ * place in the list (kept), so that no later limb gets a bone either. */
+#define LIMB_ENTITY_VA      0x0012C4D0u          /* thiscall () -> its entity */
+#define NODE_INVERSE_VA     0x00013F00u          /* thiscall () -> the inverse of the node's matrix, made when it is old */
+#define PLACE_BY_MATRIX_VA  0x000D68C0u          /* registers: out, place; (matrix) */
+#define TURN_BY_TURN_VA     0x000D5A00u          /* registers: out, a; (b) */
+#define ROOT_BONE_NAME      0x11BBF9B2u          /* CRCs; the names are not known */
+#define PLACED_BY_ITSELF    0x212D6FAEu          /* the bones under this one are placed without it */
+typedef struct {
+    uint8_t  unknown_0x00[0x48];
+    uint32_t bones;              /* +0x48  FollowingBone *[], one for each limb */
+    uint8_t  unknown_0x4C[8];
+    uint32_t root_bone;          /* +0x54 */
+} RagdollBones;
+_Static_assert(offsetof(RagdollBones, bones) == 0x48, "RagdollBones layout");
+_Static_assert(offsetof(RagdollBones, root_bone) == 0x54, "RagdollBones layout");
+typedef struct { uint32_t unknown_0x00, name, above; } FollowingBone;                  /* +0x08 */
+typedef struct {
+    uint8_t       unknown_0x00[0x18];
+    uint32_t      centre[3];     /* +0x18  floats, as bits */
+    uint32_t      place[3];      /* +0x24 */
+    uint32_t      turn[4];       /* +0x30 */
+    uint32_t      matrix_turn[4];        /* +0x40 */
+    RagdollMatrix matrix;        /* +0x50 */
+} BoneFollowFrame;
+_Static_assert(offsetof(BoneFollowFrame, turn) == 0x30, "BoneFollowFrame layout");
+_Static_assert(sizeof(BoneFollowFrame) == 0x90, "BoneFollowFrame size");
+
+static uint32_t limb_bone(uint32_t ragdoll_va, uint32_t index)
+{
+    return GUEST(const uint32_t, GUEST(const RagdollBones, ragdoll_va)->bones)[index];
+}
+
+static void ragdoll_stand_at(Ragdoll *ragdoll, const uint32_t *centre, const uint32_t *turn)
+{
+    memcpy(ragdoll->position, centre, sizeof ragdoll->position);
+    memcpy(ragdoll->orientation, turn, sizeof ragdoll->orientation);
+}
+
+static void bone_stand_at(uint32_t bone, uint32_t place_va, uint32_t turn_va)
+{
+    memcpy(GUEST(SkeletonBone, bone)->position, GUEST(const uint32_t, place_va), 3 * sizeof(uint32_t));
+    memcpy(GUEST(SkeletonBone, bone)->orientation, GUEST(const uint32_t, turn_va), 4 * sizeof(uint32_t));
+}
+
+static void bone_follow_under(uint32_t ragdoll_va, uint32_t index, const uint32_t *centre, uint32_t frame_va)
+{
+    BoneFollowFrame *frame = GUEST(BoneFollowFrame, frame_va);
+    const uint32_t matrix = frame_va + (uint32_t)offsetof(BoneFollowFrame, matrix);
+    const uint32_t place = frame_va + (uint32_t)offsetof(BoneFollowFrame, place);
+    const uint32_t turn = frame_va + (uint32_t)offsetof(BoneFollowFrame, turn);
+    const uint32_t matrix_turn = frame_va + (uint32_t)offsetof(BoneFollowFrame, matrix_turn);
+    const uint32_t above = guest_thiscall(NODE_INVERSE_VA, GUEST(const FollowingBone, limb_bone(ragdoll_va, index))->above, 0, NULL);
+    const uint32_t root = guest_thiscall(NODE_INVERSE_VA, GUEST(const RagdollBones, ragdoll_va)->root_bone, 0, NULL);
+    guest_call(MATRIX_MULTIPLY_VA, matrix, root, 1, &above);
+    memcpy(frame->centre, centre, sizeof frame->centre);
+    guest_call(PLACE_BY_MATRIX_VA, place, frame_va + (uint32_t)offsetof(BoneFollowFrame, centre), 1, &matrix);
+    memcpy(GUEST(SkeletonBone, limb_bone(ragdoll_va, index))->position, frame->place, sizeof frame->place);
+    guest_call(MATRIX_TO_QUAT_VA, matrix_turn, matrix, 0, NULL);
+    guest_call(TURN_BY_TURN_VA, turn, matrix_turn, 1, &turn);
+    memcpy(GUEST(SkeletonBone, limb_bone(ragdoll_va, index))->orientation, frame->turn, sizeof frame->turn);
+}
+
+static bool bone_is_under_another(const FollowingBone *bone)
+{
+    return bone->above && GUEST(const FollowingBone, bone->above)->name != PLACED_BY_ITSELF;
+}
+
+static void bone_follow_limb(uint32_t ragdoll_va, uint32_t index, uint32_t limb, uint32_t frame_va)
+{
+    static const uint32_t k_moved = BONE_HAS_MOVED;
+    BoneFollowFrame *frame = GUEST(BoneFollowFrame, frame_va);
+    const uint32_t entity = guest_thiscall(LIMB_ENTITY_VA, limb, 0, NULL);
+    const uint32_t centre_va = GUEST(const MovingEntity, entity)->motion + (uint32_t)offsetof(EntityMotion, centre);
+    const uint32_t turn_va = frame_va + (uint32_t)offsetof(BoneFollowFrame, turn);
+    memcpy(frame->turn, entity_motion(guest_thiscall(LIMB_ENTITY_VA, limb, 0, NULL))->orientation, sizeof frame->turn);
+    const uint32_t bone = limb_bone(ragdoll_va, index), *centre = GUEST(const uint32_t, centre_va);
+    if (GUEST(const FollowingBone, bone)->name == ROOT_BONE_NAME) {
+        ragdoll_stand_at(GUEST(Ragdoll, ragdoll_va), centre, frame->turn);
+        bone_stand_at(bone, RAGDOLL_ORIGIN_VA, RAGDOLL_NO_TURN_VA);
+    } else if (bone == GUEST(const RagdollBones, ragdoll_va)->root_bone) {
+        ragdoll_stand_at(GUEST(Ragdoll, ragdoll_va), centre, frame->turn);
+    } else if (bone_is_under_another(GUEST(const FollowingBone, bone))) {
+        bone_follow_under(ragdoll_va, index, centre, frame_va);
+    } else {
+        bone_stand_at(bone, centre_va, turn_va);
+    }
+    guest_thiscall(MARK_UP_TREE_VA, limb_bone(ragdoll_va, index), 1, &k_moved);
+}
+
+static void boned_ragdoll_follow(uint32_t ragdoll_va, uint32_t frame_va)
+{
+    const RagdollBodies *bodies = GUEST(const RagdollBodies, ragdoll_va);
+    uint32_t index = 0;
+    for (uint32_t at = bodies->limbs; at != ragdoll_limbs_end(bodies); at += WORD) {
+        const uint32_t limb = GUEST_U32(at);
+        if (limb_answers(limb, game_body_vtable(limb)->is_keyframed)) {
+            index++;
+        } else if (limb_bone(ragdoll_va, index)) {
+            bone_follow_limb(ragdoll_va, index, limb, frame_va);
+            index++;
+        }
+    }
+}
+
+/* thiscall; plain ret; the slot has no result; a frame aligned to 16 bytes, with three saved registers in it */
+void ragdoll_glue_boned_follow(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(BoneFollowFrame);
+    g_esp = frame;
+    boned_ragdoll_follow(g_ecx, frame);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ------------------------------------------------ moving and making phantom bodies */
+
+/* 0x00128FB0, 0x00129100 (slots +0x18, +0x2C of the phantom classes): put a phantom body somewhere, and turn
+ * it. The body keeps the numbers; its phantom follows only while it is in the world. A body with an offset is
+ * kept at the place plus the offset turned with it. */
+#define PHANTOM_BODY_VEC3_ADD_VA  0x000D4770u    /* registers: out, a; (b) */
+#define PHANTOM_SET_POSITION_VA   0x00183590u    /* thiscall (four floats *) */
+#define PHANTOM_SET_TRANSFORM_VA  0x00183520u    /* thiscall (PhantomTransform *) */
+typedef struct { uint32_t rows[12], position[4]; } PhantomTransform;                   /* floats, as bits */
+typedef struct { uint8_t unknown_0x00[0x80]; PhantomTransform transform; } PlacedPhantom;       /* +0x80 */
+_Static_assert(offsetof(PlacedPhantom, transform) == 0x80, "PlacedPhantom layout");
+typedef struct { uint32_t saved[4], vector[4]; } PhantomPositionFrame;                 /* +0x10 */
+typedef struct { uint32_t saved[4], turn[4]; PhantomTransform transform; } PhantomTurnFrame;    /* +0x10, +0x20 */
+_Static_assert(sizeof(PhantomPositionFrame) == 0x20, "PhantomPositionFrame size");
+_Static_assert(sizeof(PhantomTurnFrame) == 0x60, "PhantomTurnFrame size");
+
+static bool phantom_body_shows(uint32_t body_va)
+{
+    return GUEST(const PhantomBody, body_va)->phantom && limb_answers(body_va, game_body_vtable(body_va)->is_in_world);
+}
+
+static void phantom_body_set_position(uint32_t body_va, const uint32_t *position, uint32_t frame_va)
+{
+    PhantomBody *body = GUEST(PhantomBody, body_va);
+    PhantomPositionFrame *frame = GUEST(PhantomPositionFrame, frame_va);
+    const uint32_t vector = frame_va + (uint32_t)offsetof(PhantomPositionFrame, vector);
+    const uint32_t place = body_va + (uint32_t)offsetof(PhantomBody, position);
+    for (int i = 0; i < 3; i++)
+        body->position[i] = position[i];
+    if (body->has_offset) {
+        const uint32_t turn = guest_thiscall(game_body_vtable(body_va)->orientation, body_va, 0, NULL);
+        guest_call(TURN_VECTOR_VA, vector, body_va + (uint32_t)offsetof(PhantomBody, offset), 1, &turn);
+        guest_call(PHANTOM_BODY_VEC3_ADD_VA, place, place, 1, &vector);
+    }
+    if (!phantom_body_shows(body_va))
+        return;
+    memcpy(frame->vector, body->position, sizeof body->position);
+    frame->vector[3] = 0;
+    guest_thiscall(PHANTOM_SET_POSITION_VA, body->phantom, 1, &vector);
+}
+
+static void phantom_body_set_orientation(uint32_t body_va, const uint32_t *orientation, uint32_t frame_va)
+{
+    PhantomBody *body = GUEST(PhantomBody, body_va);
+    PhantomTurnFrame *frame = GUEST(PhantomTurnFrame, frame_va);
+    const uint32_t turn = frame_va + (uint32_t)offsetof(PhantomTurnFrame, turn);
+    const uint32_t transform = frame_va + (uint32_t)offsetof(PhantomTurnFrame, transform);
+    for (int i = 0; i < 4; i++)
+        body->orientation[i] = orientation[i];
+    guest_thiscall(QUAT_NORMALIZE_VA, body_va + (uint32_t)offsetof(PhantomBody, orientation), 0, NULL);
+    if (!phantom_body_shows(body_va))
+        return;
+    frame->transform = GUEST(const PlacedPhantom, body->phantom)->transform;
+    memcpy(frame->turn, body->orientation, sizeof frame->turn);
+    guest_thiscall(PLACED_QUAT_TO_MATRIX_VA, transform, 1, &turn);
+    guest_thiscall(PHANTOM_SET_TRANSFORM_VA, body->phantom, 1, &transform);
+}
+
+/* Both: thiscall (three or four floats *); ret 4; no result; a frame aligned to 16 bytes with two saved
+ * registers in it. */
+void contact_glue_phantom_body_set_position(void)
+{
+    const uint32_t entry = g_esp, position = guest_arg(0);
+    const uint32_t frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(PhantomPositionFrame);
+    g_esp = frame;
+    phantom_body_set_position(g_ecx, GUEST(const uint32_t, position), frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+void contact_glue_phantom_body_set_orientation(void)
+{
+    const uint32_t entry = g_esp, orientation = guest_arg(0);
+    const uint32_t frame = ((entry - 4u) & ~15u) - (uint32_t)sizeof(PhantomTurnFrame);
+    g_esp = frame;
+    phantom_body_set_orientation(g_ecx, GUEST(const uint32_t, orientation), frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0012A7E0: make a phantom body's phantom round a shape, whose reference it takes over. What it is made from
+ * is written down in a block that is given back afterwards. */
+#define PHANTOM_INFO_CONSTRUCT_VA  0x00184260u   /* thiscall () -> itself */
+#define PHANTOM_CONSTRUCT_VA       0x001840E0u   /* thiscall (PhantomInfo *) -> itself: class 0x0023DA4C */
+#define PHANTOM_CONSTRUCT_KIND_2_VA 0x00183C10u  /* the same for class 0x0023DA08 */
+#define PHANTOM_LISTENER_ADD_VA    0x000C70B0u   /* thiscall (the part that hears) */
+enum { PHANTOM_BODY_KIND_2 = 2, PHANTOM_INFO_KIND = 6, PHANTOM_BLOCK_KIND = 0x2C, PHANTOM_BLOCK_BYTES = 0xD0,
+       PHANTOM_VALUE_BYTES = 8, PHANTOM_VALUES_KIND = 0x12, PHANTOM_ATTRIBUTE_3 = 3, PHANTOM_ATTRIBUTE_ITSELF = 4 };
+typedef struct {
+    uint32_t filter;
+    uint32_t shape;              /* +0x04 */
+    uint32_t unknown_0x08;
+    uint32_t values;             /* +0x0C  the block of a list of pairs */
+    uint32_t value_count;
+    uint32_t value_capacity;     /* +0x14  its top bit: the block is not the list's own */
+    uint32_t unknown_0x18[2];
+    uint32_t rows[12];           /* +0x20 */
+    uint32_t position[4];        /* +0x50 */
+} PhantomInfo;
+_Static_assert(offsetof(PhantomInfo, value_capacity) == 0x14, "PhantomInfo layout");
+_Static_assert(sizeof(PhantomInfo) == 0x60, "PhantomInfo size");
+typedef struct { uint32_t take, give; } PhantomInfoMemoryVtable;                       /* +0x00  (bytes, kind), +0x04  (block) */
+typedef struct { uint32_t shape, layer, classes, fourth; } PhantomMakeArguments;
+
+static uint32_t phantom_info_make(const PhantomBody *body, const PhantomMakeArguments *a, uint32_t vector_va)
+{
+    static const uint32_t k_block[2] = { sizeof(PhantomInfo), PHANTOM_INFO_KIND };
+    const uint32_t manager = GUEST_U32(SHAPE_MEMORY_VA);
+    const uint32_t block = guest_thiscall(GUEST(const PhantomInfoMemoryVtable, GUEST_U32(manager))->take, manager, 2, k_block);
+    const uint32_t info_va = block ? guest_thiscall(PHANTOM_INFO_CONSTRUCT_VA, block, 0, NULL) : 0;
+    const uint32_t parts[3] = { a->layer, a->classes, 0 };
+    PhantomInfo *info = GUEST(PhantomInfo, info_va);
+    info->shape = a->shape;
+    memcpy(info->position, body->position, sizeof body->position);
+    info->position[3] = 0;
+    memcpy(GUEST(uint32_t, vector_va), body->orientation, sizeof body->orientation);
+    guest_thiscall(PLACED_QUAT_TO_MATRIX_VA, info_va + (uint32_t)offsetof(PhantomInfo, rows), 1, &vector_va);
+    info->filter = guest_thiscall(FILTER_PACK_VA, guest_thiscall(LAYER_TABLE_GET_VA, 0, 0, NULL), 3, parts);
+    return info_va;
+}
+
+static uint32_t phantom_from_info(uint32_t kind, uint32_t info)
+{
+    static const uint32_t k_block[2] = { PHANTOM_BLOCK_BYTES, PHANTOM_BLOCK_KIND };
+    const uint32_t manager = GUEST_U32(SHAPE_MEMORY_VA);
+    const uint32_t block = guest_thiscall(GUEST(const ShapeMemoryVtable, GUEST_U32(manager))->take, manager, 2, k_block);
+    GUEST(ShapeHead, block)->bytes = PHANTOM_BLOCK_BYTES;
+    return guest_thiscall(kind == PHANTOM_BODY_KIND_2 ? PHANTOM_CONSTRUCT_KIND_2_VA : PHANTOM_CONSTRUCT_VA, block, 1, &info);
+}
+
+static void phantom_info_free(uint32_t info_va)
+{
+    const PhantomInfo *info = GUEST(const PhantomInfo, info_va);
+    if (!(info->value_capacity & LIST_NOT_OWN)) {
+        const uint32_t args[3] = { info->values, info->value_capacity * PHANTOM_VALUE_BYTES, PHANTOM_VALUES_KIND };
+        const uint32_t manager = GUEST_U32(SHAPE_MEMORY_VA);
+        guest_thiscall(GUEST(const PhysicsMemoryVtable, GUEST_U32(manager))->release, manager, 3, args);
+    }
+    const uint32_t manager = GUEST_U32(SHAPE_MEMORY_VA);
+    guest_thiscall(GUEST(const PhantomInfoMemoryVtable, GUEST_U32(manager))->give, manager, 1, &info_va);
+}
+
+static void phantom_body_make(uint32_t body_va, const PhantomMakeArguments *a, uint32_t vector_va)
+{
+    PhantomBody *body = GUEST(PhantomBody, body_va);
+    const uint32_t itself[2] = { body_va, PHANTOM_ATTRIBUTE_ITSELF }, third[2] = { 0, PHANTOM_ATTRIBUTE_3 };
+    const uint32_t part = body_va + (uint32_t)offsetof(PhantomBody, part_vtable);
+    const uint32_t info = phantom_info_make(body, a, vector_va);
+    body->unknown_0x48 = a->fourth;
+    body->phantom = phantom_from_info(body->unknown_0x28, info);
+    phantom_info_free(info);
+    simulation_object_release(a->shape);
+    body->simulated = body->phantom;
+    guest_thiscall(game_body_vtable(body_va)->set_attribute, body_va, 2, itself);
+    guest_thiscall(game_body_vtable(body_va)->set_attribute, body_va, 2, third);
+    guest_thiscall(PHANTOM_LISTENER_ADD_VA, body->phantom, 1, &part);
+}
+
+/* thiscall (shape, layer, classes hit, a word that is kept); ret 0x10; no caller reads a result. The frame is
+ * aligned to 16 bytes: three saved registers and a vector, 0x10 bytes into it. contact_writes_decline; and not to
+ * be compared with DAH_READABLE=trace, which would write the block of information after it is freed. */
+void contact_glue_phantom_body_make(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x20u;
+    const PhantomMakeArguments a = { guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3) };
+    g_esp = frame;
+    phantom_body_make(g_ecx, &a, frame + 0x10u);
+    g_esp = entry;
+    guest_return(0x10);
+}
+
+/* 0x0012AAB0 (slot +0x58 of the game's bodies): what a body is to collisions, with the layer given by its name
+ * (0x001362D0). */
+#define FILTER_PACK_NAMED_VA 0x001362D0u         /* thiscall (layer's name, two words) -> the filter word */
+
+static void body_set_filter_named(uint32_t body_va, const uint32_t parts[3])
+{
+    const GameBodyVtable *methods = game_body_vtable(body_va);
+    const uint32_t table = guest_thiscall(LAYER_TABLE_GET_VA, 0, 0, NULL);
+    const uint32_t filter = guest_thiscall(FILTER_PACK_NAMED_VA, table, 3, parts);
+    guest_thiscall(methods->set_filter, body_va, 1, &filter);
+}
+
+/* thiscall, three arguments; ret 0xC; two saved registers. The method leaves no result. */
+void contact_glue_body_set_filter_named(void)
+{
+    const uint32_t entry = g_esp, parts[3] = { guest_arg(0), guest_arg(1), guest_arg(2) };
+    g_esp = entry - 8u;
+    body_set_filter_named(g_ecx, parts);
+    g_esp = entry;
+    guest_return(0x0C);
+}
+
+/* 0x00131600 (slot +8 of 0x00237968): the deleting destructor of a phantom body that is a capsule. */
+static uint32_t capsule_body_delete(uint32_t body_va, uint32_t flags)
+{
+    PhantomBody *body = GUEST(PhantomBody, body_va);
+    body->vtable = CAPSULE_BODY_VTABLE;
+    body->part_vtable = PHANTOM_BODY_PART_VTABLE;
+    guest_thiscall(PHANTOM_BODY_DESTROY_VA, body_va, 0, NULL);
+    return memory_finish_delete(body_va, flags);
+}
+
+/* thiscall (flags); ret 4; eax = the body; one saved register */
+void contact_glue_capsule_body_delete(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
+    g_esp = entry - 4u;
+    const uint32_t result = capsule_body_delete(self, flags);
+    g_esp = entry;
+    g_eax = result;
+    guest_return(4);
+}
+
+/* ------------------------------------------------ a compound body's shapes
+ *
+ * 0x0012AFE0, 0x001319A0, 0x00134C70: give a compound body a box, a sphere, a capsule. The shape is made here and
+ * gets its user data; 0x00136F10 places it. */
+#define COMPOUND_ADD_SHAPE_VA 0x00136F10u        /* thiscall (shape, position, quaternion, word) */
+#define UPRIGHT_LEAN_VA       0x002596D8u        /* 0.01f */
+typedef struct { uint32_t body, position, quaternion, word, user_data; } CompoundPlace;
+
+static uint32_t compound_place_shape(const CompoundPlace *place, uint32_t shape)
+{
+    const uint32_t args[4] = { shape, place->position, place->quaternion, place->word };
+    GUEST(ShapeWithData, shape)->user_data = place->user_data;
+    return guest_thiscall(COMPOUND_ADD_SHAPE_VA, place->body, 4, args);
+}
+
+/* A length without its sign; `half`: it is half of it already. */
+static float box_side(uint32_t size_va, bool half)
+{
+    guest_thiscall(CONTACT_FLOAT_ABS_VA, 0, 1, GUEST(const uint32_t, size_va));
+    const float size = (float)guest_pop_st0();
+    return half ? size : *GUEST(const float, GAME_FLOAT_HALF_VA) * size;
+}
+
+/* The box is made smaller by the margin that the simulation adds round every shape; a side that would be nothing
+ * or less is as long as the margin. The sizes are taken z, y, x. */
+static uint32_t compound_add_box(const CompoundPlace *place, uint32_t sizes, bool half, float margin, uint32_t sizes_va)
+{
+    const uint32_t args[2] = { sizes_va, GUEST_U32(BOX_RADIUS_VA) };
+    float side[3];
+    for (int i = 2; i >= 0; i--) {
+        side[i] = box_side(sizes + (uint32_t)i * (uint32_t)sizeof(float), half) - margin;
+        if (side[i] <= 0.0f)
+            side[i] = margin;
+    }
+    memcpy(GUEST(float, sizes_va), side, sizeof side);
+    GUEST(float, sizes_va)[3] = 0.0f;
+    return compound_place_shape(place, guest_thiscall(BOX_CONSTRUCT_VA, shape_block(BOX_BYTES), 2, args));
+}
+
+static uint32_t compound_add_sphere(const CompoundPlace *place, uint32_t radius)
+{
+    return compound_place_shape(place, guest_thiscall(SPHERE_CONSTRUCT_VA, shape_block(SPHERE_BYTES), 1, &radius));
+}
+
+/* It stands along z, its middle at the place, and leans by a hundredth. */
+static uint32_t compound_add_capsule(const CompoundPlace *place, uint32_t radius, float height, uint32_t ends_va)
+{
+    CapsuleEnds *ends = GUEST(CapsuleEnds, ends_va);
+    const float lean = *GUEST(const float, UPRIGHT_LEAN_VA), minus_lean = 0.0f - lean;
+    const uint32_t shape = shape_block(CAPSULE_BYTES);
+    const uint32_t args[3] = { ends_va + (uint32_t)offsetof(CapsuleEnds, first),
+                               ends_va + (uint32_t)offsetof(CapsuleEnds, second), radius };
+    ends->second = (CapsuleEnd){ { minus_lean, minus_lean, height * *GUEST(const float, MINUS_HALF_VA), 0.0f } };
+    ends->first = (CapsuleEnd){ { lean, lean, height * *GUEST(const float, GAME_FLOAT_HALF_VA), 0.0f } };
+    return compound_place_shape(place, guest_thiscall(CAPSULE_CONSTRUCT_VA, shape, 3, args));
+}
+
+/* All three: the body in ecx, the position in edx; eax = the number of shapes. Frames aligned to 16 bytes, but the
+ * sphere's, which is two saved registers.
+ * (quaternion, three sizes *, a byte: they are halves, user data, word, margin); ret 0x18 */
+void contact_glue_compound_add_box(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x40u, sizes = guest_arg(1);
+    const CompoundPlace place = { g_ecx, g_edx, guest_arg(0), guest_arg(4), guest_arg(3) };
+    const bool half = (guest_arg(2) & 0xFFu) != 0;
+    const float margin = *GUEST(const float, entry + 0x18u);
+    g_esp = frame;
+    g_eax = compound_add_box(&place, sizes, half, margin, frame + 0x20u);
+    g_esp = entry;
+    guest_return(0x18);
+}
+
+/* (quaternion, radius, user data, word); ret 0x10 */
+void contact_glue_compound_add_sphere(void)
+{
+    const uint32_t entry = g_esp, radius = guest_arg(1);
+    const CompoundPlace place = { g_ecx, g_edx, guest_arg(0), guest_arg(3), guest_arg(2) };
+    g_esp = entry - 8u;
+    g_eax = compound_add_sphere(&place, radius);
+    g_esp = entry;
+    guest_return(0x10);
+}
+
+/* (quaternion, radius, height, user data, word); ret 0x14 */
+void contact_glue_compound_add_capsule(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x30u, radius = guest_arg(1);
+    const CompoundPlace place = { g_ecx, g_edx, guest_arg(0), guest_arg(4), guest_arg(3) };
+    const float height = *GUEST(const float, entry + 0x0Cu);
+    g_esp = frame;
+    g_eax = compound_add_capsule(&place, radius, height, frame + 0x10u);
+    g_esp = entry;
+    guest_return(0x14);
+}
+
+/* ------------------------------------------------ driven to a place
+ *
+ * 0x0012C890, 0x00132E20: give a limb's entity the velocity, or the spin, that takes it to a place, or a turn, in
+ * so many seconds. Nothing for a limb without an entity or whose entity is in no world. */
+#define ENTITY_DRIVE_POSITION_VA 0x0018D120u     /* cdecl (four floats *, 1 / seconds, entity) */
+#define ENTITY_DRIVE_TURN_VA     0x0018D230u     /* the same */
+
+/* `target_va`: the four floats */
+static void limb_drive(const Limb *limb, uint32_t routine, uint32_t target_va, float seconds)
+{
+    const float rate = *GUEST(const float, GAME_FLOAT_1_VA) / seconds;
+    uint32_t args[3] = { target_va, 0, limb->entity };
+    memcpy(&args[1], &rate, sizeof rate);
+    guest_thiscall(routine, 0, 3, args);
+}
+
+static bool limb_can_be_driven(const Limb *limb)
+{
+    return limb->entity && GUEST(const PushedEntity, limb->entity)->world;
+}
+
+static void limb_drive_to_position(const Limb *limb, const uint32_t *position, float seconds, uint32_t target_va)
+{
+    uint32_t *target = GUEST(uint32_t, target_va);
+    if (!limb_can_be_driven(limb))
+        return;
+    memcpy(target, position, 3 * sizeof(uint32_t));
+    target[3] = 0;
+    limb_drive(limb, ENTITY_DRIVE_POSITION_VA, target_va, seconds);
+}
+
+static void limb_drive_to_turn(const Limb *limb, const uint32_t *turn, float seconds, uint32_t target_va)
+{
+    if (!limb_can_be_driven(limb))
+        return;
+    memcpy(GUEST(uint32_t, target_va), turn, 4 * sizeof(uint32_t));
+    limb_drive(limb, ENTITY_DRIVE_TURN_VA, target_va, seconds);
+}
+
+/* Both: thiscall (three or four floats *, seconds); ret 8; no caller reads a result. The frame is the four floats,
+ * aligned to 16 bytes. */
+void contact_glue_limb_drive_to_position(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x10u, position = guest_arg(0);
+    const float seconds = *GUEST(const float, entry + 8u);
+    g_esp = frame;
+    limb_drive_to_position(GUEST(const Limb, g_ecx), GUEST(const uint32_t, position), seconds, frame);
+    g_esp = entry;
+    guest_return(8);
+}
+
+void contact_glue_limb_drive_to_turn(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x10u, turn = guest_arg(0);
+    const float seconds = *GUEST(const float, entry + 8u);
+    g_esp = frame;
+    limb_drive_to_turn(GUEST(const Limb, g_ecx), GUEST(const uint32_t, turn), seconds, frame);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* ------------------------------------------------ the character's proxy: a capsule that is moved, not pushed */
+
+#define PROXY_VTABLE              0x002376E8u
+#define PROXY_LISTENER_VTABLE     0x002376D0u    /* the part at +0x14 */
+#define PROXY_LISTENER_BASE_VTABLE 0x002376B8u
+#define PROXY_INTEGRATE_VA        0x0018BAA0u    /* thiscall (StepTimes *) */
+#define PROXY_FORGET_CONTACTS_VA  0x0018B580u    /* thiscall () */
+#define LISTENERS_ADD_VA          0x00134450u    /* thiscall (listener) */
+#define LISTENERS_REMOVE_VA       0x001344C0u    /* thiscall (listener) */
+#define STAND_IN_BASE_CONSTRUCT_VA 0x00137640u   /* thiscall (kind) -> itself */
+#define PROXY_SETTINGS_CONSTRUCT_VA 0x0018CB80u  /* thiscall () -> itself */
+#define CAPSULE_BODY_CONSTRUCT_VA 0x001314C0u    /* thiscall (radius, height, second word, axis) -> itself */
+#define VECTOR_LENGTH_SQUARED_VA  0x000D4EA0u    /* thiscall (); on the x87 */
+#define LEAST_SPEED_SQUARED_VA    0x002376A0u    /* 1e-6f */
+#define MINUS_FLOAT_MAX_VA        0x00227D24u
+#define FLOAT_MAX_VA              0x002376B0u
+enum { PROXY_KIND = 4, PROXY_BODY_BYTES = 0x68, CAPSULE_BODY_WORD = 1, CAPSULE_LIST_BYTES = 0x1C };
+typedef struct {
+    uint32_t vtable, kind;       /* +0x00 */
+    uint32_t is_in_world;        /* +0x08  0 or 1 */
+    uint32_t active_body;        /* +0x0C */
+    uint32_t unknown_0x10;
+    uint32_t listener_vtable;    /* +0x14 */
+    uint32_t body;               /* +0x18  PhantomBody *: a capsule */
+    uint32_t unknown_0x1C;
+    uint8_t  settings[0x60];     /* +0x20 */
+    uint32_t simulated;          /* +0x80  the simulation's proxy; 0: the body is just moved */
+    uint32_t velocity[3];        /* +0x84  floats, as bits */
+    uint32_t orientation[4];     /* +0x90 */
+    uint32_t value_0xA0;         /* +0xA0  0.75f at first */
+    uint32_t unknown_0xA4;
+    uint32_t value_0xA8, value_0xAC;     /* the greatest float and 1.0f at first */
+    uint8_t  unknown_0xB0;
+    uint8_t  is_simulated;       /* +0xB1 */
+    uint8_t  unknown_0xB2;
+    uint8_t  flags_0xB3;         /* four bits */
+    uint32_t value_0xB4;         /* the least float, again at every step */
+} CharacterProxy;
+_Static_assert(offsetof(CharacterProxy, settings) == 0x20, "CharacterProxy layout");
+_Static_assert(offsetof(CharacterProxy, simulated) == 0x80, "CharacterProxy layout");
+_Static_assert(offsetof(CharacterProxy, value_0xA0) == 0xA0, "CharacterProxy layout");
+_Static_assert(offsetof(CharacterProxy, is_simulated) == 0xB1, "CharacterProxy layout");
+_Static_assert(sizeof(CharacterProxy) == 0xB8, "CharacterProxy layout");
+typedef struct { float seconds, rate; } StepTimes;
+
+/* 0x0012B2F0: move a proxy for one step: the simulation does it, or, for one that is not simulated or not in the
+ * world, the body is set to  position + velocity * seconds  when it moves at all. */
+static void proxy_step(uint32_t proxy_va, uint32_t seconds_bits, uint32_t frame_va)
+{
+    CharacterProxy *proxy = GUEST(CharacterProxy, proxy_va);
+    const uint32_t velocity = proxy_va + (uint32_t)offsetof(CharacterProxy, velocity);
+    proxy->value_0xB4 = GUEST_U32(MINUS_FLOAT_MAX_VA);
+    if (proxy->is_simulated && proxy->is_in_world) {
+        StepTimes *times = GUEST(StepTimes, frame_va);
+        memcpy(&times->seconds, &seconds_bits, sizeof times->seconds);
+        times->rate = *GUEST(const float, GAME_FLOAT_1_VA) / times->seconds;
+        guest_thiscall(PROXY_INTEGRATE_VA, proxy->simulated, 1, &frame_va);
+        return;
+    }
+    guest_thiscall(VECTOR_LENGTH_SQUARED_VA, velocity, 0, NULL);
+    if (!(guest_pop_st0() > (double)*GUEST(const float, LEAST_SPEED_SQUARED_VA)))
+        return;
+    memcpy(GUEST(uint32_t, frame_va), proxy->velocity, sizeof proxy->velocity);
+    guest_call(SCALE_VECTOR_VA, frame_va, frame_va, 1, &seconds_bits);
+    const uint32_t position = guest_thiscall(limb_place_vtable(proxy->body)->position, proxy->body, 0, NULL);
+    guest_call(PHANTOM_BODY_VEC3_ADD_VA, frame_va, frame_va, 1, &position);
+    guest_thiscall(game_body_vtable(proxy->body)->set_position, proxy->body, 1, &frame_va);
+}
+
+/* thiscall (seconds); ret 4; its caller reads no result. The frame: three floats, two saved registers. */
+void contact_glue_proxy_step(void)
+{
+    const uint32_t entry = g_esp, seconds = guest_arg(0);
+    g_esp = entry - 0x14u;
+    proxy_step(g_ecx, seconds, entry - 0x0Cu);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x0012B4F0 (slot +0x24 of 0x002376B8): a proxy ran into another one. Its owner hears of the other's. */
+#define SIMULATED_SHAPE_VA    0x0018A4F0u        /* thiscall () -> the shape phantom of a simulated proxy */
+#define SHAPE_PHANTOM_SIDE    0x0Cu              /* in it: the side the simulation knows a body by */
+#define SIDE_BODY_VA          0x0012D350u        /* thiscall () -> the game's body, or 0 */
+#define PROXIES_MET_MESSAGE   0xEFF3476Au
+typedef struct { uint32_t vtable, body; } ProxyListener;                               /* +0x04  CharacterProxy: +0x14 */
+typedef struct { uint32_t vtable, id, other; } ProxiesMetMessage;
+
+static uint32_t simulated_proxy_body(uint32_t simulated)
+{
+    const uint32_t phantom = guest_thiscall(SIMULATED_SHAPE_VA, simulated, 0, NULL);
+    return guest_thiscall(SIDE_BODY_VA, phantom + SHAPE_PHANTOM_SIDE, 0, NULL);
+}
+
+static void proxies_met(const ProxyListener *listener, uint32_t simulated, uint32_t other, uint32_t message_va)
+{
+    static const uint32_t k_id = PROXIES_MET_MESSAGE;
+    ProxiesMetMessage *message = GUEST(ProxiesMetMessage, message_va);
+    const uint32_t body = simulated_proxy_body(simulated), other_body = simulated_proxy_body(other);
+    if (!body || !other_body)
+        return;
+    const uint32_t other_owner = contact_body_owner(other_body);
+    guest_thiscall(CONTACT_MESSAGE_INIT_VA, message_va, 1, &k_id);
+    message->vtable = CONTACT_MESSAGE_VTABLE;
+    message->other = other_owner;
+    const uint32_t owner = contact_body_owner(listener->body);
+    guest_thiscall(GUEST(const ContactOwnerVtable, GUEST_U32(owner))->message, owner, 1, &message_va);
+}
+
+/* cdecl (listener, the simulated proxy, the other); plain ret; no result. The message is the frame, with one saved
+ * register under it. */
+void contact_glue_proxies_met(void)
+{
+    const uint32_t entry = g_esp, listener = guest_arg(0), simulated = guest_arg(1), other = guest_arg(2);
+    const uint32_t message = entry - (uint32_t)sizeof(ProxiesMetMessage);
+    g_esp = message - 4u;
+    proxies_met(GUEST(const ProxyListener, listener), simulated, other, message);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x0012B610 (slot +0x40 of 0x002376E8): put a proxy in the world, among those that hear of its contacts, or take
+ * it out. Nothing when it is so already. */
+static void proxy_leave_world(uint32_t proxy_va)
+{
+    CharacterProxy *proxy = GUEST(CharacterProxy, proxy_va);
+    proxy->is_in_world = 0;
+    guest_thiscall(LISTENERS_REMOVE_VA, GUEST_U32(CONTACT_LIST_VA), 1, &proxy_va);
+    body_set_in_world(proxy->active_body, 0);
+    guest_thiscall(PROXY_FORGET_CONTACTS_VA, proxy->simulated, 0, NULL);
+}
+
+static void proxy_set_in_world(uint32_t proxy_va, uint32_t yes)
+{
+    CharacterProxy *proxy = GUEST(CharacterProxy, proxy_va);
+    if (!(yes & 0xFFu)) {
+        if (proxy->is_in_world == 1)
+            proxy_leave_world(proxy_va);
+    } else if (!proxy->is_in_world) {
+        proxy->is_in_world = 1;
+        guest_thiscall(LISTENERS_ADD_VA, GUEST_U32(CONTACT_LIST_VA), 1, &proxy_va);
+        body_set_in_world(proxy->active_body, yes);
+    }
+}
+
+/* thiscall (a dword whose low byte counts, a second one that is not used); ret 8; no result; two saved registers */
+void contact_glue_proxy_set_in_world(void)
+{
+    const uint32_t entry = g_esp, yes = guest_arg(0);
+    g_esp = entry - 8u;
+    proxy_set_in_world(g_ecx, yes);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x0012B6C0: construct a proxy with its capsule, which is 1 long and 1 thick; it is not simulated yet. */
+static void proxy_construct_fields(CharacterProxy *proxy)
+{
+    memcpy(proxy->velocity, GUEST(const uint32_t, RAGDOLL_ORIGIN_VA), sizeof proxy->velocity);
+    proxy->simulated = 0;
+    proxy->orientation[0] = proxy->orientation[1] = proxy->orientation[3] = 0;
+    proxy->orientation[2] = GUEST_U32(GAME_FLOAT_1_VA);
+    proxy->value_0xA0 = GUEST_U32(PULL_PART_VA);
+    proxy->unknown_0xA4 = 0;
+    proxy->value_0xA8 = GUEST_U32(FLOAT_MAX_VA);
+    proxy->value_0xAC = GUEST_U32(GAME_FLOAT_1_VA);
+    proxy->is_simulated = 0;
+    proxy->unknown_0xB2 = 0;
+    proxy->flags_0xB3 &= 0xF0;
+    proxy->value_0xB4 = GUEST_U32(MINUS_FLOAT_MAX_VA);
+}
+
+static void proxy_construct(uint32_t proxy_va)
+{
+    static const uint32_t k_kind = PROXY_KIND, k_bytes = PROXY_BODY_BYTES;
+    static const float k_one = 1.0f;
+    CharacterProxy *proxy = GUEST(CharacterProxy, proxy_va);
+    uint32_t capsule[4] = { 0, 0, CAPSULE_BODY_WORD, 0 };
+    guest_thiscall(STAND_IN_BASE_CONSTRUCT_VA, proxy_va, 1, &k_kind);
+    proxy->vtable = PROXY_VTABLE;
+    proxy->listener_vtable = PROXY_LISTENER_VTABLE;
+    proxy->body = 0;
+    guest_thiscall(PROXY_SETTINGS_CONSTRUCT_VA, proxy_va + (uint32_t)offsetof(CharacterProxy, settings), 0, NULL);
+    proxy_construct_fields(proxy);
+    memcpy(&capsule[0], &k_one, sizeof k_one);
+    capsule[1] = capsule[0];
+    const uint32_t block = guest_thiscall(HEAP_ALLOC_16_VA, 0, 1, &k_bytes);
+    proxy->body = block ? guest_thiscall(CAPSULE_BODY_CONSTRUCT_VA, block, 4, capsule) : 0;
+    proxy->active_body = proxy->body;
+}
+
+/* thiscall; plain ret; eax = the proxy; two saved registers */
+void contact_glue_proxy_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    g_esp = entry - 8u;
+    proxy_construct(self);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0);
+}
+
+int memory_alloc_run_writes(GuestRange *out, int max, int n, const uint32_t *bytes, int count, uint32_t *made);  /* memory.c */
+
+/* The proxy, and two allocations one after another: the capsule's body and that body's list. */
+int contact_writes_proxy_construct(GuestRange *out, int max)
+{
+    static const uint32_t k_bytes[2] = { PROXY_BODY_BYTES, CAPSULE_LIST_BYTES };
+    uint32_t made[2];
+    const int n = add_write_range(out, max, 0, g_ecx, sizeof(CharacterProxy));
+    return memory_alloc_run_writes(out, max, n, k_bytes, 2, made);
+}
+
+/* 0x0012B890: destroy a proxy: out of the world, its reference to the simulation's proxy given up, its body
+ * deleted. */
+static void proxy_destroy(uint32_t proxy_va)
+{
+    CharacterProxy *proxy = GUEST(CharacterProxy, proxy_va);
+    proxy->vtable = PROXY_VTABLE;
+    proxy->listener_vtable = PROXY_LISTENER_VTABLE;
+    proxy->is_simulated = 0;
+    if (proxy->is_in_world == 1)
+        proxy_leave_world(proxy_va);
+    if (proxy->simulated)
+        simulation_object_release(proxy->simulated);
+    proxy->simulated = 0;
+    if (proxy->body)
+        held_body_delete(proxy->body);
+}
+
+/* thiscall, one saved register; ends in a jump to the destructor of the class under it (plain ret), with the
+ * stack as it was. Neither caller reads a result. contact_writes_decline. */
+void contact_glue_proxy_destroy(void)
+{
+    const uint32_t entry = g_esp, proxy = g_ecx;
+    g_esp = entry - 4u;
+    proxy_destroy(proxy);
+    g_esp = entry;
+    guest_thiscall(STAND_IN_BASE_DESTROY_VA, proxy, 0, NULL);
+    guest_return(0);
+}
+
+/* 0x00124E40: construct a character's stand-in (vtable 0x002371E0) with its body, a block of 0x98 bytes, whose
+ * constructor (0x00136C40) takes one more of 200. */
+#define STAND_IN_BODY_CONSTRUCT_VA 0x00136C40u   /* thiscall (flag) -> itself */
+enum { CHARACTER_STAND_IN_KIND = 3, STAND_IN_BODY_BYTES = 0x98, STAND_IN_BODY_LIST_BYTES = 200 };
+typedef struct {
+    uint32_t vtable, kind, unknown_0x08;
+    uint32_t active_body;        /* +0x0C */
+    uint32_t unknown_0x10, unknown_0x14;
+    uint32_t body, second_body;  /* +0x18, +0x1C */
+    uint32_t unknown_0x20;
+    uint8_t  body_flag;          /* +0x24 */
+} CharacterStandInParts;
+_Static_assert(offsetof(CharacterStandInParts, body) == 0x18, "CharacterStandInParts layout");
+_Static_assert(offsetof(CharacterStandInParts, body_flag) == 0x24, "CharacterStandInParts layout");
+
+static void character_stand_in_construct(uint32_t stand_in_va, uint8_t body_flag)
+{
+    static const uint32_t k_kind = CHARACTER_STAND_IN_KIND, k_bytes = STAND_IN_BODY_BYTES;
+    CharacterStandInParts *stand_in = GUEST(CharacterStandInParts, stand_in_va);
+    guest_thiscall(STAND_IN_BASE_CONSTRUCT_VA, stand_in_va, 1, &k_kind);
+    stand_in->vtable = CHARACTER_STAND_IN_VTABLE;
+    stand_in->unknown_0x14 = 0;
+    stand_in->body = 0;
+    stand_in->second_body = 0;
+    stand_in->body_flag = body_flag;
+    const uint32_t block = guest_thiscall(HEAP_ALLOC_16_VA, 0, 1, &k_bytes), flag = stand_in->body_flag;
+    stand_in->body = block ? guest_thiscall(STAND_IN_BODY_CONSTRUCT_VA, block, 1, &flag) : 0;
+    stand_in->active_body = stand_in->body;
+}
+
+/* thiscall (a byte for the body's constructor); ret 4; eax = the stand-in; one saved register */
+void contact_glue_character_stand_in_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, flag = guest_arg(0);
+    g_esp = entry - 4u;
+    character_stand_in_construct(self, (uint8_t)flag);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(4);
+}
+
+int contact_writes_character_stand_in_construct(GuestRange *out, int max)
+{
+    static const uint32_t k_bytes[2] = { STAND_IN_BODY_BYTES, STAND_IN_BODY_LIST_BYTES };
+    uint32_t made[2];
+    int n = add_write_range(out, max, 0, g_ecx, (uint32_t)offsetof(CharacterStandInParts, unknown_0x10));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(CharacterStandInParts, unknown_0x14), 3 * sizeof(uint32_t));
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(CharacterStandInParts, body_flag), 1);
+    return memory_alloc_run_writes(out, max, n, k_bytes, 2, made);
+}
+
+/* 0x00135A90: construct the stand-in of a thing that is one body (vtable 0x00237FA8): a limb is made over the
+ * entity, whose reference is taken over. */
+#define ONE_BODY_VTABLE          0x00237FA8u
+#define ONE_BODY_LISTENER_VTABLE 0x00237FA4u
+#define LIMB_CONSTRUCT_VA        0x0012C060u     /* thiscall () -> itself */
+#define LIMB_SET_ENTITY_VA       0x0012CE60u     /* thiscall (entity) */
+enum { ONE_BODY_KIND = 9, LIMB_BYTES = 0x4C };
+typedef struct {
+    uint32_t  vtable, kind, unknown_0x08;
+    uint32_t  active_body;       /* +0x0C */
+    uint32_t  unknown_0x10;
+    uint32_t  listener_vtable;   /* +0x14 */
+    uint32_t  body;              /* +0x18  Limb * */
+    PoseArray list;              /* +0x1C  the caller's block */
+    uint32_t  unknown_0x28;
+    uint8_t   is_made;           /* +0x2C */
+    uint8_t   unknown_0x2D[3];
+    uint32_t  owner, bone;       /* +0x30, +0x34 */
+} OneBodyParts;
+_Static_assert(offsetof(OneBodyParts, list) == 0x1C, "OneBodyParts layout");
+_Static_assert(offsetof(OneBodyParts, owner) == 0x30, "OneBodyParts layout");
+typedef struct { uint32_t entity, count, list, word, owner; } OneBodyArguments;
+
+static uint32_t limb_make(void)
+{
+    static const uint32_t k_bytes = LIMB_BYTES;
+    const uint32_t block = guest_thiscall(HEAP_ALLOC_16_VA, 0, 1, &k_bytes);
+    return block ? guest_thiscall(LIMB_CONSTRUCT_VA, block, 0, NULL) : 0;
+}
+
+static void one_body_construct(uint32_t thing_va, const OneBodyArguments *a)
+{
+    static const uint32_t k_kind = ONE_BODY_KIND;
+    OneBodyParts *thing = GUEST(OneBodyParts, thing_va);
+    guest_thiscall(STAND_IN_BASE_CONSTRUCT_VA, thing_va, 1, &k_kind);
+    thing->vtable = ONE_BODY_VTABLE;
+    thing->listener_vtable = ONE_BODY_LISTENER_VTABLE;
+    thing->body = 0;
+    thing->list = (PoseArray){ a->list, (int32_t)a->count, a->count | POSE_ARRAY_NOT_OWN };
+    thing->unknown_0x28 = a->word;
+    thing->is_made = 0;
+    thing->owner = a->owner;
+    thing->bone = 0;
+    thing->body = limb_make();
+    guest_thiscall(LIMB_SET_ENTITY_VA, thing->body, 1, &a->entity);
+    const uint32_t itself[2] = { thing->body, LIMB_ATTRIBUTE_ITSELF };
+    guest_thiscall(game_body_vtable(thing->body)->set_attribute, thing->body, 2, itself);
+    thing->active_body = thing->body;
+    simulation_object_release(a->entity);
+}
+
+/* thiscall (entity, count, list, word, owner); ret 0x14; eax = the thing; two saved registers. The limb's
+ * attribute may grow a list of the entity's: ragdoll_writes_decline. */
+void ragdoll_glue_one_body_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx;
+    const OneBodyArguments a = { guest_arg(0), guest_arg(1), guest_arg(2), guest_arg(3), guest_arg(4) };
+    g_esp = entry - 8u;
+    one_body_construct(self, &a);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0x14);
+}
+
+/* 0x00132150 (from 0x0005CE51): make the keeper of the ragdolls. */
+#define RAGDOLL_KEEPER_CONSTRUCT_VA 0x00125C70u  /* thiscall () -> itself */
+enum { RAGDOLL_KEEPER_BYTES = 0x28 };
+
+static uint32_t ragdoll_keeper_make(void)
+{
+    static const uint32_t k_bytes = RAGDOLL_KEEPER_BYTES;
+    const uint32_t block = guest_thiscall(HEAP_ALLOC_16_VA, 0, 1, &k_bytes);
+    const uint32_t keeper = block ? guest_thiscall(RAGDOLL_KEEPER_CONSTRUCT_VA, block, 0, NULL) : 0;
+    *GUEST(uint32_t, RAGDOLL_KEEPER_VA) = keeper;
+    return keeper;
+}
+
+/* no arguments; plain ret; eax = the keeper; no frame. Nine allocations: contact_writes_decline. */
+void contact_glue_ragdoll_keeper_make(void)
+{
+    g_eax = ragdoll_keeper_make();
+    guest_return(0);
+}
+
+/* 0x001242E0: where does a moving thing hit something on its way (SweptMover, above)? One with a margin has a routine
+ * of its own (0x00123F90). For the rest a ray is cast from where it is to where it goes, at whatever is inside its
+ * phantom. With f the part of the way,  point = from * (1 - f) + to * f. */
+#define MOVER_FIT_PHANTOM_VA  0x00123EE0u        /* thiscall () */
+#define MOVER_HIT_THICK_VA    0x00123F90u        /* thiscall (MoverHit *) -> bool */
+#define VEC3_HAS_NO_NAN_VA    0x000B8B00u        /* thiscall (answer *) -> answer * */
+#define PHANTOM_CAST_RAY_VA   0x000C0350u        /* thiscall (WorldRay *, collector) */
+#define HIT_USER_DATA_VA      0x0012AC30u        /* registers: side, part -> user data */
+#define FOUR_ONES_VA          0x00230690u
+typedef struct {
+    uint8_t  unknown_0x00[0x70];
+    uint32_t unknown_0x70;       /* the collector starts here */
+    float    least;              /* +0x74 */
+    uint8_t  unknown_0x78[8];
+    uint32_t normal[3];          /* +0x80  floats, as bits */
+    uint32_t unknown_0x8C;
+    uint16_t part;               /* +0x90 */
+    uint8_t  unknown_0x92[2];
+    float    fraction;           /* +0x94 */
+    uint8_t  unknown_0x98[8];
+    uint32_t side;               /* +0xA0  what was hit; 0 for nothing */
+    uint8_t  unknown_0xA4[0x18];
+    float    length;             /* +0xBC  of the way */
+} MoverRay;
+_Static_assert(offsetof(MoverRay, normal) == 0x80, "MoverRay layout");
+_Static_assert(offsetof(MoverRay, fraction) == 0x94, "MoverRay layout");
+_Static_assert(offsetof(MoverRay, side) == 0xA0, "MoverRay layout");
+_Static_assert(offsetof(MoverRay, length) == 0xBC, "MoverRay layout");
+#define MOVER_COLLECTOR ((uint32_t)offsetof(MoverRay, unknown_0x70))
+typedef struct {
+    float    point[3];
+    uint32_t normal[3];          /* +0x0C  floats, as bits */
+    float    distance;           /* +0x18 */
+    uint32_t mover;              /* +0x1C */
+    uint32_t body;               /* +0x20  the game's body that was hit */
+    uint16_t part;               /* +0x24 */
+    uint8_t  unknown_0x26[2];
+    uint32_t unknown_0x28;       /* 0 */
+    uint32_t user_data;          /* +0x2C  of the shape */
+} MoverHit;
+_Static_assert(offsetof(MoverHit, part) == 0x24, "MoverHit layout");
+_Static_assert(sizeof(MoverHit) == 0x30, "MoverHit size");
+
+static bool mover_is_finite(uint32_t mover_va, uint32_t place, uint32_t answer_va)
+{
+    return *GUEST(const uint8_t, guest_thiscall(VEC3_HAS_NO_NAN_VA, mover_va + place, 1, &answer_va)) != 0;
+}
+
+static void mover_cast_ray(uint32_t mover_va, uint32_t answer_va)
+{
+    MoverRay *ray = GUEST(MoverRay, mover_va);
+    const uint32_t from = (uint32_t)offsetof(SweptMover, from), to = (uint32_t)offsetof(SweptMover, to);
+    const uint32_t args[2] = { mover_va + from, mover_va + MOVER_COLLECTOR };
+    guest_thiscall(MOVER_FIT_PHANTOM_VA, mover_va, 0, NULL);
+    ray->side = 0;
+    ray->fraction = ray->least = *GUEST(const float, GAME_FLOAT_1_VA);
+    if (mover_is_finite(mover_va, from, answer_va) && mover_is_finite(mover_va, to, answer_va))
+        guest_thiscall(PHANTOM_CAST_RAY_VA, GUEST(const SweptMover, mover_va)->phantom, 2, args);
+}
+
+static bool mover_hit_fill(uint32_t mover_va, MoverHit *hit)
+{
+    const MoverRay *ray = GUEST(const MoverRay, mover_va);
+    const SweptMover *mover = GUEST(const SweptMover, mover_va);
+    const float *ones = GUEST(const float, FOUR_ONES_VA);
+    hit->mover = mover_va;
+    hit->body = guest_thiscall(SIDE_BODY_VA, ray->side, 0, NULL);
+    if (!hit->body)
+        return false;
+    hit->distance = ray->length * ray->fraction;
+    memcpy(hit->normal, ray->normal, sizeof hit->normal);
+    for (int i = 0; i < 3; i++)
+        hit->point[i] = (ones[i] - ray->fraction) * mover->from.lane[i] + ray->fraction * mover->to.lane[i];
+    hit->part = ray->part;
+    hit->unknown_0x28 = 0;
+    hit->user_data = guest_call(HIT_USER_DATA_VA, ray->side, hit->part, 0, NULL);
+    return true;
+}
+
+static bool mover_find_hit(uint32_t mover_va, uint32_t hit_va, uint32_t answer_va)
+{
+    const SweptMover *mover = GUEST(const SweptMover, mover_va);
+    if (!mover->phantom || !GUEST(const BoxPhantom, mover->phantom)->world)
+        return false;
+    if (mover->has_margin)
+        return (guest_thiscall(MOVER_HIT_THICK_VA, mover_va, 1, &hit_va) & 0xFFu) != 0;
+    mover_cast_ray(mover_va, answer_va);
+    return GUEST(const MoverRay, mover_va)->side && mover_hit_fill(mover_va, GUEST(MoverHit, hit_va));
+}
+
+/* thiscall (MoverHit *); ret 4; the answer in al only, 0 or 1 (0x00123F90's as well). A frame aligned to 16 bytes: three
+ * saved registers, a byte for an answer, the point. The fit and the ray are other classes' methods:
+ * contact_writes_decline. */
+void contact_glue_mover_find_hit(void)
+{
+    const uint32_t entry = g_esp, frame = ((entry - 4u) & ~15u) - 0x20u, hit = guest_arg(0);
+    g_esp = frame;
+    const bool found = mover_find_hit(g_ecx, hit, frame + 0x0Fu);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | (found ? 1u : 0u);
+    guest_return(4);
+}
+
+/* 0x00136DF0 (slot +0xA0 of 0x00238180): the shape of a compound body: a list of the shapes it was given, each with its
+ * word. The list takes over the references. */
+#define SHAPE_LIST_CONSTRUCT_VA 0x00138BD0u      /* thiscall (shapes, count) -> itself */
+#define SHAPE_LIST_WORD_VA      0x00138B80u      /* thiscall (index, word) */
+enum { SHAPE_LIST_BYTES = 0x94 };
+typedef struct { uint32_t count, word[1]; } CompoundWords;       /* as many as `count` */
+
+static uint32_t compound_body_shape(uint32_t body_va)
+{
+    const CompoundBodyShapes *body = GUEST(const CompoundBodyShapes, body_va);
+    const uint32_t block = shape_block(SHAPE_LIST_BYTES);
+    const uint32_t shapes[2] = { body->shapes, body->count };
+    const uint32_t list = guest_thiscall(SHAPE_LIST_CONSTRUCT_VA, block, 2, shapes);
+    for (uint32_t i = 0; i < body->count; i++) {
+        const uint32_t args[2] = { i, GUEST(const CompoundWords, body->words)->word[i] };
+        guest_thiscall(SHAPE_LIST_WORD_VA, list, 2, args);
+        simulation_object_release(GUEST(const uint32_t, body->shapes)[i]);
+    }
+    return list;
+}
+
+/* thiscall; plain ret; eax = the shape; three saved registers. It is made in new memory and the old ones may be deleted:
+ * contact_writes_decline. */
+void contact_glue_compound_body_shape(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x0Cu;
+    const uint32_t shape = compound_body_shape(g_ecx);
+    g_esp = entry;
+    g_eax = shape;
+    guest_return(0);
+}
+
+/* 0x00136470 (slot +0xA0 of 0x002380C0): the shape of a body that is a mesh of triangles, with the search tree over them
+ * read from the bytes that came with the model. */
+#define MESH_SHAPE_CONSTRUCT_VA 0x00138B50u      /* thiscall (number) -> itself */
+#define MESH_SHAPE_WORDS_VA     0x00138920u      /* thiscall (list): copies a word of each thing on it */
+#define MESH_SHAPE_ADD_PART_VA  0x00164640u      /* thiscall (part *) */
+#define MEMORY_READER_CONSTRUCT_VA 0x001813C0u   /* thiscall (bytes *, count, whose they are) */
+#define MEMORY_READER_DESTROY_VA   0x00181330u   /* thiscall () */
+#define ARCHIVE_CONSTRUCT_VA    0x00182AA0u      /* thiscall (reader, bytes the other way round) */
+#define ARCHIVE_DESTROY_VA      0x00182930u      /* thiscall () */
+#define TREE_CODE_READ_VA       0x0018F170u      /* cdecl (archive) -> the tree */
+#define TREE_CODE_FINISH_VA     0x00163D30u      /* thiscall (bytes) */
+#define TREE_CODE_RELEASE_VA    0x00163D10u      /* thiscall () */
+#define TREE_SHAPE_CONSTRUCT_VA 0x00164070u      /* thiscall (shape, tree) -> itself */
+enum { MESH_SHAPE_BYTES = 0x80, MESH_SHAPE_NUMBER = 12, TREE_SHAPE_BYTES = 0x14, READER_BYTES_NOT_ITS_OWN = 2 };
+typedef struct {
+    uint8_t  unknown_0x00[0x88];
+    uint8_t  part[0x30];         /* +0x88  where the triangles are */
+    uint32_t tree_bytes;         /* +0xB8  the saved tree */
+    uint32_t tree_count;         /* +0xBC */
+    uint32_t value;              /* +0xC0  the shape gets it; what it is is not known */
+    uint32_t things;             /* +0xC4  a list, only until the shape is made */
+} MeshBody;
+_Static_assert(offsetof(MeshBody, tree_bytes) == 0xB8, "MeshBody layout");
+_Static_assert(offsetof(MeshBody, things) == 0xC4, "MeshBody layout");
+typedef struct { uint8_t unknown_0x00[0x78]; uint32_t value; } MeshShape;              /* +0x78 */
+_Static_assert(offsetof(MeshShape, value) == 0x78, "MeshShape layout");
+/* the original's frame; both objects are longer than what is known of them */
+typedef struct {
+    uint8_t  unknown_0x00[0x0C]; /* the saved registers */
+    uint32_t archive[4];         /* +0x0C */
+    uint32_t reader[7];          /* +0x1C */
+} TreeReadFrame;
+_Static_assert(offsetof(TreeReadFrame, reader) == 0x1C, "TreeReadFrame layout");
+_Static_assert(sizeof(TreeReadFrame) == 0x38, "TreeReadFrame size");
+
+static uint32_t mesh_body_triangles(uint32_t body_va)
+{
+    static const uint32_t k_number = MESH_SHAPE_NUMBER;
+    MeshBody *body = GUEST(MeshBody, body_va);
+    const uint32_t block = shape_take_memory(MESH_SHAPE_BYTES), part = body_va + (uint32_t)offsetof(MeshBody, part);
+    const uint32_t mesh = block ? guest_thiscall(MESH_SHAPE_CONSTRUCT_VA, block, 1, &k_number) : 0;
+    const uint32_t things = body->things;
+    guest_thiscall(MESH_SHAPE_WORDS_VA, mesh, 1, &things);
+    GUEST(MeshShape, mesh)->value = body->value;
+    guest_thiscall(MESH_SHAPE_ADD_PART_VA, mesh, 1, &part);
+    return mesh;
+}
+
+static uint32_t mesh_body_shape(uint32_t body_va, uint32_t frame_va)
+{
+    MeshBody *body = GUEST(MeshBody, body_va);
+    const uint32_t archive = frame_va + (uint32_t)offsetof(TreeReadFrame, archive);
+    const uint32_t reader = frame_va + (uint32_t)offsetof(TreeReadFrame, reader);
+    const uint32_t mesh = mesh_body_triangles(body_va);
+    const uint32_t source[3] = { body->tree_bytes, body->tree_count, READER_BYTES_NOT_ITS_OWN }, read[2] = { reader, 0 };
+    body->things = 0;
+    guest_thiscall(MEMORY_READER_CONSTRUCT_VA, reader, 3, source);
+    guest_thiscall(ARCHIVE_CONSTRUCT_VA, archive, 2, read);
+    const uint32_t tree = guest_thiscall(TREE_CODE_READ_VA, 0, 1, &archive);
+    const uint32_t count = body->tree_count;
+    guest_thiscall(TREE_CODE_FINISH_VA, tree, 1, &count);
+    const uint32_t made_of[2] = { mesh, tree };
+    const uint32_t shape = guest_thiscall(TREE_SHAPE_CONSTRUCT_VA, shape_block(TREE_SHAPE_BYTES), 2, made_of);
+    simulation_object_release(mesh);
+    guest_thiscall(TREE_CODE_RELEASE_VA, tree, 0, NULL);
+    guest_thiscall(ARCHIVE_DESTROY_VA, archive, 0, NULL);
+    guest_thiscall(MEMORY_READER_DESTROY_VA, reader, 0, NULL);
+    return shape;
+}
+
+/* thiscall; plain ret; eax = the shape; 0x2C bytes of locals and three saved registers. Everything it makes is in new
+ * memory: contact_writes_decline. */
+void contact_glue_mesh_body_shape(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(TreeReadFrame);
+    g_esp = frame;
+    const uint32_t shape = mesh_body_shape(g_ecx, frame);
+    g_esp = entry;
+    g_eax = shape;
+    guest_return(0);
+}
+
+/* 0x00128040: work out which bone of the drawn skeleton each limb of a ragdoll is, by name, and from that the two lists
+ * of parents and the mapper that takes a pose from one to the other. A limb hangs on the nearest limb above its bone. */
+#define RAGDOLL_FIND_CORRECTIONS_VA 0x00127790u  /* thiscall (): ragdoll_find_corrections */
+#define BONE_NUMBER_VA          0x000E17E0u      /* thiscall on the skeleton (name) -> the bone's number, or -1 */
+#define PARENTS_CONSTRUCT_VA    0x00127140u      /* thiscall (array of int16_t) -> itself */
+#define PARENTS_ASSIGN_VA       0x00127860u      /* thiscall (other) */
+#define MAPPER_CONSTRUCT_VA     0x00189D30u      /* thiscall (bones, bytes: leave out) -> itself */
+#define MAPPER_ASSIGN_VA        0x001278F0u      /* thiscall (other) */
+enum { LIMB_ATTRIBUTE_BONE_NAME = 5, NO_BONE = -1 };
+typedef struct {
+    uint8_t     unknown_0x000[0x88];
+    uint32_t    limbs;           /* +0x088 */
+    uint32_t    limb_count;      /* +0x08C  the bodies there are */
+    uint8_t     unknown_0x090[0x1C];
+    BoneParents limb_parents;    /* +0x0AC */
+    BoneParents bone_parents;    /* +0x0C0 */
+    PoseMapper  mapper;          /* +0x0D4 */
+    uint8_t     unknown_0x0F4[0x20];
+    uint32_t    skeleton;        /* +0x114  DrawnSkeleton * */
+    uint8_t     unknown_0x118[4];
+    int32_t     limbs_wanted;    /* +0x11C */
+    int32_t     bone_count;      /* +0x120 */
+    PoseArray   bone_of_limb;    /* +0x124  int32_t, -1: none */
+    PoseArray   left_out;        /* +0x130  bytes */
+    PoseArray   limb_of_bone;    /* +0x13C  int16_t, -1: none */
+} RagdollMaps;
+_Static_assert(offsetof(RagdollMaps, limb_parents) == 0x0AC, "RagdollMaps layout");
+_Static_assert(offsetof(RagdollMaps, mapper) == 0x0D4, "RagdollMaps layout");
+_Static_assert(offsetof(RagdollMaps, skeleton) == 0x114, "RagdollMaps layout");
+_Static_assert(offsetof(RagdollMaps, limb_of_bone) == 0x13C, "RagdollMaps layout");
+/* the original's frame */
+typedef struct {
+    uint8_t   unknown_0x00[0x20];
+    PoseArray limb_parents;      /* +0x20  int16_t */
+    PoseArray bone_parents;      /* +0x2C  int16_t */
+    union { BoneParents parents; PoseMapper mapper; } made;      /* +0x38  one after the other */
+} RagdollMapsFrame;
+_Static_assert(offsetof(RagdollMapsFrame, made) == 0x38, "RagdollMapsFrame layout");
+_Static_assert(sizeof(RagdollMapsFrame) == 0x58, "RagdollMapsFrame size");
+
+static uint32_t maps_field(uint32_t ragdoll_va, size_t offset) { return ragdoll_va + (uint32_t)offset; }
+
+static int16_t *map_words(PoseArray *array) { return GUEST(int16_t, array->data); }
+
+static void map_resize(uint32_t array_va, int32_t count, uint32_t element_bytes)
+{
+    pose_array_reserve(array_va, count, element_bytes);
+    GUEST(PoseArray, array_va)->count = count;
+}
+
+/* give back what an array holds, `element_bytes` each, unless it is not its own */
+static void map_array_end(const PoseArray *array, uint32_t element_bytes)
+{
+    if (!(array->capacity & POSE_ARRAY_NOT_OWN))
+        pose_memory_give(array->data, (uint32_t)pose_array_room(array) * element_bytes);
+}
+
+static void map_array_clear(PoseArray *array)
+{
+    array->data = 0;
+    array->count = 0;
+    array->capacity = POSE_ARRAY_NOT_OWN;
+}
+
+/* The arrays as long as they have to be; what is new says none, and leaves nothing out. */
+static void ragdoll_maps_resize(uint32_t ragdoll_va, uint32_t frame_va)
+{
+    RagdollMaps *maps = GUEST(RagdollMaps, ragdoll_va);
+    int32_t count = maps->limbs_wanted, old = maps->bone_of_limb.count;
+    if (count > old)
+        pose_array_reserve(maps_field(ragdoll_va, offsetof(RagdollMaps, bone_of_limb)), count, (uint32_t)sizeof(int32_t));
+    for (; old < count; old++)
+        GUEST(int32_t, maps->bone_of_limb.data)[old] = NO_BONE;
+    maps->bone_of_limb.count = count;
+    count = maps->limbs_wanted;
+    old = maps->left_out.count;
+    if (count > old)
+        pose_array_reserve(maps_field(ragdoll_va, offsetof(RagdollMaps, left_out)), count, (uint32_t)sizeof(uint8_t));
+    for (; old < count; old++)
+        GUEST(uint8_t, maps->left_out.data)[old] = 0;
+    maps->left_out.count = count;
+    map_resize(maps_field(ragdoll_va, offsetof(RagdollMaps, limb_of_bone)), maps->bone_count, (uint32_t)sizeof(int16_t));
+    map_resize(maps_field(frame_va, offsetof(RagdollMapsFrame, bone_parents)), maps->bone_count, (uint32_t)sizeof(int16_t));
+    map_resize(maps_field(frame_va, offsetof(RagdollMapsFrame, limb_parents)), maps->limbs_wanted, (uint32_t)sizeof(int16_t));
+}
+
+static int32_t map_bone_number(const RagdollMaps *maps, uint32_t node)
+{
+    const uint32_t name = GUEST(const FollowingBone, node)->name;
+    return (int32_t)guest_thiscall(BONE_NUMBER_VA, maps->skeleton, 1, &name);
+}
+
+/* the number of the limb with a bone's name, or -1 */
+static int32_t map_find_limb(const RagdollMaps *maps, uint32_t name)
+{
+    static const uint32_t k_which = LIMB_ATTRIBUTE_BONE_NAME;
+    int32_t number = 0;
+    for (uint32_t at = maps->limbs; at != maps->limbs + maps->limb_count * (uint32_t)sizeof(uint32_t);
+         at += (uint32_t)sizeof(uint32_t), number++) {
+        const uint32_t limb = GUEST_U32(at);
+        if (guest_thiscall(game_body_vtable(limb)->attribute, limb, 1, &k_which) == name)
+            return number;
+    }
+    return NO_BONE;
+}
+
+/* The nearest limb above a bone, or -1. A bone above that the skeleton does not have is looked up as number -1, the word
+ * before the array (kept). */
+static int16_t map_limb_above(RagdollMaps *maps, uint32_t bone_va)
+{
+    for (uint32_t above = GUEST(const FollowingBone, bone_va)->above; above; above = GUEST(const FollowingBone, above)->above) {
+        const int32_t number = map_bone_number(maps, above);
+        const int16_t limb = map_words(&maps->limb_of_bone)[number];
+        if (limb != NO_BONE)
+            return limb;
+    }
+    return NO_BONE;
+}
+
+static void ragdoll_map_bone(uint32_t ragdoll_va, uint32_t index, RagdollMapsFrame *frame)
+{
+    RagdollMaps *maps = GUEST(RagdollMaps, ragdoll_va);
+    const uint32_t bone_va = GUEST(const DrawnSkeleton, maps->skeleton)->bones + index * (uint32_t)sizeof(SkeletonBone);
+    const int16_t limb = (int16_t)map_find_limb(maps, GUEST(const FollowingBone, bone_va)->name);
+    if (limb != NO_BONE) {
+        GUEST(uint32_t, GUEST(const RagdollBones, ragdoll_va)->bones)[limb] = bone_va;
+        GUEST(uint32_t, maps->bone_of_limb.data)[limb] = index;
+    }
+    map_words(&maps->limb_of_bone)[index] = limb;
+    if (limb != NO_BONE)
+        map_words(&frame->limb_parents)[limb] = map_limb_above(maps, bone_va);
+    const uint32_t above = GUEST(const FollowingBone, bone_va)->above;
+    map_words(&frame->bone_parents)[index] = above ? (int16_t)map_bone_number(maps, above) : (int16_t)NO_BONE;
+}
+
+/* A list of parents of the ragdoll becomes the one worked out, which is given back. */
+static void ragdoll_take_parents(uint32_t to, uint32_t array_va, uint32_t frame_va)
+{
+    const uint32_t made_va = maps_field(frame_va, offsetof(RagdollMapsFrame, made));
+    const uint32_t made = guest_thiscall(PARENTS_CONSTRUCT_VA, made_va, 1, &array_va);
+    guest_thiscall(PARENTS_ASSIGN_VA, to, 1, &made);
+    map_array_end(&GUEST(const BoneParents, made_va)->parents, (uint32_t)sizeof(int16_t));
+    map_array_end(GUEST(const PoseArray, array_va), (uint32_t)sizeof(int16_t));
+    map_array_clear(GUEST(PoseArray, array_va));
+}
+
+static void ragdoll_take_mapper(uint32_t ragdoll_va, uint32_t frame_va)
+{
+    const uint32_t made_va = maps_field(frame_va, offsetof(RagdollMapsFrame, made));
+    const uint32_t args[2] = { maps_field(ragdoll_va, offsetof(RagdollMaps, bone_of_limb)),
+                               maps_field(ragdoll_va, offsetof(RagdollMaps, left_out)) };
+    const uint32_t made = guest_thiscall(MAPPER_CONSTRUCT_VA, made_va, 2, args);
+    guest_thiscall(MAPPER_ASSIGN_VA, maps_field(ragdoll_va, offsetof(RagdollMaps, mapper)), 1, &made);
+    map_array_end(&GUEST(const PoseMapper, made_va)->left_out, (uint32_t)sizeof(uint8_t));
+    map_array_end(&GUEST(const PoseMapper, made_va)->bones, (uint32_t)sizeof(int32_t));
+}
+
+static void ragdoll_make_maps(uint32_t ragdoll_va, uint32_t frame_va)
+{
+    RagdollMapsFrame *frame = GUEST(RagdollMapsFrame, frame_va);
+    const RagdollMaps *maps = GUEST(const RagdollMaps, ragdoll_va);
+    guest_thiscall(RAGDOLL_FIND_CORRECTIONS_VA, ragdoll_va, 0, NULL);
+    map_array_clear(&frame->bone_parents);
+    map_array_clear(&frame->limb_parents);
+    ragdoll_maps_resize(ragdoll_va, frame_va);
+    for (uint32_t i = 0; i < (uint32_t)maps->bone_count; i++)
+        ragdoll_map_bone(ragdoll_va, i, frame);
+    ragdoll_take_parents(maps_field(ragdoll_va, offsetof(RagdollMaps, bone_parents)),
+                         maps_field(frame_va, offsetof(RagdollMapsFrame, bone_parents)), frame_va);
+    ragdoll_take_parents(maps_field(ragdoll_va, offsetof(RagdollMaps, limb_parents)),
+                         maps_field(frame_va, offsetof(RagdollMapsFrame, limb_parents)), frame_va);
+    ragdoll_take_mapper(ragdoll_va, frame_va);
+}
+
+/* thiscall; plain ret; al = 1, always; 0x48 bytes of locals and four saved registers. The original ends both arrays once
+ * more, which does nothing to an empty one. It fills blocks that it gives back before it returns:
+ * ragdoll_writes_decline. */
+void ragdoll_glue_make_maps(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(RagdollMapsFrame);
+    g_esp = frame;
+    ragdoll_make_maps(g_ecx, frame);
+    g_esp = entry;
+    g_eax = (g_eax & ~0xFFu) | 1u;
+    guest_return(0);
+}
+
+/* 0x00130650: construct a ragdoll of limbs (class 0x00237880) over the entities of a saved simulation. Each entity gets a
+ * limb, unless it has one; with bones given, an entity that is no bone's is dropped again. */
+#define LIMBED_RAGDOLL_VTABLE    0x00237880u
+#define LIMBED_LISTENER_VTABLE   0x00237878u
+#define RAGDOLL_VALUE_0X98_VA    0x00226E0Cu     /* a float; what it is is not known */
+#define ZERO_PLACE_VA            0x00270A70u     /* four floats */
+#define QUAT_OF_ROWS_VA          0x000B8870u     /* thiscall (rows): the quaternion of a matrix */
+#define RAGDOLL_DROP_ENTITY_VA   0x0012DDA0u     /* thiscall (entity, 1) */
+enum { LIMB_ATTRIBUTE_WHICH_BONE = 9 };          /* which of the bones of its name, from 1; 0 is the first too */
+enum { BONE_IS_ANOTHER = 0x32 };                 /* a smaller word in the list of bones is the number of another there */
+typedef struct { uint32_t position[4], orientation[4]; } EntityPlace;
+_Static_assert(sizeof(EntityPlace) == 0x20, "EntityPlace size");
+typedef struct {
+    uint32_t  vtable, kind, unknown_0x08;
+    uint32_t  looked_at;         /* +0x0C */
+    uint32_t  unknown_0x10;
+    uint32_t  listener_vtable;   /* +0x14  what its constraints tell things to */
+    PoseArray entities;          /* +0x18  the three lists are the caller's */
+    PoseArray constraints;       /* +0x24 */
+    PoseArray actions;           /* +0x30 */
+    PoseArray places;            /* +0x3C  EntityPlace[]: where the entities were when they were saved */
+    PoseArray bones;             /* +0x48  FollowingBone *[] */
+    uint32_t  root_bone;         /* +0x54 */
+    uint32_t  whole;             /* +0x58 */
+    uint32_t  unknown_0x5C;
+    uint32_t  position[3];       /* +0x60 */
+    uint32_t  orientation[4];    /* +0x6C */
+    float     mass;              /* +0x7C */
+    float     unknown_0x80;
+    uint32_t  unknown_0x84;
+    PoseArray limbs;             /* +0x88  Limb *[] */
+    uint32_t  unknown_0x94;
+    uint32_t  value_0x98;
+    uint8_t   is_made;           /* +0x9C */
+} LimbedRagdoll;
+_Static_assert(offsetof(LimbedRagdoll, entities) == 0x18, "LimbedRagdoll layout");
+_Static_assert(offsetof(LimbedRagdoll, bones) == 0x48, "LimbedRagdoll layout");
+_Static_assert(offsetof(LimbedRagdoll, mass) == 0x7C, "LimbedRagdoll layout");
+_Static_assert(offsetof(LimbedRagdoll, limbs) == 0x88, "LimbedRagdoll layout");
+_Static_assert(offsetof(LimbedRagdoll, is_made) == 0x9C, "LimbedRagdoll layout");
+typedef struct {
+    int32_t  bone_count;
+    uint32_t bones;              /* FollowingBone *[], some 0, some below BONE_IS_ANOTHER */
+    uint32_t entity_count, entities, constraint_count, constraints, action_count, actions;
+    uint32_t saved_places;       /* SavedPlaces *, or 0 */
+    uint32_t kind;
+} LimbedRagdollArguments;
+typedef struct {
+    uint32_t entity;
+    uint8_t  unknown_0x04[0x0C];
+    uint32_t rows[12];           /* +0x10 */
+    uint32_t position[4];        /* +0x40 */
+} SavedPlace;
+_Static_assert(sizeof(SavedPlace) == 0x50, "SavedPlace size");
+typedef struct { uint32_t unknown_0x00[2], places; int32_t count; } SavedPlaces;       /* +0x08, +0x0C */
+/* a constraint of kind C: what the ragdoll sets on it */
+typedef struct {
+    uint8_t  unknown_0x00[0x2D];
+    uint8_t  flag_0x2D;
+    uint8_t  unknown_0x2E[2];
+    uint32_t listener;           /* +0x30 */
+} ListenedConstraint;
+_Static_assert(offsetof(ListenedConstraint, listener) == 0x30, "ListenedConstraint layout");
+/* where the walk over the entities is: an entity that is dropped takes no place */
+typedef struct { uint32_t entity_at; uint32_t index; } LimbedWalk;
+
+static PoseArray caller_list(uint32_t data, uint32_t count)
+{
+    return (PoseArray){ data, (int32_t)count, count | POSE_ARRAY_NOT_OWN };
+}
+
+static PoseArray full_list(uint32_t count, uint32_t element_bytes)
+{
+    return (PoseArray){ pose_memory_take(count * element_bytes), (int32_t)count, count };
+}
+
+static void limbed_ragdoll_fields(LimbedRagdoll *ragdoll, const LimbedRagdollArguments *a)
+{
+    ragdoll->vtable = LIMBED_RAGDOLL_VTABLE;
+    ragdoll->listener_vtable = LIMBED_LISTENER_VTABLE;
+    ragdoll->entities = caller_list(a->entities, a->entity_count);
+    ragdoll->constraints = caller_list(a->constraints, a->constraint_count);
+    ragdoll->actions = caller_list(a->actions, a->action_count);
+    ragdoll->places = full_list(a->entity_count, (uint32_t)sizeof(EntityPlace));
+    ragdoll->bones = full_list(a->entity_count, (uint32_t)sizeof(uint32_t));
+    ragdoll->whole = 0;
+    memcpy(ragdoll->position, GUEST(const uint32_t, RAGDOLL_ORIGIN_VA), sizeof ragdoll->position);
+    memcpy(ragdoll->orientation, GUEST(const uint32_t, RAGDOLL_NO_TURN_VA), sizeof ragdoll->orientation);
+    ragdoll->mass = 0.0f;
+    ragdoll->unknown_0x80 = 0.0f;
+    ragdoll->limbs = (PoseArray){ 0, 0, POSE_ARRAY_NOT_OWN };
+    ragdoll->value_0x98 = GUEST_U32(RAGDOLL_VALUE_0X98_VA);
+    ragdoll->is_made = 0;
+    if (a->bone_count > 0)
+        ragdoll->root_bone = GUEST_U32(a->bones);
+}
+
+/* The constraints of kind C get the ragdoll's listener; the ones inside them are not to be in the world on their own. */
+static void limbed_ragdoll_listen(uint32_t ragdoll_va, uint32_t answer_va)
+{
+    const RagdollJoints *joints = GUEST(const RagdollJoints, ragdoll_va);
+    for (uint32_t at = joints->constraints; at != joints_constraints_end(joints); at += WORD) {
+        if (constraint_kind(GUEST_U32(at)) != CONSTRAINT_KIND_C)
+            continue;
+        ListenedConstraint *constraint = GUEST(ListenedConstraint, GUEST_U32(at));
+        const uint32_t inner = GUEST(const WrappingConstraint, GUEST_U32(at))->inner;
+        constraint->flag_0x2D = 0;
+        constraint->listener = ragdoll_va + (uint32_t)offsetof(LimbedRagdoll, listener_vtable);
+        if (constraint_group(inner))
+            world_let_constraint_go(inner, answer_va);
+    }
+}
+
+/* the limb an entity names as its own, or 0 */
+static uint32_t entity_own_limb(uint32_t entity_va)
+{
+    const SimulatedEntity *entity = GUEST(const SimulatedEntity, entity_va);
+    const EntityValue *values = GUEST(const EntityValue, entity->values);
+    for (int32_t i = 0; i < entity->value_count; i++)
+        if (values[i].key == LIMB_ATTRIBUTE_ITSELF)
+            return values[i].value;
+    return 0;
+}
+
+static uint32_t entity_new_limb(uint32_t entity_va)
+{
+    const uint32_t limb = limb_make(), itself[2] = { limb, LIMB_ATTRIBUTE_ITSELF };
+    guest_thiscall(LIMB_SET_ENTITY_VA, limb, 1, &entity_va);
+    guest_thiscall(game_body_vtable(limb)->set_attribute, limb, 2, itself);
+    return limb;
+}
+
+static void limbed_ragdoll_add_limb(uint32_t ragdoll_va, uint32_t limb)
+{
+    LimbedRagdoll *ragdoll = GUEST(LimbedRagdoll, ragdoll_va);
+    const uint32_t grow[2] = { ragdoll_va + (uint32_t)offsetof(LimbedRagdoll, limbs), WORD };
+    if (ragdoll->limbs.count == pose_array_room(&ragdoll->limbs))
+        guest_thiscall(WORD_LIST_DOUBLE_VA, 0, 2, grow);
+    GUEST(uint32_t, ragdoll->limbs.data)[ragdoll->limbs.count] = limb;
+    ragdoll->limbs.count++;
+    guest_thiscall(LIMB_MASS_VA, limb, 0, NULL);
+    ragdoll->mass = (float)x87_add(guest_pop_st0(), ragdoll->mass);
+}
+
+static const SavedPlace *saved_place_of(const SavedPlaces *saved, uint32_t entity)
+{
+    const SavedPlace *places = GUEST(const SavedPlace, saved->places);
+    for (int32_t i = 0; i < saved->count; i++)
+        if (places[i].entity == entity)
+            return &places[i];
+    return NULL;
+}
+
+/* Note where an entity was when it was saved: at the origin, not turned, when nobody says. Without saved places the list
+ * is emptied. (The original has a call there to make room for more, on a test that is never true.) */
+static void limbed_ragdoll_note_place(LimbedRagdoll *ragdoll, const LimbedWalk *walk, uint32_t saved_va)
+{
+    if (!saved_va) {
+        ragdoll->places.count = 0;
+        return;
+    }
+    const uint32_t place_va = ragdoll->places.data + walk->index * (uint32_t)sizeof(EntityPlace);
+    const SavedPlaces *saved = GUEST(const SavedPlaces, saved_va);
+    const SavedPlace *known = saved_place_of(saved, GUEST_U32(walk->entity_at));
+    EntityPlace *place = GUEST(EntityPlace, place_va);
+    if (!known) {
+        memcpy(place->position, GUEST(const uint32_t, ZERO_PLACE_VA), sizeof place->position);
+        memset(place->orientation, 0, sizeof place->orientation);
+        place->orientation[3] = GUEST_U32(GAME_FLOAT_1_VA);
+        return;
+    }
+    const uint32_t number = (uint32_t)(known - GUEST(const SavedPlace, saved->places));
+    const uint32_t rows = saved->places + number * (uint32_t)sizeof(SavedPlace) + (uint32_t)offsetof(SavedPlace, rows);
+    memcpy(place->position, known->position, sizeof place->position);
+    guest_thiscall(QUAT_OF_ROWS_VA, place_va + (uint32_t)offsetof(EntityPlace, orientation), 1, &rows);
+}
+
+static uint32_t limb_attribute(uint32_t limb, uint32_t which)
+{
+    return guest_thiscall(game_body_vtable(limb)->attribute, limb, 1, &which);
+}
+
+/* The bone a limb is for, by name; of several with one name the limb says which. 0: none, or one that stands for another
+ * in the list (kept: the limb is dropped then). */
+static uint32_t limb_find_bone(uint32_t limb, const LimbedRagdollArguments *a)
+{
+    const uint32_t *bones = GUEST(const uint32_t, a->bones);
+    int32_t before = (int32_t)limb_attribute(limb, LIMB_ATTRIBUTE_WHICH_BONE);
+    if (before > 0)
+        before--;
+    for (int32_t i = 0; i < a->bone_count; i++) {
+        const uint32_t word = bones[i];
+        if (word == 0 || word == BONE_IS_ANOTHER)
+            continue;
+        const bool is_another = word < BONE_IS_ANOTHER;
+        const uint32_t name = GUEST(const FollowingBone, is_another ? bones[word] : word)->name;
+        if (name == limb_attribute(limb, LIMB_ATTRIBUTE_BONE_NAME) && before-- == 0)
+            return is_another ? 0 : bones[i];
+    }
+    return 0;
+}
+
+/* The limb of the entity the walk is at. False: it is for no bone, and the ragdoll does without the entity. */
+static bool limbed_ragdoll_take_entity(uint32_t ragdoll_va, const LimbedWalk *walk, const LimbedRagdollArguments *a)
+{
+    LimbedRagdoll *ragdoll = GUEST(LimbedRagdoll, ragdoll_va);
+    const uint32_t own = entity_own_limb(GUEST_U32(walk->entity_at));
+    const uint32_t limb = own ? own : entity_new_limb(GUEST_U32(walk->entity_at));
+    limbed_ragdoll_add_limb(ragdoll_va, limb);
+    limbed_ragdoll_note_place(ragdoll, walk, a->saved_places);
+    if (a->bone_count <= 0)
+        return true;
+    GUEST(uint32_t, ragdoll->bones.data)[walk->index] = 0;
+    const uint32_t bone = limb_find_bone(limb, a);
+    GUEST(uint32_t, ragdoll->bones.data)[walk->index] = bone;
+    if (bone)
+        return true;
+    const uint32_t drop[2] = { GUEST_U32(walk->entity_at), 1 };
+    guest_thiscall(RAGDOLL_DROP_ENTITY_VA, ragdoll_va, 2, drop);
+    if (!own)
+        held_body_delete(limb);
+    return false;
+}
+
+static void limbed_ragdoll_construct(uint32_t ragdoll_va, const LimbedRagdollArguments *a, uint32_t answer_va)
+{
+    LimbedRagdoll *ragdoll = GUEST(LimbedRagdoll, ragdoll_va);
+    guest_thiscall(STAND_IN_BASE_CONSTRUCT_VA, ragdoll_va, 1, &a->kind);
+    limbed_ragdoll_fields(ragdoll, a);
+    limbed_ragdoll_listen(ragdoll_va, answer_va);
+    ragdoll->mass = 0.0f;
+    LimbedWalk walk = { ragdoll->entities.data, 0 };
+    while (walk.entity_at != ragdoll->entities.data + (uint32_t)ragdoll->entities.count * WORD) {
+        if (!limbed_ragdoll_take_entity(ragdoll_va, &walk, a))
+            continue;
+        walk.entity_at += WORD;
+        walk.index++;
+    }
+    ragdoll->looked_at = GUEST_U32(ragdoll->limbs.data);
+}
+
+/* thiscall, ten arguments, ret 0x28; eax = the ragdoll. A frame aligned to 16 bytes, 0x24 bytes of locals and three saved
+ * registers; the world's answer goes into a byte of it. It makes limbs and counts references to them:
+ * ragdoll_writes_decline. */
+void ragdoll_glue_limbed_ragdoll_construct(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, frame = ((entry - 4u) & ~15u) - 0x30u;
+    const LimbedRagdollArguments a = {
+        .bone_count = (int32_t)guest_arg(0), .bones = guest_arg(1), .entity_count = guest_arg(2), .entities = guest_arg(3),
+        .constraint_count = guest_arg(4), .constraints = guest_arg(5), .action_count = guest_arg(6), .actions = guest_arg(7),
+        .saved_places = guest_arg(8), .kind = guest_arg(9),
+    };
+    g_esp = frame;
+    limbed_ragdoll_construct(self, &a, frame + 0x17u);
+    g_esp = entry;
+    g_eax = self;
+    guest_return(0x28);
+}
+
+/* 0x0012D960: read a simulation that was saved with a model: its rigid bodies, constraints and actions, as many as the
+ * caller has asked for, the shapes they use and the places the bodies were in. Every one is made known by its name, and
+ * the references among them are put right at the end. */
+#define SAVED_FILE_CONSTRUCT_VA  0x00187BD0u     /* thiscall (reader, what the format keeps) -> itself */
+#define SAVED_FILE_DESTROY_VA    0x00187C60u     /* thiscall () */
+#define SAVED_FORMAT_NEXT_VA     0x00188730u     /* thiscall (file *) -> SavedThing *, or 0 at the end */
+#define SAVED_FORMAT_MAKE_VA     0x00188680u     /* thiscall (thing, 0) -> the object, or 0 */
+#define SAVED_CLASS_IS_VA        0x000B9170u     /* thiscall on a class (answer *, class): that one or made from it? */
+#define SAVED_NAMES_VA           0x00132040u     /* () -> the objects read so far, by name */
+#define SAVED_NAMES_ADD_VA       0x00187E10u     /* thiscall (object, name) */
+#define SAVED_NAMES_CONNECT_VA   0x00187D50u     /* thiscall () */
+#define BODY_HAS_VALUE_VA        0x00123760u     /* thiscall (answer *, key) */
+#define BODY_VALUE_SET_VA        0x0012AD60u     /* thiscall on a limb (value, key) */
+#define LIMB_DESTROY_VA          0x0012C6F0u     /* thiscall () */
+#define NAME_CRC_VA              0x000D54A0u     /* registers: string, seed -> the CRC */
+#define THICK_SHAPE_CONSTRUCT_VA 0x0018DA50u     /* thiscall (shape, body, float) -> itself */
+#define CLASS_CONSTRAINT_VA      0x00270C34u     /* "hkConstraint" */
+#define CLASS_ACTION_VA          0x00270C0Cu     /* "hkAction" */
+#define CLASS_SHAPE_VA           0x00270974u     /* "hkShape" */
+#define CLASS_RIGID_BODY_VA      0x00270B14u     /* "hkRigidBody" */
+#define CLASS_BODY_PLACES_VA     0x002873FCu     /* "hkSerializedDisplayRbTransforms": SavedPlaces */
+#define THICK_SHAPE_NUMBER_BITS  0x40A33333u     /* 5.1f */
+enum { SAVED_THING_IS_OBJECT = 2, THICK_SHAPE_BYTES = 0x40 };
+enum { SHAPE_KIND_THICK_FIRST = 4, SHAPE_KIND_THICK_LAST = 8 };
+typedef struct {
+    uint32_t vtable;             /* +0x00 there: (1): delete it */
+    uint32_t unknown_0x04, kind; /* +0x08  SAVED_THING_... */
+    uint32_t name;               /* +0x0C  a string */
+    uint32_t unknown_0x10;
+    uint32_t class_va;           /* +0x14 */
+} SavedThing;
+_Static_assert(offsetof(SavedThing, class_va) == 0x14, "SavedThing layout");
+typedef struct { uint32_t unknown_0x00[2], kept; } SavedFormat;                        /* +0x08 */
+typedef struct { uint32_t unknown_0x00, find; } SavedNamesVtable;                      /* +0x04  (name, object *) */
+typedef struct { uint32_t unknown_0x00[5], kind; } ShapeKindVtable;                    /* +0x14  () */
+typedef struct { uint32_t unknown_0x00[3], shape; } ShapedEntity;                      /* +0x0C */
+enum { SAVED_NAMES_FOUND = 1 };
+/* one of the caller's lists; at first the count says how many it wants */
+typedef struct { uint32_t things_va, count_va; int32_t most; } SavedList;
+typedef struct {
+    uint32_t  format, places_out;        /* the last may be 0 */
+    SavedList bodies, constraints, actions;
+    bool      thicken;           /* the round shapes of bodies are put in another */
+} SavedSimulation;
+/* the original's frame */
+typedef struct {
+    uint8_t  unknown_0x00[0x10]; /* the saved registers */
+    uint8_t  answer[8];          /* +0x10  each question has a byte of its own */
+    uint8_t  unknown_0x18[0x0C];
+    uint32_t found;              /* +0x24  not looked at */
+    uint32_t file[5];            /* +0x28 */
+    uint32_t reader[7];          /* +0x3C */
+    uint8_t  limb[LIMB_BYTES];   /* +0x58 */
+} SavedSimulationFrame;
+_Static_assert(offsetof(SavedSimulationFrame, limb) == 0x58, "SavedSimulationFrame layout");
+_Static_assert(sizeof(SavedSimulationFrame) == 0xA4, "SavedSimulationFrame size");
+enum { ANSWER_SHAPE = 2, ANSWER_BODY, ANSWER_ACTION, ANSWER_NAMED, ANSWER_CONSTRAINT, ANSWER_PLACES };
+
+static uint32_t saved_frame_at(uint32_t frame_va, size_t offset) { return frame_va + (uint32_t)offset; }
+
+static uint32_t saved_answer(uint32_t frame_va, uint32_t which)
+{
+    return frame_va + (uint32_t)offsetof(SavedSimulationFrame, answer) + which;
+}
+
+static void saved_list_open(SavedList *list)
+{
+    const int32_t wanted = (int32_t)GUEST_U32(list->count_va);
+    const uint32_t bytes = (uint32_t)wanted * WORD;
+    list->most = 0;
+    if (wanted <= 0)
+        return;
+    list->most = wanted;
+    GUEST_U32(list->things_va) = guest_thiscall(HEAP_ALLOC_16_VA, 0, 1, &bytes);
+    GUEST_U32(list->count_va) = 0;
+}
+
+static bool saved_list_has_room(const SavedList *list) { return (int32_t)GUEST_U32(list->count_va) < list->most; }
+
+static bool saved_list_put(const SavedList *list, uint32_t object)
+{
+    const uint32_t things = GUEST_U32(list->things_va);
+    if (!things)
+        return false;
+    GUEST(uint32_t, things)[(int32_t)GUEST_U32(list->count_va)] = object;
+    return true;
+}
+
+static bool saved_thing_is(const SavedThing *thing, uint32_t class_va, uint32_t answer_va)
+{
+    const uint32_t args[2] = { answer_va, thing->class_va };
+    return *GUEST(const uint8_t, guest_thiscall(SAVED_CLASS_IS_VA, class_va, 2, args)) != 0;
+}
+
+static uint32_t saved_thing_make(uint32_t format, uint32_t thing_va)
+{
+    const uint32_t args[2] = { thing_va, 0 };
+    return guest_thiscall(SAVED_FORMAT_MAKE_VA, format, 2, args);
+}
+
+static uint32_t saved_names(void) { return guest_thiscall(SAVED_NAMES_VA, 0, 0, NULL); }
+
+/* A body without a name of its own gets the thing's, through a limb made for the moment. */
+static void saved_body_name(uint32_t body, const SavedThing *thing, uint32_t frame_va)
+{
+    const uint32_t limb = saved_frame_at(frame_va, offsetof(SavedSimulationFrame, limb));
+    const uint32_t ask[2] = { saved_answer(frame_va, ANSWER_NAMED), LIMB_ATTRIBUTE_BONE_NAME };
+    if (*GUEST(const uint8_t, guest_thiscall(BODY_HAS_VALUE_VA, body, 2, ask)))
+        return;
+    guest_thiscall(LIMB_CONSTRUCT_VA, limb, 0, NULL);
+    guest_thiscall(LIMB_SET_ENTITY_VA, limb, 1, &body);
+    const uint32_t set[2] = { guest_call(NAME_CRC_VA, thing->name, 0, 0, NULL), LIMB_ATTRIBUTE_BONE_NAME };
+    guest_thiscall(BODY_VALUE_SET_VA, limb, 2, set);
+    guest_thiscall(LIMB_DESTROY_VA, limb, 0, NULL);
+}
+
+static int32_t entity_shape_kind(const ShapedEntity *entity)
+{
+    return (int32_t)guest_thiscall(GUEST(const ShapeKindVtable, GUEST_U32(entity->shape))->kind, entity->shape, 0, NULL);
+}
+
+static void saved_body_thicken(uint32_t body)
+{
+    ShapedEntity *entity = GUEST(ShapedEntity, body);
+    if (entity_shape_kind(entity) < SHAPE_KIND_THICK_FIRST || entity_shape_kind(entity) > SHAPE_KIND_THICK_LAST)
+        return;
+    const uint32_t block = shape_block(THICK_SHAPE_BYTES), args[3] = { entity->shape, body, THICK_SHAPE_NUMBER_BITS };
+    const uint32_t shape = guest_thiscall(THICK_SHAPE_CONSTRUCT_VA, block, 3, args);
+    simulation_object_release(entity->shape);
+    entity->shape = shape;
+}
+
+static uint32_t saved_body_take(const SavedSimulation *saved, uint32_t thing_va, uint32_t frame_va)
+{
+    const uint32_t body = saved_thing_make(saved->format, thing_va);
+    if (saved_list_put(&saved->bodies, body)) {
+        saved_body_name(body, GUEST(const SavedThing, thing_va), frame_va);
+        GUEST_U32(saved->bodies.count_va)++;
+        if (saved->thicken)
+            saved_body_thicken(body);
+    }
+    if (body)
+        GUEST(SharedPhysicsObject, body)->uses++;
+    return body;
+}
+
+static uint32_t saved_constraint_take(const SavedSimulation *saved, uint32_t thing_va)
+{
+    const uint32_t constraint = saved_thing_make(saved->format, thing_va);
+    if (saved_list_put(&saved->constraints, constraint))
+        GUEST_U32(saved->constraints.count_va)++;
+    if (constraint) {
+        GUEST(SharedPhysicsObject, constraint)->uses++;
+        GUEST(EntityConstraint, constraint)->group = 0;
+    }
+    return constraint;
+}
+
+static uint32_t saved_action_take(const SavedSimulation *saved, uint32_t thing_va)
+{
+    const uint32_t action = saved_thing_make(saved->format, thing_va);
+    if (saved_list_put(&saved->actions, action))
+        GUEST_U32(saved->actions.count_va)++;
+    if (action) {
+        GUEST(SharedPhysicsObject, action)->uses++;
+        GUEST(WorldAction, action)->world = 0;
+    }
+    return action;
+}
+
+/* A shape is made when its name is known already; what it is made into is not noted. */
+static void saved_shape_take(const SavedSimulation *saved, uint32_t thing_va, uint32_t frame_va)
+{
+    const uint32_t names = saved_names();
+    const uint32_t args[2] = { GUEST(const SavedThing, thing_va)->name, saved_frame_at(frame_va, offsetof(SavedSimulationFrame, found)) };
+    if (guest_thiscall(GUEST(const SavedNamesVtable, GUEST_U32(names))->find, names, 2, args) == SAVED_NAMES_FOUND)
+        saved_thing_make(saved->format, thing_va);
+}
+
+/* Make one saved object, if it is of a class that is wanted: the object, when its name is to be noted, or 0. */
+static uint32_t saved_object_take(const SavedSimulation *saved, uint32_t thing_va, uint32_t frame_va)
+{
+    const SavedThing *thing = GUEST(const SavedThing, thing_va);
+    if (saved_thing_is(thing, CLASS_CONSTRAINT_VA, saved_answer(frame_va, ANSWER_CONSTRAINT)) && saved_list_has_room(&saved->constraints))
+        return saved_constraint_take(saved, thing_va);
+    if (saved_thing_is(thing, CLASS_ACTION_VA, saved_answer(frame_va, ANSWER_ACTION)) && saved_list_has_room(&saved->actions))
+        return saved_action_take(saved, thing_va);
+    if (saved_thing_is(thing, CLASS_SHAPE_VA, saved_answer(frame_va, ANSWER_SHAPE))) {
+        saved_shape_take(saved, thing_va, frame_va);
+        return 0;
+    }
+    if (saved_thing_is(thing, CLASS_RIGID_BODY_VA, saved_answer(frame_va, ANSWER_BODY)) && saved_list_has_room(&saved->bodies))
+        return saved_body_take(saved, thing_va, frame_va);
+    if (!saved_thing_is(thing, CLASS_BODY_PLACES_VA, saved_answer(frame_va, ANSWER_PLACES)))
+        return 0;
+    const uint32_t places = saved_thing_make(saved->format, thing_va);
+    if (saved->places_out)
+        GUEST_U32(saved->places_out) = places;
+    return places;
+}
+
+static uint32_t saved_file_next(uint32_t format, uint32_t file) { return guest_thiscall(SAVED_FORMAT_NEXT_VA, format, 1, &file); }
+
+static void saved_things_read(const SavedSimulation *saved, uint32_t thing_va, uint32_t frame_va)
+{
+    static const uint32_t k_free_it = 1;
+    const uint32_t file = saved_frame_at(frame_va, offsetof(SavedSimulationFrame, file));
+    for (; thing_va; thing_va = saved_file_next(saved->format, file)) {
+        const SavedThing *thing = GUEST(const SavedThing, thing_va);
+        const uint32_t object = thing->kind == SAVED_THING_IS_OBJECT ? saved_object_take(saved, thing_va, frame_va) : 0;
+        if (object) {
+            const uint32_t args[2] = { object, thing->name };
+            guest_thiscall(SAVED_NAMES_ADD_VA, saved_names(), 2, args);
+        }
+        guest_thiscall(GUEST_U32(thing->vtable), thing_va, 1, &k_free_it);
+    }
+}
+
+static void saved_simulation_read(SavedSimulation *saved, uint32_t bytes, uint32_t count, uint32_t frame_va)
+{
+    const uint32_t file = saved_frame_at(frame_va, offsetof(SavedSimulationFrame, file));
+    const uint32_t reader = saved_frame_at(frame_va, offsetof(SavedSimulationFrame, reader));
+    const uint32_t source[3] = { bytes, count, READER_BYTES_NOT_ITS_OWN };
+    guest_thiscall(MEMORY_READER_CONSTRUCT_VA, reader, 3, source);
+    const uint32_t made_of[2] = { reader, GUEST(const SavedFormat, saved->format)->kept };
+    guest_thiscall(SAVED_FILE_CONSTRUCT_VA, file, 2, made_of);
+    const uint32_t first = saved_file_next(saved->format, file);
+    GUEST_U32(saved->bodies.things_va) = 0;
+    GUEST_U32(saved->constraints.things_va) = 0;
+    GUEST_U32(saved->actions.things_va) = 0;
+    saved_list_open(&saved->bodies);
+    saved_list_open(&saved->constraints);
+    saved_list_open(&saved->actions);
+    saved_things_read(saved, first, frame_va);
+    guest_thiscall(SAVED_NAMES_CONNECT_VA, saved_names(), 0, NULL);
+    guest_thiscall(SAVED_FILE_DESTROY_VA, file, 0, NULL);
+    guest_thiscall(MEMORY_READER_DESTROY_VA, reader, 0, NULL);
+}
+
+/* ecx = the bytes, edx = how many, and nine arguments: the format; where the places go; the lists of bodies, constraints
+ * and actions with their counts; whether to thicken (a byte). ret 0x24; no caller reads a result. 0x94 bytes of locals and
+ * four saved registers. Everything it makes is in new memory: ragdoll_writes_decline. */
+void ragdoll_glue_saved_simulation_read(void)
+{
+    const uint32_t entry = g_esp, bytes = g_ecx, count = g_edx, frame = entry - (uint32_t)sizeof(SavedSimulationFrame);
+    SavedSimulation saved = {
+        .format = guest_arg(0), .places_out = guest_arg(1), .bodies = { guest_arg(2), guest_arg(3), 0 },
+        .constraints = { guest_arg(4), guest_arg(5), 0 }, .actions = { guest_arg(6), guest_arg(7), 0 },
+        .thicken = (guest_arg(8) & 0xFFu) != 0,
+    };
+    g_esp = frame;
+    saved_simulation_read(&saved, bytes, count, frame);
+    g_esp = entry;
+    guest_return(0x24);
 }

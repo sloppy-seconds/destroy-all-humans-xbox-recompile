@@ -307,3 +307,75 @@ int rng_writes_random_triple_set(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ecx, sizeof(RandomTriple));
     return add_write_range(out, max, n, GAME_RNG_VA, sizeof(uint32_t));
 }
+
+/* 0x000AB800: start one of a cloud's pieces: somewhere on a flat square around the cloud's middle, with three numbers from 0.55 to
+ * 1 and a direction that is any way round and all but level. The generator is drawn from in this order. */
+#define PIECE_ADD_VA        0x000D4770u      /* ecx = out, edx = a; (b): vectors */
+#define PIECE_NORMALIZE_VA  0x000D5010u      /* ecx = vector */
+#define PIECE_NUMBER_SCALE_VA 0x002294CCu    /* 0.45 */
+#define PIECE_NUMBER_LEAST_VA 0x002303F8u    /* 0.55 */
+#define PIECE_DIRECTION_Z   0.01f
+typedef struct { float x, y, z; } PieceVec3;
+typedef struct { uint32_t word[3]; } PieceVec3Bits;
+typedef struct { uint32_t unknown_0x00; PieceVec3Bits middle; uint8_t unknown_0x10[0x0C]; float width; } PieceCloud;   /* +0x04, +0x1C */
+typedef struct {
+    PieceVec3Bits position;      /* +0x00 */
+    PieceVec3     direction;     /* +0x0C */
+    uint8_t       unknown_0x18[0x0C];
+    uint32_t      zero_0x24, zero_0x28;
+    float         numbers[3];    /* +0x2C */
+    uint32_t      zero_0x38, unknown_0x3C, zero_0x40;
+} CloudPiece;
+_Static_assert(offsetof(PieceCloud, width) == 0x1C, "PieceCloud layout");
+_Static_assert(offsetof(CloudPiece, numbers) == 0x2C && offsetof(CloudPiece, zero_0x40) == 0x40, "CloudPiece layout");
+
+/* from -0.5 to 0.5 */
+static double piece_random_centred(Rng *rng)
+{
+    const double unit = rng_unit(rng);
+    return x87_sub(unit, *GUEST(const float, RNG_HALF_VA));
+}
+
+/* `offset_va`: room for a vector; `parked`: where the original keeps the first number drawn */
+static void cloud_piece_start(uint32_t piece_va, const PieceCloud *cloud, uint32_t offset_va, float *parked)
+{
+    Rng *rng = GUEST(Rng, GAME_RNG_VA);
+    CloudPiece *p = GUEST(CloudPiece, piece_va);
+    PieceVec3 *offset = GUEST(PieceVec3, offset_va);
+
+    p->position = cloud->middle;
+    const float width = cloud->width, along_y = (float)x87_mul(piece_random_centred(rng), width);
+    offset->x = (float)x87_mul(piece_random_centred(rng), width);
+    offset->y = along_y;
+    offset->z = 0.0f;
+    *parked = along_y;                   /* the cloud's own argument slot: not read after this */
+    guest_call(PIECE_ADD_VA, piece_va, piece_va, 1, &offset_va);
+
+    for (int i = 0; i < 3; i++) {
+        const double unit = rng_unit(rng);
+        p->numbers[i] = (float)x87_add(x87_mul(unit, *GUEST(const float, PIECE_NUMBER_SCALE_VA)),
+                                       *GUEST(const float, PIECE_NUMBER_LEAST_VA));
+    }
+    p->direction.x = (float)piece_random_centred(rng);
+    p->direction.y = (float)piece_random_centred(rng);
+    p->direction.z = PIECE_DIRECTION_Z;
+    guest_call(PIECE_NORMALIZE_VA, piece_va + (uint32_t)offsetof(CloudPiece, direction), 0, 0, NULL);
+    p->zero_0x24 = p->zero_0x28 = p->zero_0x38 = p->zero_0x40 = 0;
+}
+
+/* thiscall (cloud), ret 4; the offset, then three saved registers; the caller reads no result */
+void rng_glue_cloud_piece_start(void)
+{
+    const uint32_t entry = g_esp, cloud = guest_arg(0);
+    g_esp = entry - 0x18u;
+    cloud_piece_start(g_ecx, GUEST(const PieceCloud, cloud), entry - (uint32_t)sizeof(PieceVec3), GUEST(float, entry + 4u));
+    g_esp = entry;
+    guest_return(4);
+}
+
+int rng_writes_cloud_piece_start(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0, g_ecx, sizeof(CloudPiece));
+    n = add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
+    return add_write_range(out, max, n, GAME_RNG_VA, sizeof(Rng));
+}

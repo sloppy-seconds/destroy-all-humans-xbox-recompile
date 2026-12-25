@@ -468,3 +468,49 @@ int memstr_writes_package_path_build(GuestRange *out, int max)
     int n = add_write_range(out, max, 0, g_ebx, PATH_MAX_BYTES);
     return add_write_range(out, max, n, g_esp + 4u, sizeof(uint32_t));
 }
+
+/* 0x000DB3C0: the folder of the sound blocks for the language in use, "blocks\audio\<letter>", the
+ * letter being the first of the language's name. */
+#define LANGUAGE_NUMBER_VA   0x000D9BE0u     /* () */
+#define LANGUAGE_NAME_VA     0x000D9C00u     /* (number in ecx) */
+#define FORMAT_INTO_VA       0x000D5410u     /* cdecl (dst, size, format, ...) */
+#define AUDIO_FOLDER_FORMAT_VA 0x00233B8Cu   /* "blocks\\audio\\%c" */
+enum { AUDIO_FOLDER_BYTES = 0x104 };
+
+static uint32_t audio_folder_name(uint32_t dst)
+{
+    const uint32_t name = guest_thiscall(LANGUAGE_NAME_VA, guest_call(LANGUAGE_NUMBER_VA, 0, 0, 0, NULL), 0, NULL);
+    const int32_t letter = *GUEST(const int8_t, name);
+    const uint32_t arguments[4] = { dst, AUDIO_FOLDER_BYTES, AUDIO_FOLDER_FORMAT_VA, (uint32_t)letter };
+    return guest_thiscall(FORMAT_INTO_VA, dst, 4, arguments);
+}
+
+/* one argument (the path out); ret 4; slot +0x68 of the title object's vtables 0x0022B510 and 0x00233B18;
+ * the result is the printing's */
+void memstr_glue_audio_folder_name(void)
+{
+    g_eax = audio_folder_name(guest_arg(0));
+    guest_return(4);
+}
+
+int memstr_writes_audio_folder_name(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), AUDIO_FOLDER_BYTES);
+}
+
+/* 0x000D53D0: the next word of a string: the C runtime's strtok. string is 0 to go on in the last one. */
+#define CRT_STRTOK_VA 0x0013B9A6u            /* cdecl (string, delimiters) */
+
+static uint32_t string_next_word(uint32_t string, uint32_t delimiters)
+{
+    const uint32_t arguments[2] = { string, delimiters };
+    return guest_call(CRT_STRTOK_VA, 0, 0, 2, arguments);
+}
+
+/* registers: string, delimiters; plain ret; eax = the word, or 0. The runtime ends the word with a 0 in the
+ * string and keeps its place in the thread's data: small_writes_decline. */
+void memstr_glue_string_next_word(void)
+{
+    g_eax = string_next_word(g_ecx, g_edx);
+    guest_return(0);
+}

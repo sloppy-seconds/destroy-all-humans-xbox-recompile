@@ -84,6 +84,8 @@ uint32_t bucket_unlink(Heap *heap, uint32_t block, uint32_t size, uint32_t bucke
 int memory_alloc_16_writes(GuestRange *out, int max, int n, uint32_t size);
 /* the same and the `size` bytes handed out, which the caller goes on to fill */
 int memory_alloc_16_object_writes(GuestRange *out, int max, int n, uint32_t size);
+/* the same for a take of `size` bytes, 16-byte aligned, straight from the heap at `heap` */
+int memory_heap_take_writes(GuestRange *out, int max, int n, uint32_t heap, uint32_t size);
 /* 0x000DA8B0: the allocation slot of the fixed heap (vtable 0x002339C0) */
 #define HEAP_ALLOC_FIXED_VA 0x000DA8B0u
 

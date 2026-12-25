@@ -503,3 +503,526 @@ int globals_writes_stretch_owner_destruct(GuestRange *out, int max)
     int n = globals_writes_context_range(out, max);
     return add_write_range(out, max, n, g_ecx, sizeof(StretchOwner));
 }
+
+/* 0x000DBAD0 (slot +0x00 of the vtable 0x00233BC4): take pages (0x000DBA60) from the end this source of
+ * blocks takes from. Returns the record. */
+#define PAGES_TAKE_VA 0x000DBA60u            /* (record out, bytes, from the bottom: a byte) */
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x04[0x14];
+    uint8_t  from_bottom;        /* +0x18 */
+} PageSource;
+_Static_assert(offsetof(PageSource, from_bottom) == 0x18, "PageSource layout");
+typedef struct { uint32_t take, release; } PageSourceVtable;         /* +0x04  (record) */
+
+static uint32_t source_take_pages(uint32_t source_va, uint32_t record_va, uint32_t bytes)
+{
+    const uint32_t arguments[3] = { record_va, bytes, GUEST(const PageSource, source_va)->from_bottom };
+    guest_call(PAGES_TAKE_VA, source_va, bytes, 3, arguments);
+    return record_va;
+}
+
+/* thiscall (record out, bytes); ret 8; one saved register; writes as globals_writes_context_take_pages,
+ * whose first argument is the record too */
+void globals_glue_source_take_pages(void)
+{
+    const uint32_t entry = g_esp, record = guest_arg(0), bytes = guest_arg(1);
+    g_esp = entry - 4u;
+    g_eax = source_take_pages(g_ecx, record, bytes);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* 0x000DBB80: move a block to the other end of the range: take as many bytes there, copy what was asked
+ * for (rounded up to 16) and give the old block back. The record is the new block's afterwards. What the
+ * copying moves of the scratch stack's top is put back. */
+#define SCRATCH_STACK_OBJECT_VA 0x00250AA4u
+#define SCRATCH_STACK_TOP_VA    0x00250AACu
+#define BLOCK_COPY_VA           0x000D83C0u  /* thiscall (to, from, bytes, 1) */
+typedef struct { PageBlock old, taken; } BlockMoveFrame;             /* the original's locals */
+_Static_assert(sizeof(BlockMoveFrame) == 0x20, "BlockMoveFrame size");
+
+static void block_move_to_other_end(uint32_t source_va, uint32_t block_va, uint32_t frame_va)
+{
+    PageBlock *block = GUEST(PageBlock, block_va);
+    const PageBlock old = *block;
+    const uint32_t old_va = frame_va + (uint32_t)offsetof(BlockMoveFrame, old);
+    const uint32_t taken_va = frame_va + (uint32_t)offsetof(BlockMoveFrame, taken);
+    const uint32_t take[3] = { taken_va, old.taken_start - old.pages + old.taken,
+                               (block_va & ~0xFFu) | (GUEST(const PageSource, source_va)->from_bottom == 0) };
+
+    *GUEST(PageBlock, old_va) = old;
+    *block = *GUEST(const PageBlock, guest_call(PAGES_TAKE_VA, source_va, take[2], 3, take));
+    const uint32_t top = GUEST_U32(SCRATCH_STACK_TOP_VA);
+    const uint32_t copy[4] = { block->pages, old.pages, (old.requested + 15u) & ~15u, 1 };
+    guest_thiscall(BLOCK_COPY_VA, SCRATCH_STACK_OBJECT_VA, 4, copy);
+    guest_thiscall(GUEST(const PageSourceVtable, GUEST_U32(source_va))->release, source_va, 1, &old_va);
+    GUEST_U32(SCRATCH_STACK_TOP_VA) = top;
+}
+
+/* thiscall (record); ret 4; four saved registers under the locals; its callers (0x000DBC20, 0x000DC160)
+ * use no result. The third argument of the take is a byte; those above it are the record address's (kept).
+ * The size of what is copied is the block's, megabytes for a level's: small_writes_decline. */
+void globals_glue_block_move_to_other_end(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(BlockMoveFrame), record = guest_arg(0);
+    g_esp = frame - 16u;
+    block_move_to_other_end(g_ecx, record, frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000DBC20: bring a block that has been read in to its place at the other end of the range. A packed one
+ * (its header gives two sizes) is unpacked there and its old pages given back; one that is not packed is
+ * moved as it is. The record is the new block's afterwards. */
+#define BLOCK_MOVE_VA          0x000DBB80u   /* thiscall (record) */
+#define UNPACK_BEGIN_VA        0x0019EC60u   /* thiscall (packed data) -> the unpacker; reads the sizes */
+#define UNPACK_INTO_VA         0x0019EDC0u   /* thiscall (where to) */
+#define UNPACK_END_VA          0x0019ED90u   /* thiscall () */
+enum { BLOCK_SIZE_SHIFT = 3 };
+typedef struct { uint32_t size_and_flags, unknown_0x04, stored_size; } LoadedBlockHeader;   /* +0x00, +0x08 */
+typedef struct { uint32_t packed, into, bytes, packed_bytes, own_room; } Unpacker;          /* +0x08 bytes */
+typedef struct { PageBlock old, taken; Unpacker unpacker; } BlockUnpackFrame;               /* the original's locals */
+_Static_assert(offsetof(LoadedBlockHeader, stored_size) == 0x08, "LoadedBlockHeader layout");
+_Static_assert(offsetof(BlockUnpackFrame, unpacker) == 0x20, "BlockUnpackFrame layout");
+_Static_assert(sizeof(BlockUnpackFrame) == 0x34, "BlockUnpackFrame size");
+
+static bool loaded_block_is_packed(const LoadedBlockHeader *header)
+{
+    return header->size_and_flags >> BLOCK_SIZE_SHIFT != header->stored_size;
+}
+
+static void block_unpack_to_other_end(uint32_t source_va, uint32_t block_va, uint32_t frame_va)
+{
+    BlockUnpackFrame *frame = GUEST(BlockUnpackFrame, frame_va);
+    PageBlock *block = GUEST(PageBlock, block_va);
+    const uint32_t unpacker = frame_va + (uint32_t)offsetof(BlockUnpackFrame, unpacker);
+    const uint32_t old = frame_va + (uint32_t)offsetof(BlockUnpackFrame, old);
+
+    frame->old = *block;
+    const uint32_t begun = guest_thiscall(UNPACK_BEGIN_VA, unpacker, 1, &frame->old.pages);
+    const uint32_t take[3] = { frame_va + (uint32_t)offsetof(BlockUnpackFrame, taken), frame->unpacker.bytes,
+                               (begun & ~0xFFu) | (GUEST(const PageSource, source_va)->from_bottom == 0) };
+    *block = *GUEST(const PageBlock, guest_call(PAGES_TAKE_VA, 0, 0, 3, take));
+    guest_thiscall(UNPACK_INTO_VA, unpacker, 1, &block->pages);
+    guest_thiscall(GUEST(const PageSourceVtable, GUEST_U32(source_va))->release, source_va, 1, &old);
+    guest_thiscall(UNPACK_END_VA, unpacker, 0, NULL);
+}
+
+/* thiscall (header, record, a third that is not read); ret 12; no result; under the locals one saved
+ * register, or two for a packed block. The third argument of the take is a byte (see above). Whole blocks
+ * are written: small_writes_decline. */
+void globals_glue_loaded_block_place(void)
+{
+    const uint32_t entry = g_esp, self = g_ecx, header = guest_arg(0), record = guest_arg(1);
+    const uint32_t frame = entry - (uint32_t)sizeof(BlockUnpackFrame);
+    if (loaded_block_is_packed(GUEST(const LoadedBlockHeader, header))) {
+        g_esp = frame - 8u;
+        block_unpack_to_other_end(self, record, frame);
+    } else {
+        g_esp = frame - 4u;
+        guest_thiscall(BLOCK_MOVE_VA, self, 1, &record);
+    }
+    g_esp = entry;
+    guest_return(12);
+}
+
+/* ------------------------------------------------ reading a package of blocks
+ *
+ * A source of blocks (vtable 0x00233BC4, resources.h: ResourceDatabase) goes through stages. In them it takes
+ * room for a block and asks the file thread for it; once all are in, it sets itself up (0x000DC160). */
+#define ENTRY_NOT_FOUND       0xA00FA00Fu
+#define PACKAGE_FIND_VA       0x0019E6E0u    /* thiscall on a table: (out, key's address) */
+#define PACKAGE_PATH_VA       0x000DC0F0u    /* registers eax: the package, ebx: where to; (name); ret 4 */
+#define FILE_ASK_OPEN_VA      0x000DD4A0u    /* thiscall on the file thread: (path, who is told, what) -> al */
+#define FILE_ASK_READ_VA      0x000DD540u    /* thiscall on the file thread: (file, to, room, place, bytes, who is told, what) -> al */
+#define FILE_IS_BLOCKS        0x08000000u    /* with a block's number: what is told when it is open */
+typedef struct {
+    uint32_t size_and_flags;     /* +0x00  size << 3; the low three bits: which of the package's files */
+    uint32_t place;              /* +0x04  in that file */
+    uint32_t stored_size;        /* +0x08 */
+    uint8_t  unknown_0x0C[0x1C];
+} BlockHeader40;
+_Static_assert(sizeof(BlockHeader40) == 0x28, "BlockHeader40 size");
+_Static_assert(offsetof(BlockHeader40, stored_size) == offsetof(LoadedBlockHeader, stored_size), "BlockHeader40 layout");
+typedef struct { uint32_t count; BlockHeader40 header[]; } BlockHeaderTable;
+typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t files;              /* +0x04  PackageFiles * */
+    uint32_t blocks;             /* +0x08  BlockHeaderTable * */
+    uint8_t  unknown_0x0C[8];
+    uint32_t by_name;            /* +0x14  a probe table: name -> { key, block number } */
+} PackageIndex;
+_Static_assert(offsetof(PackageIndex, by_name) == 0x14, "PackageIndex layout");
+enum { PACKAGE_FILE_BITS = 7, PACKAGE_NAME_BYTES = 0x104 };
+typedef struct { uint32_t unknown_0x00; char name[][PACKAGE_NAME_BYTES]; } PackageFiles;
+typedef struct { uint32_t key, block; } PackageNameEntry;
+typedef struct { uint8_t unknown_0x000[0x240]; uint32_t index; } OpenPackage;              /* +0x240  PackageIndex * */
+
+/* the source's own fields */
+typedef struct {
+    uint32_t vtable;             /* PageSourceVtable * */
+    uint32_t opened_told;        /* +0x04  the interface told when a file is open */
+    uint32_t read_told;          /* +0x08  and when a read has ended */
+    uint32_t file_thread;        /* +0x0C */
+    uint8_t  unknown_0x10[8];
+    uint8_t  from_bottom;        /* +0x18 */
+    uint8_t  unknown_0x19[3];
+    uint32_t heap_grows_by;      /* +0x1C */
+    uint8_t  unknown_0x20[0x10];
+    PageBlock block_a, block_b, block_c;         /* +0x30, +0x40, +0x50 */
+    int32_t  number_a, number_b, number_c;       /* +0x60  each one's number in the package */
+    uint8_t  heap[0x9C];         /* +0x6C */
+    uint32_t heap_used;          /* +0x108  = &heap */
+    uint8_t  script_memory[0x248];               /* +0x10C */
+    uint32_t script_memory_used;                 /* +0x354  = &script_memory */
+    uint32_t script_memory_block;                /* +0x358 */
+    uint8_t  fixed_heap[0x94];   /* +0x35C */
+    uint32_t fixed_heap_used;    /* +0x3F0  = &fixed_heap */
+    uint32_t fixed_heap_block;   /* +0x3F4 */
+    uint8_t  cache[0xBC];        /* +0x3F8 */
+    uint32_t cache_used;         /* +0x4B4  = &cache, or 0 */
+    PageBlock cache_pages;       /* +0x4B8 */
+    uint8_t  cache_parameters[0x30];             /* +0x4C8 */
+    uint32_t level_name;         /* +0x4F8  a CRC */
+    PageBlock block_d;           /* +0x4FC */
+    uint8_t  unknown_0x50C[0xB9C - 0x50C];
+    uint32_t package;            /* +0xB9C  OpenPackage * */
+    uint8_t  unknown_0xBA0[0xBF8 - 0xBA0];
+    uint32_t script;             /* +0xBF8  the level's script state */
+} BlockSource;
+_Static_assert(offsetof(BlockSource, from_bottom) == offsetof(PageSource, from_bottom), "BlockSource layout");
+_Static_assert(offsetof(BlockSource, block_a) == 0x30, "BlockSource layout");
+_Static_assert(offsetof(BlockSource, number_a) == 0x60, "BlockSource layout");
+_Static_assert(offsetof(BlockSource, heap) == 0x6C, "BlockSource layout");
+_Static_assert(offsetof(BlockSource, script_memory_used) == 0x354, "BlockSource layout");
+_Static_assert(offsetof(BlockSource, fixed_heap_used) == 0x3F0, "BlockSource layout");
+_Static_assert(offsetof(BlockSource, cache_used) == 0x4B4, "BlockSource layout");
+_Static_assert(offsetof(BlockSource, cache_parameters) == 0x4C8, "BlockSource layout");
+_Static_assert(offsetof(BlockSource, block_d) == 0x4FC, "BlockSource layout");
+_Static_assert(offsetof(BlockSource, package) == 0xB9C, "BlockSource layout");
+_Static_assert(offsetof(BlockSource, script) == 0xBF8, "BlockSource layout");
+
+static const PackageIndex *source_package_index(const BlockSource *source)
+{
+    return GUEST(const PackageIndex, GUEST(const OpenPackage, source->package)->index);
+}
+static uint32_t package_header_va(const PackageIndex *index, int32_t number)
+{
+    return index->blocks + (uint32_t)offsetof(BlockHeaderTable, header) + (uint32_t)number * (uint32_t)sizeof(BlockHeader40);
+}
+static uint32_t source_take(uint32_t source_va, uint32_t record_va, uint32_t bytes)
+{
+    const uint32_t arguments[2] = { record_va, bytes };
+    return guest_thiscall(GUEST(const PageSourceVtable, GUEST_U32(source_va))->take, source_va, 2, arguments);
+}
+static void source_release(uint32_t source_va, uint32_t record_va)
+{
+    guest_thiscall(GUEST(const PageSourceVtable, GUEST_U32(source_va))->release, source_va, 1, &record_va);
+}
+
+/* 0x000DC780: open the file a block is in, found by the block's name; its number goes to `number_out`. False
+ * when the package has no such block, or the file thread no room for the question.
+ * This part: the name of that file, or 0. */
+static uint32_t source_block_find(const BlockSource *source, uint32_t name_slot, uint32_t found_va, uint32_t number_out)
+{
+    const PackageIndex *index = source_package_index(source);
+    const uint32_t find[2] = { found_va, name_slot };
+    guest_thiscall(PACKAGE_FIND_VA, index->by_name, 2, find);
+    const uint32_t found = GUEST_U32(found_va);
+    if (found == ENTRY_NOT_FOUND)
+        return 0;
+    const uint32_t number = GUEST(const PackageNameEntry, found)->block;
+    GUEST_U32(number_out) = number;
+    const BlockHeader40 *header = GUEST(const BlockHeader40, package_header_va(index, (int32_t)number));
+    return index->files + (uint32_t)offsetof(PackageFiles, name)
+           + (header->size_and_flags & PACKAGE_FILE_BITS) * PACKAGE_NAME_BYTES;
+}
+
+static void glue_package_path_build(uint32_t package, uint32_t path, uint32_t name)
+{
+    const uint32_t ebx = g_ebx;
+    g_eax = package;
+    g_ebx = path;
+    guest_call(PACKAGE_PATH_VA, 0, 0, 1, &name);
+    g_ebx = ebx;
+}
+
+/* `frame_va`: the entry found, then the path. False when there is no such block; else
+ * `answer` gets the file thread's, a byte. */
+typedef struct { uint32_t found; char path[PACKAGE_NAME_BYTES]; } BlockOpenFrame;
+static bool source_block_open(uint32_t source_va, uint32_t name_slot, uint32_t number_out, uint32_t frame_va,
+                              uint32_t *answer)
+{
+    const BlockSource *source = GUEST(const BlockSource, source_va);
+    const uint32_t name = source_block_find(source, name_slot, frame_va + (uint32_t)offsetof(BlockOpenFrame, found), number_out);
+    const uint32_t path = frame_va + (uint32_t)offsetof(BlockOpenFrame, path);
+    if (!name)
+        return false;
+    *GUEST(char, path) = 0;
+    glue_package_path_build(source->package, path, name);
+    const uint32_t ask[3] = { path, source_va + (uint32_t)offsetof(BlockSource, opened_told), GUEST_U32(number_out) + FILE_IS_BLOCKS };
+    *answer = guest_thiscall(FILE_ASK_OPEN_VA, source->file_thread, 3, ask);
+    return true;
+}
+
+/* thiscall (name: a CRC, where its number goes); ret 8; al. The locals above two saved registers, four from
+ * the path on. The file thread is woken: small_writes_decline. */
+void globals_glue_source_block_open(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(BlockOpenFrame);
+    uint32_t answer = 0;
+    g_esp = frame - 0x10u;
+    const bool asked = source_block_open(g_ecx, entry + 4u, GUEST_U32(entry + 8u), frame, &answer);
+    g_esp = entry;
+    g_eax = asked ? answer : 0;
+    guest_return(8);
+}
+
+/* 0x000DC830: take room for a block as it is stored and ask for it to be read in. */
+static uint32_t source_block_read(uint32_t source_va, const uint32_t *arguments, uint32_t taken_va)
+{
+    const BlockSource *source = GUEST(const BlockSource, source_va);
+    const int32_t number = (int32_t)arguments[0];
+    const uint32_t file = arguments[1], what = arguments[2], block_out = arguments[3];
+    const BlockHeader40 *header = GUEST(const BlockHeader40, package_header_va(source_package_index(source), number));
+    const uint32_t place = header->place, bytes = header->size_and_flags >> BLOCK_SIZE_SHIFT;
+    PageBlock *block = GUEST(PageBlock, block_out);
+    *block = *GUEST(const PageBlock, source_take(source_va, taken_va, bytes));
+    const uint32_t ask[7] = { file, block->pages, block->taken + block->taken_start - block->pages, place, bytes,
+                              source_va + (uint32_t)offsetof(BlockSource, read_told), what };
+    return guest_thiscall(FILE_ASK_READ_VA, source->file_thread, 7, ask);
+}
+
+/* thiscall (number, file, what is told when it is in, record out); ret 16; al, over what the callee left; the
+ * record is taken into a local above four saved registers. small_writes_decline, as above. */
+void globals_glue_source_block_read(void)
+{
+    const uint32_t entry = g_esp, taken = entry - (uint32_t)sizeof(PageBlock);
+    g_esp = taken - 0x10u;
+    g_eax = source_block_read(g_ecx, GUEST(const uint32_t, entry + 4u), taken);
+    g_esp = entry;
+    guest_return(16);
+}
+
+/* 0x000DC160: every block a source needs at the start has come in: put them where they stay, and set up what
+ * the level works with: a heap for its scripts, a heap of fixed size, the pages and the cache for the blocks
+ * read later, its own heap, and its script state, which is then told to load. */
+#define LOADED_BLOCK_PLACE_VA  0x000DBC20u   /* thiscall (header, record, not read) */
+#define PACKAGE_HOLD_VA        0x0019EBC0u   /* all five thiscall on the package's reader: (number, record): the block is there */
+#define PACKAGE_DROP_VA        0x0019EB90u   /* (number, record): and is not any more */
+#define PACKAGE_FIX_UP_VA      0x0019EC10u   /* (number) */
+enum { PACKAGE_READER = 0x104 };             /* the reader's place in the package */
+#define SETTINGS_KIND          0x621DF124u
+#define SETTINGS_NAME          0x5071F52Cu   /* "driver" */
+#define LOADED_WITH_LEVEL_KIND 0x4C239616u
+#define TITLE_SCRIPTS_START    0x149B61E5u   /* what the title's method is told */
+#define IGNITION_VA            0x00233BDCu   /* "ignition" */
+#define TITLE_OBJECT_VA        0x000DAAF0u   /* () */
+#define MEMORY_TAKE_END_VA     0x000D81B0u   /* registers: bytes, from the bottom (a byte) */
+#define SCRIPT_MEMORY_MAKE_VA  0x00139930u   /* thiscall () */
+#define SCRIPT_MEMORY_GIVE_VA  0x00139980u   /* thiscall (start, end) */
+#define SCRIPT_MEMORY_SET_VA   0x00138D30u   /* register: the one in use */
+#define FIXED_HEAP_MAKE_VA     0x000DA360u   /* thiscall () */
+#define FIXED_HEAP_GIVE_VA     0x000DA3A0u   /* thiscall (start, end) */
+#define CACHE_MAKE_VA          0x000DDE30u   /* thiscall (title, page, start, bytes, bits, bytes of them, parameters) */
+#define CACHE_FILL_VA          0x000DE580u   /* thiscall (which blocks, their data) */
+#define HEAP_MAKE_VA           0x000D98A0u   /* thiscall (first size, from the bottom, grows by) */
+#define ALLOCATOR_PUSH_VA      0x000D8120u   /* register: the allocator */
+#define SCRIPT_STATE_MAKE_VA   0x00139690u   /* register: stack size -> the state */
+#define SCRIPT_MEMORY_STATE_VA 0x00139960u   /* thiscall (state) */
+#define SCRIPT_RUN_CODE_VA     0x00139250u   /* thiscall (code, bytes, name) */
+#define SCRIPT_MEMORY_CLEAN_VA 0x00139A70u   /* thiscall () */
+enum { SCRIPT_STACK_VALUES = 0x400, CACHE_PAGE_BYTES = 0x800, KILOBYTE = 1024 };
+typedef struct {
+    uint8_t  unknown_0x00[0x10];
+    uint32_t find;               /* +0x10  (kind, name) */
+    uint8_t  unknown_0x14[0x24];
+    uint32_t tell;               /* +0x38  (what, 0) */
+    uint8_t  unknown_0x3C[0x0C];
+    uint32_t find_script;        /* +0x48  (name, where its length goes) */
+} LoadingTitleMethods;
+_Static_assert(offsetof(LoadingTitleMethods, tell) == 0x38, "LoadingTitleMethods layout");
+_Static_assert(offsetof(LoadingTitleMethods, find_script) == 0x48, "LoadingTitleMethods layout");
+typedef struct { int32_t cache, fixed_heap, scripts; } MemorySettings;       /* kilobytes; 0: as below */
+typedef struct {
+    uint32_t  code_bytes, reader;
+    PageBlock old, taken;        /* +0x08, +0x18 */
+    Unpacker  unpacker;          /* +0x28 */
+} SourceSetUpFrame;              /* the original's locals from its second word on */
+_Static_assert(sizeof(SourceSetUpFrame) == 0x3C, "SourceSetUpFrame size");
+#define SET_UP_FRAME(field) (frame_va + (uint32_t)offsetof(SourceSetUpFrame, field))
+#define SOURCE_FIELD(field) (source_va + (uint32_t)offsetof(BlockSource, field))
+
+static const LoadingTitleMethods *loading_title_methods(uint32_t title)
+{
+    return GUEST(const LoadingTitleMethods, GUEST_U32(title));
+}
+
+static void source_tell_reader(uint32_t routine, uint32_t reader, int32_t number, uint32_t record)
+{
+    const uint32_t arguments[2] = { (uint32_t)number, record };
+    guest_thiscall(routine, reader, 2, arguments);
+}
+
+static bool header_is_packed(uint32_t header)
+{
+    return loaded_block_is_packed(GUEST(const LoadedBlockHeader, header));
+}
+
+/* unpack a block into new pages at the end this source takes from (block_unpack_to_other_end above goes to
+ * the other end) and give the old ones back */
+static void source_unpack(uint32_t source_va, uint32_t block_va, uint32_t frame_va)
+{
+    SourceSetUpFrame *frame = GUEST(SourceSetUpFrame, frame_va);
+    PageBlock *block = GUEST(PageBlock, block_va);
+    frame->old = *block;
+    guest_thiscall(UNPACK_BEGIN_VA, SET_UP_FRAME(unpacker), 1, &frame->old.pages);
+    *block = *GUEST(const PageBlock, source_take(source_va, SET_UP_FRAME(taken), frame->unpacker.bytes));
+    guest_thiscall(UNPACK_INTO_VA, SET_UP_FRAME(unpacker), 1, &block->pages);
+    source_release(source_va, SET_UP_FRAME(old));
+    guest_thiscall(UNPACK_END_VA, SET_UP_FRAME(unpacker), 0, NULL);
+}
+
+static void source_place_blocks(uint32_t source_va, uint32_t frame_va)
+{
+    const BlockSource *source = GUEST(const BlockSource, source_va);
+    const uint32_t reader = source->package + PACKAGE_READER;
+    const PackageIndex *index = source_package_index(source);
+    const uint32_t blocks = index->blocks;
+    const uint32_t record_a = SOURCE_FIELD(block_a), record_b = SOURCE_FIELD(block_b);
+    const uint32_t record_c = SOURCE_FIELD(block_c), record_d = SOURCE_FIELD(block_d);
+
+    if (source->block_c.pages) {
+        const uint32_t place[3] = { package_header_va(index, source->number_c), record_c, 0 };
+        guest_thiscall(LOADED_BLOCK_PLACE_VA, source_va, 3, place);
+        source_tell_reader(PACKAGE_HOLD_VA, reader, source->number_c, record_c);
+    }
+    if (source->block_d.pages)
+        guest_thiscall(BLOCK_MOVE_VA, source_va, 1, &record_d);
+    if (source->block_b.pages) {
+        const uint32_t place[3] = { blocks + (uint32_t)offsetof(BlockHeaderTable, header)
+                                    + (uint32_t)source->number_b * (uint32_t)sizeof(BlockHeader40), record_b, 0 };
+        guest_thiscall(LOADED_BLOCK_PLACE_VA, source_va, 3, place);
+        source_tell_reader(PACKAGE_HOLD_VA, reader, source->number_b, record_b);
+    }
+    const uint32_t header_a = blocks + (uint32_t)offsetof(BlockHeaderTable, header)
+                              + (uint32_t)source->number_a * (uint32_t)sizeof(BlockHeader40);
+    if (source->block_a.pages && header_is_packed(header_a))
+        guest_thiscall(BLOCK_MOVE_VA, source_va, 1, &record_a);
+    if (source->block_a.pages) {
+        if (header_is_packed(header_a))
+            source_unpack(source_va, record_a, frame_va);
+        source_tell_reader(PACKAGE_HOLD_VA, reader, source->number_a, record_a);
+    }
+    if (source->block_b.pages) {
+        guest_thiscall(PACKAGE_FIX_UP_VA, reader, 1, (const uint32_t *)&source->number_a);
+        source_tell_reader(PACKAGE_DROP_VA, reader, source->number_b, record_b);
+        source_release(source_va, record_b);
+    } else if (source->number_b < 0) {
+        guest_thiscall(PACKAGE_FIX_UP_VA, reader, 1, (const uint32_t *)&source->number_a);
+    }
+}
+
+/* how much memory for what: the level's settings where they say, else 6 MB, 1380 KB and 1 MB; in bytes */
+static MemorySettings source_memory_settings(uint32_t title)
+{
+    static const uint32_t wanted[2] = { SETTINGS_KIND, SETTINGS_NAME };
+    MemorySettings bytes = { 6144 * KILOBYTE, 1380 * KILOBYTE, 1024 * KILOBYTE };
+    const uint32_t found = guest_thiscall(loading_title_methods(title)->find, title, 2, wanted);
+    if (found) {
+        const MemorySettings *settings = GUEST(const MemorySettings, found);
+        if (settings->cache > 0)
+            bytes.cache = (int32_t)((uint32_t)settings->cache * KILOBYTE);
+        if (settings->fixed_heap > 0)
+            bytes.fixed_heap = (int32_t)((uint32_t)settings->fixed_heap * KILOBYTE);
+        if (settings->scripts > 0)
+            bytes.scripts = (int32_t)((uint32_t)settings->scripts * KILOBYTE);
+    }
+    return bytes;
+}
+
+static void source_make_heaps(BlockSource *source, uint32_t source_va, uint32_t scripts, uint32_t fixed)
+{
+    source->script_memory_block = guest_call(MEMORY_TAKE_END_VA, scripts, source->from_bottom, 0, NULL);
+    guest_thiscall(SCRIPT_MEMORY_MAKE_VA, SOURCE_FIELD(script_memory), 0, NULL);
+    const uint32_t script_range[2] = { source->script_memory_block, source->script_memory_block + scripts };
+    guest_thiscall(SCRIPT_MEMORY_GIVE_VA, source->script_memory_used, 2, script_range);
+    guest_thiscall(SCRIPT_MEMORY_SET_VA, source->script_memory_used, 0, NULL);
+
+    source->fixed_heap_block = guest_call(MEMORY_TAKE_END_VA, fixed, source->from_bottom, 0, NULL);
+    guest_thiscall(FIXED_HEAP_MAKE_VA, SOURCE_FIELD(fixed_heap), 0, NULL);
+    const uint32_t fixed_range[2] = { source->fixed_heap_block, source->fixed_heap_block + fixed };
+    guest_thiscall(FIXED_HEAP_GIVE_VA, source->fixed_heap_used, 2, fixed_range);
+}
+
+/* the cache's pages, the first of which says which of the others are taken; and the blocks that came with
+ * the level go into it at once */
+static void source_make_cache(BlockSource *source, uint32_t source_va, uint32_t title, uint32_t bytes, uint32_t frame_va)
+{
+    source->cache_pages = *GUEST(const PageBlock, source_take(source_va, SET_UP_FRAME(taken), bytes));
+    if (source->cache_used) {
+        const uint32_t pages = source->cache_pages.pages;
+        const uint32_t make[7] = { title, CACHE_PAGE_BYTES, pages + CACHE_PAGE_BYTES, bytes - CACHE_PAGE_BYTES,
+                                   pages, CACHE_PAGE_BYTES, SOURCE_FIELD(cache_parameters) };
+        guest_thiscall(CACHE_MAKE_VA, source->cache_used, 7, make);
+    }
+    if (source->block_d.pages) {
+        const uint32_t store = guest_call(TITLE_OBJECT_VA, 0, 0, 0, NULL);
+        const uint32_t wanted[2] = { LOADED_WITH_LEVEL_KIND, source->level_name };
+        const uint32_t which = guest_thiscall(loading_title_methods(store)->find, store, 2, wanted);
+        if (which) {
+            const uint32_t fill[2] = { which, source->block_d.pages };
+            guest_thiscall(CACHE_FILL_VA, source->cache_used, 2, fill);
+        }
+        source_release(source_va, SOURCE_FIELD(block_d));
+    }
+}
+
+static void source_start_scripts(BlockSource *source, uint32_t source_va, uint32_t title, uint32_t frame_va)
+{
+    static const uint32_t start[2] = { TITLE_SCRIPTS_START, 0 };
+    const uint32_t heap[3] = { 0, source->from_bottom, source->heap_grows_by };
+    guest_thiscall(HEAP_MAKE_VA, SOURCE_FIELD(heap), 3, heap);
+    guest_call(ALLOCATOR_PUSH_VA, source->heap_used, 0, 0, NULL);
+    const uint32_t script = guest_call(SCRIPT_STATE_MAKE_VA, SCRIPT_STACK_VALUES, 0, 0, NULL);
+    const uint32_t memory = source->script_memory_used;
+    source->script = script;
+    guest_thiscall(SCRIPT_MEMORY_STATE_VA, memory, 1, &script);
+    guest_thiscall(loading_title_methods(title)->tell, title, 2, start);
+
+    const uint32_t find[2] = { IGNITION_VA, SET_UP_FRAME(code_bytes) };
+    const uint32_t code = guest_thiscall(loading_title_methods(title)->find_script, title, 2, find);
+    if (code) {
+        const uint32_t run[3] = { code, GUEST(const SourceSetUpFrame, frame_va)->code_bytes, IGNITION_VA };
+        guest_thiscall(SCRIPT_RUN_CODE_VA, source->script, 3, run);
+    }
+}
+
+static void source_set_up(uint32_t source_va, uint32_t title, uint32_t frame_va)
+{
+    BlockSource *source = GUEST(BlockSource, source_va);
+    const uint32_t reader = source->package + PACKAGE_READER;
+
+    source_place_blocks(source_va, frame_va);
+    const MemorySettings bytes = source_memory_settings(title);
+    source_make_heaps(source, source_va, (uint32_t)bytes.scripts, (uint32_t)bytes.fixed_heap);
+    source_make_cache(source, source_va, title, (uint32_t)bytes.cache, frame_va);
+    source_start_scripts(source, source_va, title, frame_va);
+    if (source->block_c.pages) {
+        source_tell_reader(PACKAGE_DROP_VA, reader, source->number_c, SOURCE_FIELD(block_c));
+        source_release(source_va, SOURCE_FIELD(block_c));
+    }
+    guest_thiscall(SCRIPT_MEMORY_CLEAN_VA, source->script_memory_used, 0, NULL);
+}
+
+/* thiscall (title object); ret 4; 0x40 bytes of locals above four saved registers; 0x000DAFE0 reads no
+ * result. Whole blocks, a script state and heaps are written: small_writes_decline. */
+void globals_glue_source_set_up(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(SourceSetUpFrame), title = guest_arg(0);
+    g_esp = entry - 0x50u;
+    source_set_up(g_ecx, title, frame);
+    g_esp = entry;
+    guest_return(4);
+}

@@ -1529,6 +1529,25 @@ void movement_glue_mover_set_velocity(void)
     guest_return(4);
 }
 
+/* 0x000822B0: slot +0x28 of the same movers: hand the character's body the vector it is pushed with. Only
+ * some bodies take it (0x00135A40 does, 0x000C7E80 ignores it). */
+typedef struct { uint8_t unknown_0x00[0x98]; uint32_t set_input; } DrivenBodyVtable;           /* +0x98: (vec3) */
+_Static_assert(offsetof(DrivenBodyVtable, set_input) == 0x98, "DrivenBodyVtable layout");
+
+static void mover_set_input(const CharacterMover *mover, uint32_t input)
+{
+    const uint32_t owner = mover->character + (uint32_t)offsetof(MovedCharacter, body_owner);
+    const uint32_t body = guest_thiscall(GUEST(const BodyOwnerVtable, GUEST_U32(owner))->body, owner, 0, NULL);
+    guest_thiscall(GUEST(const DrivenBodyVtable, GUEST_U32(body))->set_input, body, 1, &input);
+}
+
+/* thiscall, one argument, popped by the target of the original's tail jump: ret 4; no result */
+void movement_glue_mover_set_input(void)
+{
+    mover_set_input(GUEST(const CharacterMover, g_ecx), guest_arg(0));
+    guest_return(4);
+}
+
 /* What reading a body's velocity writes besides the vector itself, by the four methods listed
  * above mover_velocity's ranges: nothing, or the copy the character proxy keeps. */
 static int body_velocity_ranges(GuestRange *out, int max, int n, uint32_t body)
@@ -2338,4 +2357,2856 @@ void movement_glue_companion_follow(void)
     companion_follow(GUEST(const CompanionLink, g_ecx), position);
     g_esp = entry;
     guest_return(4);
+}
+
+/* 0x00052070: give the character a velocity as mover_set_velocity does, and refresh the speed over
+ * the ground kept in the owner. Slot +0x20 of the player's mover (vtable 0x00229C48). */
+#define FN_MOVER_SET_VELOCITY 0x00082270u    /* thiscall on the mover: (vec3) */
+
+/* speed over the ground = sqrt(v.x * v.x + v.y * v.y), v as the owner tells it afterwards */
+static void owner_set_velocity(uint32_t owner_va, uint32_t velocity, uint32_t now_va)
+{
+    Owner *owner = GUEST(Owner, owner_va);
+    const MoverVector *now = GUEST(const MoverVector, now_va);
+    guest_thiscall(FN_MOVER_SET_VELOCITY, owner_va, 1, &velocity);
+    guest_thiscall(GUEST(const SurfaceOwnerVtable, owner->vtable)->velocity, owner_va, 1, &now_va);
+    const uint32_t squared = bits_of_float((float)x87_add(x87_mul(now->x, now->x), x87_mul(now->y, now->y)));
+    guest_thiscall(FN_SQRTF, 0, 1, &squared);
+    owner->horiz_speed = (float)guest_pop_st0();
+}
+
+/* thiscall, one argument, ret 4; no result. The frame is a vector, with one saved register below it. */
+void movement_glue_owner_set_velocity(void)
+{
+    const uint32_t entry = g_esp, velocity = guest_arg(0);
+    g_esp = entry - 0x10u;
+    owner_set_velocity(g_ecx, velocity, entry - 0x0Cu);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00054B00: the physical body of the character a mover belongs to (the first half of
+ * mover_velocity). */
+static uint32_t mover_body(const CharacterMover *mover)
+{
+    const uint32_t owner = mover->character + (uint32_t)offsetof(MovedCharacter, body_owner);
+    return guest_thiscall(GUEST(const BodyOwnerVtable, GUEST_U32(owner))->body, owner, 0, NULL);
+}
+
+/* thiscall, plain ret (the call is a tail jump); the callers use the whole result */
+void movement_glue_mover_body(void)
+{
+    g_eax = mover_body(GUEST(const CharacterMover, g_ecx));
+    guest_return(0);
+}
+
+/* nothing: the two methods that give the body only read a field; no other was found */
+int movement_writes_mover_body(GuestRange *out, int max)
+{
+    const uint32_t owner = GUEST(const CharacterMover, g_ecx)->character + (uint32_t)offsetof(MovedCharacter, body_owner);
+    const uint32_t method = GUEST(const BodyOwnerVtable, GUEST_U32(owner))->body;
+    (void)out; (void)max;
+    return method == BODY_AT_50_VA || method == BODY_AT_48_VA ? 0 : -1;
+}
+
+/* 0x00050A30: make another movement controller the owner's current one (0: its usual one, at +0x84):
+ * tell the old one it is over and the new one that it begins. Nothing when it is current already. */
+typedef struct {
+    uint8_t  unknown_0x00[0x84];
+    uint32_t usual;              /* +0x84 */
+    uint8_t  unknown_0x88[0xC4 - 0x88];
+    uint32_t current;            /* +0xC4  or 0 */
+} MovementChoice;
+_Static_assert(offsetof(MovementChoice, usual) == 0x84, "MovementChoice layout");
+_Static_assert(offsetof(MovementChoice, current) == 0xC4, "MovementChoice layout");
+typedef struct { uint8_t unknown_0x00[0xB0]; uint32_t begin, end; } MovementChoiceVtable;      /* +0xB0, +0xB4  () */
+_Static_assert(offsetof(MovementChoiceVtable, end) == 0xB4, "MovementChoiceVtable layout");
+
+static void movement_choose(MovementChoice *owner, uint32_t wanted)
+{
+    const uint32_t movement = wanted ? wanted : owner->usual;
+    const uint32_t old = owner->current;
+    if (old == movement)
+        return;
+    if (old)
+        guest_thiscall(GUEST(const MovementChoiceVtable, GUEST_U32(old))->end, old, 0, NULL);
+    owner->current = movement;
+    if (movement)
+        guest_thiscall(GUEST(const MovementChoiceVtable, GUEST_U32(movement))->begin, movement, 0, NULL);
+}
+
+/* thiscall, one argument, ret 4, two saved registers; no caller reads a result */
+void movement_glue_movement_choose(void)
+{
+    const uint32_t entry = g_esp, wanted = guest_arg(0);
+    g_esp = entry - 8u;
+    movement_choose(GUEST(MovementChoice, g_ecx), wanted);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* ---- the jetpack's blast on what is below: a cue placed on the ground or the water, whichever is
+ * nearer, named after the surface there ---- */
+#define CUE_BLAST_BELOW   0xB104AD7Au       /* starting values the surface's name is hashed on to: */
+#define CUE_BLAST_START   0x47498E11u       /*   together they give the cue */
+#define SURFACE_NAMES_VA  0x00247950u       /* "Default", "Water", "Grass", ... "Wall" */
+#define BLAST_REACH       0x00247A20u       /* 2.0f */
+#define BLAST_START_SPEED 0x00247A24u       /* 3.0f */
+#define BLAST_START_HEIGHT 0x00229E00u      /* 0.000001f */
+#define NO_WATER_LEVEL    0x00229A48u       /* -1000.0f */
+#define FN_GROUND_LEVEL   0x00081850u       /* thiscall on the character: float */
+#define FN_BODY_HEIGHT    0x00081840u       /* the same: its height over what is under it */
+#define FN_NAME_HASH      0x000D54A0u       /* registers: string, starting value */
+enum { SURFACE_NAME_WATER = 1 };
+
+typedef struct { uint8_t unknown_0x0000[0x3050]; uint32_t water; } WorldWithWater;             /* +0x3050 */
+typedef struct { uint32_t scene; } WorldWater;
+typedef struct { uint8_t unknown_0x00[0x30]; uint32_t surface; } WaterScene;                   /* +0x30  or 0 */
+typedef struct { uint8_t unknown_0x00[0x34]; float level; } WaterSurface;                      /* +0x34 */
+_Static_assert(offsetof(WorldWithWater, water) == 0x3050, "WorldWithWater layout");
+_Static_assert(offsetof(WaterSurface, level) == 0x34, "WaterSurface layout");
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t ground; } CharacterOnGround;             /* +0x28 */
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t surface; } GroundUnder;                  /* +0x10  index of the name */
+_Static_assert(offsetof(CharacterOnGround, ground) == 0x28, "CharacterOnGround layout");
+_Static_assert(offsetof(GroundUnder, surface) == 0x10, "GroundUnder layout");
+
+static const MoverVector *character_position(uint32_t character)
+{
+    const uint32_t place = character + (uint32_t)offsetof(Character, notifier);
+    return GUEST(const MoverVector, guest_thiscall(GUEST_U32(GUEST_U32(place)), place, 0, NULL));
+}
+
+/* how far the ground is below a character at this position */
+static double height_over_ground(uint32_t character, const MoverVector *position)
+{
+    guest_thiscall(FN_GROUND_LEVEL, character, 0, NULL);
+    return x87_sub(position->z, guest_pop_st0());
+}
+
+static double height_over_water(const MoverVector *position)
+{
+    const uint32_t water = GUEST(const WorldWithWater, gu32(ENGINE_SINGLETON))->water;
+    const uint32_t surface = GUEST(const WaterScene, GUEST(const WorldWater, water)->scene)->surface;
+    return x87_sub(position->z, surface ? GUEST(const WaterSurface, surface)->level : gfloat(NO_WATER_LEVEL));
+}
+
+static uint32_t surface_name_under(uint32_t character)
+{
+    const uint32_t ground = GUEST(const CharacterOnGround, character)->ground;
+    return GUEST(const uint32_t, SURFACE_NAMES_VA)[GUEST(const GroundUnder, ground)->surface];
+}
+
+/* play the cue `down` below the position; place_va: room for that point in the frame */
+static void blast_cue(const Owner *owner, const MoverVector *position, double down, uint32_t name,
+                      uint32_t kind, uint32_t place_va)
+{
+    MoverVector *place = GUEST(MoverVector, place_va);
+    place->x = position->x;
+    place->y = position->y;
+    place->z = (float)x87_sub(position->z, down);
+    surface_cue(owner, guest_call(FN_NAME_HASH, name, kind, 0, NULL), place_va, 0);
+}
+
+/* 0x00052D00: once a frame while the jetpack thrusts: when the ground or the water is less than 2
+ * below, play the cue of the blast there. The nearer one gives the place, and water that is strictly
+ * nearer gives the name. */
+static void blast_below(uint32_t owner_va, uint32_t place_va)
+{
+    const Owner *owner = GUEST(const Owner, owner_va);
+    const MoverVector *position = character_position(owner->character);
+    const double ground = height_over_ground(owner->character, position);
+    const double water = height_over_water(position);
+    const double nearest = ground > water ? water : ground;
+
+    if (!(nearest < gfloat(BLAST_REACH)))
+        return;
+    const uint32_t name = water < ground ? GUEST(const uint32_t, SURFACE_NAMES_VA)[SURFACE_NAME_WATER]
+                                         : surface_name_under(owner->character);
+    blast_cue(owner, position, nearest, name, CUE_BLAST_BELOW, place_va);
+}
+
+/* thiscall, plain ret; no result. The frame is the point, with two saved registers below it. */
+void movement_glue_blast_below(void)
+{
+    const uint32_t entry = g_esp, place = entry - (uint32_t)sizeof(MoverVector);
+    g_esp = place - 8u;
+    blast_below(g_ecx, place);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00052DD0: the jetpack is started or stopped: when it thrusts, or the character rises faster than
+ * 3, and the character still stands (its height over what is under it is nothing), play the cue of
+ * the first blast on the surface it stands on. */
+typedef struct {
+    float       nearest;         /* 0x1C below the return address */
+    MoverVector place, velocity;
+} BlastStartFrame;
+_Static_assert(sizeof(BlastStartFrame) == 0x1C, "BlastStartFrame layout");
+typedef struct { uint8_t unknown_0x00[0x98]; uint32_t is_thrusting; } ThrustingVtable;         /* +0x98  () -> bool */
+_Static_assert(offsetof(ThrustingVtable, is_thrusting) == 0x98, "ThrustingVtable layout");
+
+/* strictly faster than 3 upwards, or thrusting */
+static bool blast_start_wanted(uint32_t owner_va, uint32_t velocity_va)
+{
+    const Owner *owner = GUEST(const Owner, owner_va);
+    guest_thiscall(GUEST(const SurfaceOwnerVtable, owner->vtable)->velocity, owner_va, 1, &velocity_va);
+    if (GUEST(const MoverVector, velocity_va)->z > gfloat(BLAST_START_SPEED))
+        return true;
+    const uint32_t movement = owner->movement;
+    return (uint8_t)guest_thiscall(GUEST(const ThrustingVtable, GUEST_U32(movement))->is_thrusting, movement, 0, NULL) != 0;
+}
+
+static void blast_start(uint32_t owner_va, uint32_t frame_va)
+{
+    const Owner *owner = GUEST(const Owner, owner_va);
+    BlastStartFrame *frame = GUEST(BlastStartFrame, frame_va);
+    if (!blast_start_wanted(owner_va, frame_va + (uint32_t)offsetof(BlastStartFrame, velocity)))
+        return;
+    const MoverVector *position = character_position(owner->character);
+    frame->nearest = (float)height_over_ground(owner->character, position);
+    const double water = height_over_water(position);
+    if (frame->nearest > water)
+        frame->nearest = (float)water;
+    guest_thiscall(FN_BODY_HEIGHT, owner->character, 0, NULL);
+    if (!(guest_pop_st0() < gfloat(BLAST_START_HEIGHT)))
+        return;
+    blast_cue(owner, position, frame->nearest, surface_name_under(owner->character), CUE_BLAST_START,
+              frame_va + (uint32_t)offsetof(BlastStartFrame, place));
+}
+
+/* thiscall, plain ret; no result; two saved registers below the frame (the original saves the second
+ * one only after the first two calls, which are given nothing but the frame's address) */
+void movement_glue_blast_start(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(BlastStartFrame);
+    g_esp = frame - 8u;
+    blast_start(g_ecx, frame);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* ---- the rest of the hold of HoldStates ---- */
+#define HOLD_STATE_LET_GO  0xD6741D30u
+#define HOLD_STATE_HELD    0x5EB76DCDu
+#define STATES_FIND_VA     0x000836E0u       /* thiscall on the state machine: (state) -> found; asks for it */
+#define FN_BODY_FEET       0x0012BA20u       /* thiscall on the body: (out vec3) */
+#define FN_COMPANION       0x0004EE40u       /* thiscall on the companion link: (position) */
+#define HOLD_LIFT_A        0x00247E80u       /* 0.25f */
+#define HOLD_LIFT_B        0x00247E78u       /* 0.4f */
+#define HOLD_FEET_DOWN     0x00247E74u       /* 0.06f */
+
+/* HoldStates again, with the fields the routines below use */
+typedef struct {
+    uint32_t player, body;       /* +0x00, +0x04 */
+    uint8_t  unknown_0x08[0x10];
+    uint32_t state;              /* +0x18  -> the current state's id, or 0 */
+    uint8_t  unknown_0x1C[0x0C];
+    float    placed_z;           /* +0x28 */
+    float    unknown_0x2C;       /* set to 1 with it */
+    uint8_t  unknown_0x30[0x10];
+    uint32_t phase;              /* +0x40 */
+} HoldPlacing;
+_Static_assert(offsetof(HoldPlacing, state) == 0x18, "HoldPlacing layout");
+_Static_assert(offsetof(HoldPlacing, placed_z) == 0x28, "HoldPlacing layout");
+_Static_assert(offsetof(HoldPlacing, phase) == offsetof(HoldStates, phase), "HoldPlacing layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x48];
+    uint32_t set_position;       /* +0x48  (vec3, bool) */
+    uint8_t  unknown_0x4C[0x18];
+    uint32_t after_step;         /* +0x64  () */
+    uint8_t  unknown_0x68[0x28];
+    uint32_t set_velocity;       /* +0x90  (vec3) */
+    uint32_t unknown_0x94;
+    uint32_t set_vector_0x98;    /* +0x98  (vec3) */
+} HoldPlacingBodyVtable;
+_Static_assert(offsetof(HoldPlacingBodyVtable, after_step) == 0x64, "HoldPlacingBodyVtable layout");
+_Static_assert(offsetof(HoldPlacingBodyVtable, set_vector_0x98) == 0x98, "HoldPlacingBodyVtable layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x28];
+    uint32_t node;               /* +0x28  what is drawn */
+    uint8_t  unknown_0x2C[0x2E8 - 0x2C];
+    uint32_t companion;          /* +0x2E8  a CompanionLink */
+} HeldPlayer;
+_Static_assert(offsetof(HeldPlayer, companion) == 0x2E8, "HeldPlayer layout");
+typedef struct {
+    uint8_t     unknown_0x00[0x2C];
+    MoverVector position;        /* +0x2C */
+    uint8_t     unknown_0x38[0x14];
+    uint32_t    flags;           /* +0x4C */
+} HeldPlayerNode;
+_Static_assert(offsetof(HeldPlayerNode, flags) == 0x4C, "HeldPlayerNode layout");
+enum { PLAYER_NODE_MOVED = 1 };
+
+static const HoldPlacingBodyVtable *hold_body_vtable(const HoldPlacing *hold)
+{
+    return GUEST(const HoldPlacingBodyVtable, GUEST_U32(hold->body));
+}
+
+/* 0x000586B0: the player was put somewhere: put the body there too, 0.25 + 0.4 above that point, and
+ * when `stop` is set take its two speeds away. */
+static void hold_place_body(HoldPlacing *hold, const MoverVector *position, uint32_t stop, uint32_t place_va)
+{
+    const uint32_t place[2] = { place_va, stop }, nothing = ZERO_VEC3;
+    MoverVector *body_place = GUEST(MoverVector, place_va);
+    body_place->x = position->x;
+    body_place->y = position->y;
+    body_place->z = (float)x87_add(x87_add(gfloat(HOLD_LIFT_A), position->z), gfloat(HOLD_LIFT_B));
+    guest_thiscall(hold_body_vtable(hold)->set_position, hold->body, 2, place);
+    if (stop & 0xFFu) {
+        guest_thiscall(hold_body_vtable(hold)->set_velocity, hold->body, 1, &nothing);
+        guest_thiscall(hold_body_vtable(hold)->set_vector_0x98, hold->body, 1, &nothing);
+    }
+    hold->placed_z = position->z;
+    hold->unknown_0x2C = 1.0f;
+}
+
+/* thiscall, two arguments (the second handed on whole, its low byte tested), ret 8; no result. The
+ * frame is the body's place, with three saved registers below it. */
+void movement_glue_hold_place_body(void)
+{
+    const uint32_t entry = g_esp, position = guest_arg(0), stop = guest_arg(1);
+    g_esp = entry - 24u;
+    hold_place_body(GUEST(HoldPlacing, g_ecx), GUEST(const MoverVector, position), stop, entry - 12u);
+    g_esp = entry;
+    guest_return(8);
+}
+
+/* The place the player is drawn at after the step: where the player is, or, while the body is the
+ * hold's own, the body's feet less 0.06. */
+static void held_player_place(const HoldPlacing *hold, uint32_t place_va)
+{
+    MoverVector *place = GUEST(MoverVector, place_va);
+    *place = *character_position(hold->player);
+    const uint32_t body = hold->body;
+    const uint32_t owner = hold->player + (uint32_t)offsetof(MovedCharacter, body_owner);
+    if (guest_thiscall(GUEST(const BodyOwnerVtable, GUEST_U32(owner))->body, owner, 0, NULL) != body)
+        return;
+    guest_thiscall(FN_BODY_FEET, body, 1, &place_va);
+    place->z = (float)x87_sub(place->z, gfloat(HOLD_FEET_DOWN));
+}
+
+/* 0x00058A80: after the physics step, unless the player is let go: finish the body's step, and bring
+ * what is drawn of the player, and what goes with it, to where the player is now. */
+static void hold_after_step(const HoldPlacing *hold, uint32_t place_va)
+{
+    if (GUEST_U32(hold->state) == HOLD_STATE_LET_GO)
+        return;
+    if (hold->phase == HOLD_PHASE_2 || hold->phase == HOLD_PHASE_1)
+        guest_thiscall(hold_body_vtable(hold)->after_step, hold->body, 0, NULL);
+    held_player_place(hold, place_va);
+    HeldPlayerNode *node = GUEST(HeldPlayerNode, GUEST(const HeldPlayer, hold->player)->node);
+    node->position = *GUEST(const MoverVector, place_va);
+    node->flags |= PLAYER_NODE_MOVED;
+    guest_thiscall(FN_COMPANION, hold->player + (uint32_t)offsetof(HeldPlayer, companion), 1, &place_va);
+}
+
+/* thiscall, plain ret; no result. The frame is the place, with two saved registers below it. */
+void movement_glue_hold_after_step(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 20u;
+    hold_after_step(GUEST(const HoldPlacing, g_ecx), entry - 12u);
+    g_esp = entry;
+    guest_return(0);
+}
+
+/* 0x00058D20: hold the player's body, or let it go: change the state machine over at once, unless it
+ * is in that state. Holding starts only from the let go state, and that test does not ask first
+ * whether there is a state at all (kept). */
+static void hold_switch(uint32_t hold_va, bool held)
+{
+    const HoldPlacing *hold = GUEST(const HoldPlacing, hold_va);
+    const uint32_t machine = hold_va + (uint32_t)offsetof(HoldStates, states);
+    const uint32_t wanted = held ? HOLD_STATE_HELD : HOLD_STATE_LET_GO;
+    const uint32_t step[2] = { hold_va, 0 };
+
+    if (held && GUEST_U32(hold->state) != HOLD_STATE_LET_GO)
+        return;
+    if (hold->state && GUEST_U32(hold->state) == wanted)
+        return;
+    if (guest_thiscall(STATES_FIND_VA, machine, 1, &wanted) & 0xFFu)
+        guest_thiscall(STATES_STEP_VA, machine, 2, step);
+}
+
+/* thiscall, one argument of which the low byte is tested, ret 4, two saved registers; no result */
+void movement_glue_hold_switch(void)
+{
+    const uint32_t entry = g_esp;
+    const bool held = (guest_arg(0) & 0xFFu) != 0;
+    g_esp = entry - 8u;
+    hold_switch(g_ecx, held);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* ---- six more methods of the owner, and one of the hold ----
+ * +0x18 and +0x20 are named by what the scripts' GetHeading and GetDistAbove answer (0x00052630). */
+typedef struct { float value, target, velocity, acceleration, stiffness, damping; } TurnSpring;
+_Static_assert(sizeof(TurnSpring) == 0x18, "TurnSpring size");
+typedef struct {
+    uint32_t   vtable;           /* +0x000  WalkingOwnerVtable */
+    uint8_t    unknown_0x004[0x0C];
+    float      ground_speed;     /* +0x010 */
+    uint32_t   unknown_0x014;
+    float      heading;          /* +0x018  in radians */
+    uint32_t   unknown_0x01C;
+    float      height;           /* +0x020  above what is below */
+    float      stamp;            /* +0x024 */
+    float      held_since;       /* +0x028 */
+    uint32_t   unknown_0x02C;
+    uint8_t    states[0x18];     /* +0x030  the state machine */
+    uint32_t   state;            /* +0x048 */
+    uint32_t   flags_obj;        /* +0x04C */
+    uint8_t    unknown_0x050[0x1C];
+    uint32_t   character;        /* +0x06C  WalkingCharacter * */
+    uint8_t    unknown_0x070[0x18];
+    uint32_t   movement;         /* +0x088  the jetpack's: JetpackVtable */
+    uint8_t    unknown_0x08C[0x154];
+    float      heading_shown;    /* +0x1E0 */
+    TurnSpring body, aim, twist, tilt, turning;                                            /* +0x1E4 */
+    TwistQuat  before[3];        /* +0x25C  the bones' rotations before they were turned */
+    uint8_t    has_before;       /* +0x28C */
+    uint8_t    unknown_0x28D[5];
+    uint8_t    turns_bones;      /* +0x292 */
+} WalkingOwner;
+_Static_assert(offsetof(WalkingOwner, state) == 0x48, "WalkingOwner layout");
+_Static_assert(offsetof(WalkingOwner, character) == 0x6C, "WalkingOwner layout");
+_Static_assert(offsetof(WalkingOwner, movement) == 0x88, "WalkingOwner layout");
+_Static_assert(offsetof(WalkingOwner, body) == 0x1E4, "WalkingOwner layout");
+_Static_assert(offsetof(WalkingOwner, before) == 0x25C, "WalkingOwner layout");
+_Static_assert(offsetof(WalkingOwner, turns_bones) == 0x292, "WalkingOwner layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t velocity;           /* +0x1C  (vec3 * out) */
+    uint8_t  unknown_0x20[0x14];
+    uint32_t set_heading;        /* +0x34  (radians) */
+    uint8_t  unknown_0x38[0x14];
+    uint32_t set_state;          /* +0x4C  (state, Lua reference) -> al */
+    uint32_t unknown_0x50;
+    uint32_t method_0x54;        /* +0x54  (Lua state, a number) */
+} WalkingOwnerVtable;
+_Static_assert(offsetof(WalkingOwnerVtable, set_state) == 0x4C, "WalkingOwnerVtable layout");
+_Static_assert(offsetof(WalkingOwnerVtable, method_0x54) == 0x54, "WalkingOwnerVtable layout");
+typedef struct {
+    uint32_t vtable;             /* +0x000  HeldCharacterVtable */
+    uint8_t  unknown_0x004[0x14];
+    uint32_t place;              /* +0x018  an interface: WalkingPlaceVtable */
+    uint32_t type;               /* +0x01C  WalkingType * */
+    uint8_t  unknown_0x020[8];
+    uint32_t model;              /* +0x028  TwistBody * */
+    uint8_t  unknown_0x02C[0x108];
+    uint32_t reset_0x134;        /* +0x134  told when the character is put somewhere */
+    uint32_t aiming;             /* +0x138  AimingPart * */
+    uint8_t  unknown_0x13C[0x1B0];
+    uint32_t mirror;             /* +0x2EC  the character he is shown as */
+    uint8_t  unknown_0x2F0[0x0C];
+    uint32_t is_mirrored;        /* +0x2FC */
+} WalkingCharacter;
+_Static_assert(offsetof(WalkingCharacter, reset_0x134) == 0x134, "WalkingCharacter layout");
+_Static_assert(offsetof(WalkingCharacter, mirror) == 0x2EC, "WalkingCharacter layout");
+_Static_assert(offsetof(WalkingCharacter, is_mirrored) == 0x2FC, "WalkingCharacter layout");
+typedef struct {
+    uint8_t unknown_0x000[0x1C4];
+    float   release_delay;       /* +0x1C4 */
+    float   held_most;           /* +0x1C8 */
+    uint8_t unknown_0x1CC[0x18];
+    float   held_height;         /* +0x1E4 */
+    uint8_t unknown_0x1E8[0x3C];
+    float   fall_fast;           /* +0x224 */
+    uint32_t unknown_0x228;
+    float   fall_height;         /* +0x22C */
+} WalkingType;
+_Static_assert(offsetof(WalkingType, held_height) == 0x1E4, "WalkingType layout");
+_Static_assert(offsetof(WalkingType, fall_height) == 0x22C, "WalkingType layout");
+
+static uint32_t walking_field(uint32_t base, size_t offset) { return base + (uint32_t)offset; }
+
+static void walking_velocity(uint32_t owner_va, uint32_t out)
+{
+    guest_thiscall(GUEST(const WalkingOwnerVtable, GUEST_U32(owner_va))->velocity, owner_va, 1, &out);
+}
+
+/* 0x00050A80: has the character left the ground, by more than the type's height (twice that while something is
+ * active on his upper body), or by 0.5 with the jetpack out? Then he goes to one of three states of falling by
+ * his vertical speed. Without the jetpack the stamp must have run out too. True when he does. */
+#define FN_UPPER_BODY_ACTIVE 0x0009D6B0u     /* thiscall on the character's +0x138; al: any_active */
+#define FN_JETPACK_IS_OUT    0x0007E570u     /* both: thiscall on the character; al */
+#define FN_JETPACK_THRUSTS   0x0007E590u
+#define FN_STATES_ASK        0x00074A00u     /* thiscall on the machine (owner, state, Lua reference) */
+#define FALL_TWICE           0x0024797Cu     /* 2.0f */
+#define FALL_STAMP_OVER      0x00229B08u     /* 1e-6f */
+enum { FALL_THRUSTING = 0xA0, FALL_SLOW = 0xAA, FALL_FAST = 0xB4 };
+#define SCRIPT_NO_FUNCTION   0xFFFFFFFEu
+typedef struct { float limit; MoverVector velocity; } FallFrame;                              /* 0x10 below */
+
+static bool fall_wanted(const WalkingOwner *owner, FallFrame *frame)
+{
+    const uint32_t character = owner->character;
+    frame->limit = GUEST(const WalkingType, GUEST(const WalkingCharacter, character)->type)->fall_height;
+    if (guest_thiscall(FN_UPPER_BODY_ACTIVE, GUEST(const WalkingCharacter, character)->aiming, 0, NULL) & 0xFFu)
+        frame->limit = (float)x87_mul(gfloat(FALL_TWICE), frame->limit);
+    if ((guest_thiscall(FN_JETPACK_IS_OUT, owner->character, 0, NULL) & 0xFFu) && owner->height > gfloat(GAME_FLOAT_HALF_VA))
+        return true;
+    return owner->stamp < gfloat(FALL_STAMP_OVER) && owner->height > frame->limit;
+}
+
+static uint32_t fall_state(const WalkingOwner *owner, float fast, float up)
+{
+    if (-fast > up)
+        return FALL_FAST;
+    if (!(up > fast) && !(guest_thiscall(FN_JETPACK_THRUSTS, owner->character, 0, NULL) & 0xFFu))
+        return FALL_SLOW;
+    return FALL_THRUSTING;
+}
+
+static bool walking_start_fall(uint32_t owner_va, uint32_t frame_va)
+{
+    const WalkingOwner *owner = GUEST(const WalkingOwner, owner_va);
+    FallFrame *frame = GUEST(FallFrame, frame_va);
+    const WalkingType *type = GUEST(const WalkingType, GUEST(const WalkingCharacter, owner->character)->type);
+    walking_velocity(owner_va, walking_field(frame_va, offsetof(FallFrame, velocity)));
+    if (!fall_wanted(owner, frame))
+        return false;
+    const uint32_t args[3] = { owner_va, fall_state(owner, type->fall_fast, frame->velocity.z), SCRIPT_NO_FUNCTION };
+    guest_thiscall(FN_STATES_ASK, walking_field(owner_va, offsetof(WalkingOwner, states)), 3, args);
+    return true;
+}
+
+/* thiscall, no arguments, plain ret, al; two saved registers below the frame: movement_owner_writes_decline */
+void movement_owner_glue_walking_start_fall(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(FallFrame);
+    g_esp = frame - 8u;
+    const bool falls = walking_start_fall(g_ecx, frame);
+    g_esp = entry;
+    g_eax = falls ? 1u : 0u;
+    guest_return(0);
+}
+
+/* 0x000510B0: before the step: measure the speed over the ground, see how long a held character is up in the air
+ * (longer than the type allows: the stamp is put back so far that he is let go), and give the bones that were
+ * turned (0x00057D50) what they had. The step's length is not used, and the velocity is asked for twice (kept). */
+#define FN_MIRROR_BONES      0x00041480u     /* thiscall on the mirror (key * middle, key * first, key * extra) */
+#define HELD_SINCE_UNSET     0x00226178u     /* 0.001f */
+#define BONE_MIDDLE          0xDB3BDC66u
+#define BONE_FIRST           0xBFB2B49Du
+#define BONE_EXTRA           0x8AFDF5E4u
+typedef struct { uint8_t unknown_0x00[0x0C]; float now; } WalkingWorld;                        /* +0x0C */
+typedef struct {
+    uint32_t    middle, first, extra;                 /* the bones' keys */
+    MoverVector velocity, unused_velocity;
+} BeforeStepFrame;
+_Static_assert(sizeof(BeforeStepFrame) == 0x24, "BeforeStepFrame size");
+
+static void walking_speed_measure(uint32_t owner_va, uint32_t frame_va)
+{
+    const MoverVector *velocity = &GUEST(const BeforeStepFrame, frame_va)->velocity;
+    walking_velocity(owner_va, walking_field(frame_va, offsetof(BeforeStepFrame, unused_velocity)));
+    walking_velocity(owner_va, walking_field(frame_va, offsetof(BeforeStepFrame, velocity)));
+    const uint32_t square = bits_of_float((float)x87_add(x87_mul(velocity->y, velocity->y), x87_mul(velocity->x, velocity->x)));
+    guest_call(FN_SQRTF, 0, 0, 1, &square);
+    GUEST(WalkingOwner, owner_va)->ground_speed = (float)guest_pop_st0();
+}
+
+static void walking_held_in_air(WalkingOwner *owner, const WalkingType *type, float now)
+{
+    const uint32_t character = owner->character;
+    if (!(guest_thiscall(GUEST(const HeldCharacterVtable, GUEST_U32(character))->is_held, character, 0, NULL) & 0xFFu))
+        return;
+    if (!(owner->height > type->held_height))
+        return;
+    if (owner->held_since < gfloat(HELD_SINCE_UNSET))
+        owner->held_since = now;
+    else if (x87_sub(now, owner->held_since) > type->held_most)
+        owner->stamp = -type->release_delay;
+}
+
+static void walking_bone_restore(uint32_t model, uint32_t key, const TwistQuat *before)
+{
+    const uint32_t record = key ? guest_thiscall(FN_OBJECT_RECORD, model, 1, &key) : 0;
+    if (record)
+        GUEST(TwistRecord, record)->rotation = *before;
+}
+
+static void walking_bones_restore(WalkingOwner *owner, uint32_t frame_va)
+{
+    const WalkingCharacter *character = GUEST(const WalkingCharacter, owner->character);
+    BeforeStepFrame *frame = GUEST(BeforeStepFrame, frame_va);
+    const uint32_t keys[3] = { walking_field(frame_va, offsetof(BeforeStepFrame, middle)),
+                               walking_field(frame_va, offsetof(BeforeStepFrame, first)),
+                               walking_field(frame_va, offsetof(BeforeStepFrame, extra)) };
+    const uint32_t model = character->model;
+    frame->middle = BONE_MIDDLE;
+    frame->first = BONE_FIRST;
+    frame->extra = BONE_EXTRA;
+    if (character->is_mirrored)
+        guest_thiscall(FN_MIRROR_BONES, character->mirror, 3, keys);
+    walking_bone_restore(model, frame->middle, &owner->before[0]);
+    walking_bone_restore(model, frame->first, &owner->before[1]);
+    walking_bone_restore(model, frame->extra, &owner->before[2]);
+    owner->has_before = 0;
+    if (GUEST(const TwistBody, model)->records)
+        GUEST(TwistBody, model)->flags |= TWISTED_POSE_CHANGED;
+}
+
+static void walking_before_step(uint32_t owner_va, uint32_t frame_va)
+{
+    WalkingOwner *owner = GUEST(WalkingOwner, owner_va);
+    const WalkingType *type = GUEST(const WalkingType, GUEST(const WalkingCharacter, owner->character)->type);
+    walking_speed_measure(owner_va, frame_va);
+    walking_held_in_air(owner, type, GUEST(const WalkingWorld, gu32(ENGINE_SINGLETON))->now);
+    if (owner->has_before)
+        walking_bones_restore(owner, frame_va);
+}
+
+/* thiscall (dt), ret 4; two saved registers below the frame; no result: movement_owner_writes_decline */
+void movement_owner_glue_walking_before_step(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(BeforeStepFrame);
+    g_esp = frame - 8u;
+    walking_before_step(g_ecx, frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00052630 (vtable 0x00229CA4): a script calls one of the character's functions that his mover answers: the
+ * twelve of the list at 0x00229D70, by the CRC of the name, and one more that is not in it. The arguments
+ * follow the object, or start at once when the first is no object. Returns how many results it pushed; a name it
+ * does not know leaves *handled 0. */
+#define SCRIPT_IS_OBJECT_VA      0x00139470u /* all: thiscall on the Lua state (index) */
+#define SCRIPT_IS_NIL_VA         0x00139490u
+#define SCRIPT_IS_NONE_VA        0x001394B0u
+#define SCRIPT_TO_INTEGER_VA     0x001394F0u
+#define SCRIPT_TO_NUMBER_VA      0x00139510u /* ST0 */
+#define SCRIPT_KEEP_VALUE_VA     0x00139530u /* -> a Lua reference */
+#define SCRIPT_TO_HASH_VA        0x001395A0u /* -> a string's hash */
+#define SCRIPT_COUNT_VA          0x001390A0u /* () -> how many there are */
+#define SCRIPT_PUSH_BOOLEAN_VA   0x001390D0u /* (a byte) */
+#define SCRIPT_PUSH_INTEGER_VA   0x00139100u
+#define SCRIPT_PUSH_NUMBER_VA    0x00139120u /* (float) */
+#define FN_JETPACK_CLOSE         0x0004FBF0u /* thiscall on the movement (): movement_request_closing */
+#define FN_LENGTH_VEC3           0x000D4E40u /* ecx = a vec3; ST0 */
+#define DEGREES_IN_RADIAN        0x00229CC8u
+#define RADIANS_IN_DEGREE        0x00225C1Cu
+enum {
+    SCRIPT_UNLISTED = 0x058CEE7B, SCRIPT_GET_VELOCITY = 0x1334EC10, SCRIPT_GET_SPEED = 0x2AF7F81E,
+    SCRIPT_SET_MOVE_STATE = 0x379016DA, SCRIPT_GET_MOVE_STATE = 0x5725AAA2, SCRIPT_GET_HEADING = 0x57B448D8,
+    SCRIPT_SET_POS = 0x5B177088, SCRIPT_SET_HEADING = 0x737619E2
+};
+#define SCRIPT_GET_BODY_TWIST    0x9FD533CDu
+#define SCRIPT_GET_DIST_ABOVE    0xA1175F1Bu
+#define SCRIPT_SET_JETPACK       0xAAAE1E1Fu
+#define SCRIPT_GET_3D_SPEED      0xFAC8C49Cu
+#define SCRIPT_SET_BODY_TWIST    0xFF608FB5u
+typedef struct { uint32_t name, lua, handled; } ScriptCallArguments;    /* the last is used as a scratch byte (kept) */
+typedef struct { uint8_t unknown_0x00[0x9C]; uint32_t open; } JetpackVtable;                   /* +0x9C  () */
+typedef struct { uint8_t unknown_0x00[0x4C]; uint32_t placed; } PlacedPartVtable;              /* +0x4C  () */
+typedef struct { uint32_t get, unknown_0x04, set, set_rotation; } WalkingPlaceVtable;          /* +0x08 (vec3 *, bool), +0x0C (quaternion *, bool) */
+
+static uint32_t script_ask(uint32_t lua, uint32_t routine_va, uint32_t value)
+{
+    return guest_thiscall(routine_va, lua, 1, &value);
+}
+
+static double script_number(uint32_t lua, uint32_t index)
+{
+    script_ask(lua, SCRIPT_TO_NUMBER_VA, index);
+    return guest_pop_st0();
+}
+
+static uint32_t script_push_number(uint32_t lua, float value)
+{
+    script_ask(lua, SCRIPT_PUSH_NUMBER_VA, bits_of_float(value));
+    return 1;
+}
+
+static uint32_t script_get_velocity(uint32_t owner_va, uint32_t lua, uint32_t vector_va)
+{
+    const MoverVector *velocity = GUEST(const MoverVector, vector_va);
+    walking_velocity(owner_va, vector_va);
+    script_push_number(lua, velocity->x);
+    script_push_number(lua, velocity->y);
+    script_push_number(lua, velocity->z);
+    return 3;
+}
+
+/* SetMoveState(state, [function]): the function is kept for when the state is over */
+static uint32_t script_set_move_state(uint32_t owner_va, uint32_t lua, uint32_t first, uint32_t scratch_va)
+{
+    const int32_t count = (int32_t)guest_thiscall(SCRIPT_COUNT_VA, lua, 0, NULL);
+    const uint32_t function = count >= (int32_t)(first + 1u) ? script_ask(lua, SCRIPT_KEEP_VALUE_VA, first + 1u) : SCRIPT_NO_FUNCTION;
+    const uint32_t vtable = GUEST_U32(owner_va);
+    *GUEST(uint32_t, scratch_va) = vtable;
+    const uint32_t args[2] = { script_ask(lua, SCRIPT_TO_INTEGER_VA, first), function };
+    *GUEST(uint8_t, scratch_va) = (uint8_t)guest_thiscall(GUEST(const WalkingOwnerVtable, vtable)->set_state, owner_va, 2, args);
+    script_ask(lua, SCRIPT_PUSH_BOOLEAN_VA, GUEST_U32(scratch_va));
+    return 1;
+}
+
+/* SetPos(x, y, z, [stop]): stop, unless a fourth is given and nil */
+static uint32_t script_set_pos(const WalkingOwner *owner, uint32_t lua, uint32_t first, uint32_t vector_va, uint32_t scratch_va)
+{
+    MoverVector *position = GUEST(MoverVector, vector_va);
+    uint8_t *stop = GUEST(uint8_t, scratch_va);
+    position->x = (float)script_number(lua, first);
+    position->y = (float)script_number(lua, first + 1u);
+    position->z = (float)script_number(lua, first + 2u);
+    *stop = 1;
+    if (!(script_ask(lua, SCRIPT_IS_NONE_VA, first + 3u) & 0xFFu))
+        *stop = (script_ask(lua, SCRIPT_IS_NIL_VA, first + 3u) & 0xFFu) == 0;
+    const uint32_t place = walking_field(owner->character, offsetof(WalkingCharacter, place));
+    const uint32_t args[2] = { vector_va, GUEST_U32(scratch_va) };
+    guest_thiscall(GUEST(const WalkingPlaceVtable, GUEST_U32(place))->set, place, 2, args);
+    const uint32_t part = GUEST(const WalkingCharacter, owner->character)->reset_0x134;
+    guest_thiscall(GUEST(const PlacedPartVtable, GUEST_U32(part))->placed, part, 0, NULL);
+    return 0;
+}
+
+static uint32_t script_set_heading(uint32_t owner_va, uint32_t lua, uint32_t first, uint32_t scratch_va)
+{
+    const double degrees = script_number(lua, first);
+    const uint32_t vtable = GUEST_U32(owner_va);
+    *GUEST(float, scratch_va) = (float)x87_mul(degrees, gfloat(RADIANS_IN_DEGREE));
+    const uint32_t heading = GUEST_U32(scratch_va);
+    guest_thiscall(GUEST(const WalkingOwnerVtable, vtable)->set_heading, owner_va, 1, &heading);
+    return 0;
+}
+
+/* SetJetPack(nil) puts the jetpack away, anything else takes it out */
+static uint32_t script_set_jetpack(const WalkingOwner *owner, uint32_t lua, uint32_t first)
+{
+    const bool away = (script_ask(lua, SCRIPT_IS_NIL_VA, first) & 0xFFu) != 0;
+    const uint32_t jetpack = owner->movement;
+    guest_thiscall(away ? FN_JETPACK_CLOSE : GUEST(const JetpackVtable, GUEST_U32(jetpack))->open, jetpack, 0, NULL);
+    return 0;
+}
+
+static uint32_t script_get_3d_speed(uint32_t owner_va, uint32_t lua, uint32_t vector_va)
+{
+    walking_velocity(owner_va, vector_va);
+    guest_thiscall(FN_LENGTH_VEC3, vector_va, 0, NULL);
+    return script_push_number(lua, (float)guest_pop_st0());
+}
+
+static uint32_t script_unlisted(uint32_t owner_va, uint32_t lua, uint32_t first)
+{
+    const uint32_t hash = script_ask(lua, SCRIPT_TO_HASH_VA, first), args[2] = { lua, hash };
+    guest_thiscall(GUEST(const WalkingOwnerVtable, GUEST_U32(owner_va))->method_0x54, owner_va, 2, args);
+    return 0;
+}
+
+static uint32_t walking_script_set(uint32_t owner_va, uint32_t name, uint32_t lua, uint32_t first, uint32_t handled_va,
+                                   uint32_t vector_va, uint32_t scratch_va)
+{
+    WalkingOwner *owner = GUEST(WalkingOwner, owner_va);
+    switch (name) {
+    case SCRIPT_UNLISTED:       return script_unlisted(owner_va, lua, first);
+    case SCRIPT_SET_MOVE_STATE: return script_set_move_state(owner_va, lua, first, scratch_va);
+    case SCRIPT_SET_POS:        return script_set_pos(owner, lua, first, vector_va, scratch_va);
+    case SCRIPT_SET_HEADING:    return script_set_heading(owner_va, lua, first, scratch_va);
+    case SCRIPT_SET_JETPACK:    return script_set_jetpack(owner, lua, first);
+    case SCRIPT_SET_BODY_TWIST:
+        owner->turns_bones = (script_ask(lua, SCRIPT_IS_NIL_VA, first) & 0xFFu) == 0;
+        return 0;
+    default:
+        *GUEST(uint8_t, handled_va) = 0;
+        return 0;
+    }
+}
+
+static uint32_t walking_script_call(uint32_t owner_va, const ScriptCallArguments *call, uint32_t vector_va, uint32_t scratch_va)
+{
+    const WalkingOwner *owner = GUEST(const WalkingOwner, owner_va);
+    const uint32_t name = call->name, lua = call->lua, handled = call->handled;
+    *GUEST(uint8_t, handled) = 1;
+    const uint32_t first = (script_ask(lua, SCRIPT_IS_OBJECT_VA, 1) & 0xFFu) ? 2 : 1;
+    switch (name) {
+    case SCRIPT_GET_VELOCITY:   return script_get_velocity(owner_va, lua, vector_va);
+    case SCRIPT_GET_SPEED:      return script_push_number(lua, owner->ground_speed);
+    case SCRIPT_GET_DIST_ABOVE: return script_push_number(lua, owner->height);
+    case SCRIPT_GET_3D_SPEED:   return script_get_3d_speed(owner_va, lua, vector_va);
+    case SCRIPT_GET_HEADING:
+        return script_push_number(lua, (float)x87_mul(owner->heading, gfloat(DEGREES_IN_RADIAN)));
+    case SCRIPT_GET_MOVE_STATE:
+        script_ask(lua, SCRIPT_PUSH_INTEGER_VA, owner->state);
+        return 1;
+    case SCRIPT_GET_BODY_TWIST:
+        script_ask(lua, SCRIPT_PUSH_BOOLEAN_VA, owner->turns_bones);
+        return 1;
+    default:
+        return walking_script_set(owner_va, name, lua, first, handled, vector_va, scratch_va);
+    }
+}
+
+/* thiscall (name's CRC, Lua state, bool * handled), ret 0xC, eax; a vec3 and four saved registers below the entry;
+ * it runs in a script and changes Lua's stack: movement_owner_writes_decline */
+void movement_owner_glue_walking_script_call(void)
+{
+    const uint32_t entry = g_esp, vector = entry - (uint32_t)sizeof(MoverVector);
+    const uint32_t scratch = entry + 4u + (uint32_t)offsetof(ScriptCallArguments, handled);
+    g_esp = vector - 16u;
+    const uint32_t results = walking_script_call(g_ecx, GUEST(const ScriptCallArguments, entry + 4u), vector, scratch);
+    g_esp = entry;
+    g_eax = results;
+    guest_return(sizeof(ScriptCallArguments));
+}
+
+/* 0x00057C10: start two clips of the character, one on each of the first two layers, and set how fast they run.
+ * When they are apart by more than a quarter of their length, the second is brought to where the first is. False
+ * when a clip did not start, unless that is all right (`anyway`); its speed is then left alone. */
+#define FN_CLIP_START        0x0007DDE0u     /* thiscall on the character (LayerClipStart); al: character_clip_start */
+#define FN_CLIP_SPEED        0x0007DED0u     /* thiscall on the character (float, layer): set_rec70_10 */
+#define FN_CLIP_SHARE        0x0007DF20u     /* thiscall on the character (share, layer) */
+#define CLIPS_APART          0x00228ED8u     /* 0.25f */
+typedef struct { uint8_t unknown_0x00[0x30]; float length; } PlayedClip;                       /* +0x30 */
+typedef struct { uint32_t clip, unknown_0x04; float time; uint8_t unknown_0x0C[0x64]; } PlayedLayer;
+_Static_assert(sizeof(PlayedLayer) == 0x70, "PlayedLayer size");
+typedef struct { uint32_t unknown_0x00[2], layers; } PlayedModel;                              /* +0x08  PlayedLayer[], or 0 */
+typedef struct {
+    uint32_t second_clip, mirror_clip[2], blend[2], speed;       /* the first clip is in edx */
+    union { uint8_t anyway; float share; } last;                 /* then the first clip's share (kept) */
+} TwoClipArguments;
+_Static_assert(sizeof(TwoClipArguments) == 0x1C, "TwoClipArguments size");
+
+static bool two_clips_start_one(uint32_t character, uint32_t clip, const TwoClipArguments *arguments, uint32_t layer)
+{
+    const uint32_t start[7] = { clip, arguments->mirror_clip[layer], layer, arguments->blend[layer], 0, 0, 0 };
+    const uint32_t speed[2] = { arguments->speed, layer };
+    if (!(guest_thiscall(FN_CLIP_START, character, 7, start) & 0xFFu) && !arguments->last.anyway)
+        return false;
+    guest_thiscall(FN_CLIP_SPEED, character, 2, speed);
+    return true;
+}
+
+static double played_share(const PlayedModel *model, uint32_t layer)
+{
+    if (!model->layers)
+        return 0.0;
+    const PlayedLayer *played = &GUEST(const PlayedLayer, model->layers)[layer];
+    if (!played->clip)
+        return gfloat(GAME_FLOAT_1_VA);
+    return x87_div(played->time, GUEST(const PlayedClip, played->clip)->length);
+}
+
+static bool two_clips_start(const WalkingOwner *owner, uint32_t first_clip, TwoClipArguments *arguments)
+{
+    const bool first = two_clips_start_one(owner->character, first_clip, arguments, 0);
+    const bool second = two_clips_start_one(owner->character, arguments->second_clip, arguments, 1);
+    const PlayedModel *model = GUEST(const PlayedModel, GUEST(const WalkingCharacter, owner->character)->model);
+    arguments->last.share = (float)played_share(model, 0);
+    const uint32_t apart = bits_of_float((float)x87_sub(played_share(model, 1), arguments->last.share));
+    guest_call(FN_ABS_F, 0, 0, 1, &apart);
+    if (guest_pop_st0() > gfloat(CLIPS_APART)) {
+        const uint32_t args[2] = { bits_of_float(arguments->last.share), 1 };
+        guest_thiscall(FN_CLIP_SHARE, owner->character, 2, args);
+    }
+    return first && second;
+}
+
+/* thiscall with the first clip in edx, seven arguments, ret 0x1C, al; three saved registers. The clip starts are
+ * calls that must not be made twice: movement_owner_writes_decline. */
+void movement_owner_glue_two_clips_start(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    const bool started = two_clips_start(GUEST(const WalkingOwner, g_ecx), g_edx, GUEST(TwoClipArguments, entry + 4u));
+    g_esp = entry;
+    g_eax = started ? 1u : 0u;
+    guest_return(sizeof(TwoClipArguments));
+}
+
+/* ---- nine states of the walking character's state machine ----
+ * The machine's table is at 0x002476F0: first number, last number, a word of flags, the handler. A handler gets the
+ * owner in ecx, the message in edx and where its answer goes as the one argument; no caller reads a result (0x00074130
+ * and 0x00074A00 look at the answer only). What the states are is read from what they do; the numbers are the game's:
+ *     0x14  standing      0x15, 0x17  standing with the upper body in use      0x1E  moving
+ *     0xAA  falling, slowly    0xBE  landing    0xE6  the jetpack's start    0xFA, 0xFE  moving, then something else
+ * Four messages have the scripts' names Enter, Exit, End (a clip's) and are known by them; the others are named by what
+ * is done with them here. */
+#define MOVER_ENTER          0x9E7EDF34u     /* "Enter" */
+#define MOVER_EXIT           0x37EC8C25u     /* "Exit" */
+#define MOVER_STEP           0xC48CFFA4u     /* the one in which a state looks whether it is time to go */
+#define MOVER_CLIP_EVENT     0xCEE59BD2u     /* something in a clip was reached: MoverMessage from +0x0C on */
+#define MOVER_ASK_LEAVE      0x2C4F6A80u     /* before a change: is it all right? */
+#define MOVER_ASK_REPLACE    0x768FCBA6u     /* the same, of the state that comes after */
+#define MOVER_UPPER_ENDED    0x976228F7u     /* what the upper body did is over (+0x08: a byte) */
+#define MOVER_UPPER_CHANGED  0xD3AF99D1u     /* it began or ended (+0x08: a byte) */
+#define CLIP_EVENT_END       0xB2C53B91u     /* "End" */
+#define CLIP_EVENT_82A742DC  0x82A742DCu
+#define FN_MOVER_SHARED      0x00055CF0u     /* what every state does with the rest: owner, message; (answer) */
+#define FN_STATES_GO         0x00074290u     /* thiscall on the machine (owner): change to the state asked for, or go back */
+#define FN_STARTS_TO_FALL    0x00050A80u     /* thiscall on the owner; al: walking_start_fall */
+#define FN_TWO_CLIPS         0x00057C10u     /* two_clips_start */
+#define FN_IDLE_START        0x000536B0u     /* owner, dl = only when it is time; (at once, clip for the second layer or 0) */
+#define FN_TURN_IN_PLACE     0x00053540u     /* owner, where a byte goes; al: a clip of turning was started */
+#define FN_LOCOMOTION_DRIVE  0x00056DC0u     /* owner, dl = start again; (clip for the second layer, drive that one): locomotion_drive */
+#define FN_ARMS_FULL         0x00080740u     /* all thiscall on the character. (); al: linked_flag_2c */
+#define FN_CLIP_OF_NAME      0x000809D0u     /* (name, 1): record_table_value */
+#define FN_CLIP_FOR_STATE    0x00080E50u     /* () -> IdleClips *: clip_for_state */
+#define FN_LAYER_CLIP        0x00052ED0u     /* (layer): record_70_field_4 */
+#define FN_PART_CLIPS_A      0x00080A40u     /* (where the lower clip goes, where the upper one goes); al: any */
+#define FN_PART_CLIPS_B      0x00080BF0u
+#define FN_PART_CLIPS_C      0x00080C90u
+#define FN_HOLDER_STOP       0x0009E510u     /* thiscall on the character's +0x138: ability_holder_stop */
+#define FN_HOLDER_STAMP      0x0009E0A0u     /* the same; ST0: activity_stamp_get */
+#define FN_TARGET_IS_LIVE    0x000A6F50u     /* thiscall on a target; al: target_ref_is_live */
+#define FN_HEADING_GAP       0x00057D20u     /* thiscall on the owner; ST0: mover_heading_gap */
+#define FN_JETPACK_RUN_OUT   0x000508F0u     /* thiscall on the owner; al: linked_flag_bit9_when_run_out */
+#define FN_GOING_ON_END      0x0004ED40u     /* thiscall on the character's +0x2E8 */
+#define FN_BLAST_START       0x00052DD0u     /* thiscall on the owner */
+#define FN_SINE              0x000D44D0u     /* (angle); ST0 */
+#define NO_VELOCITY_VA       0x00278BECu     /* a vector, 0 */
+#define JETPACK_KEEPS_HOLDER 0x00249788u     /* a byte: the jetpack does not stop what the hands do */
+#define RNG_VA               0x00278A58u
+#define FN_RNG_IN_RANGE      0x000D4300u     /* thiscall on the generator (float[2] *); ST0 */
+#define BLEND_LOWER          0x00247620u     /* 0.16f */
+#define BLEND_UPPER          0x00247624u     /* 0.23f */
+#define BLEND_JETPACK        0x0024763Cu     /* 0.09f */
+#define TURN_LEAST_STANDING  0x00229E14u     /* 0.0001f */
+#define TURN_LEAST_AIMING    0x00229E90u     /* 0.0001f */
+#define GAP_STANDING         0x00247AF0u     /* 8 degrees */
+#define GAP_MOVING           0x00247C00u     /* 6 degrees */
+#define JETPACK_SUPPLY_LEAST 0x00229E34u     /* 1e-6f */
+#define GAP_ON_ENTRY         0x3E32B8C3u     /* 10 degrees, whose sine is taken (kept: it is compared with an angle) */
+#define CLIP_LANDED          0x30CA43B9u
+#define MOVER_BAND_NONE      1000
+enum { MOVER_STAND = 0x14, MOVER_STAND_BUSY = 0x15, MOVER_STAND_16 = 0x16, MOVER_STAND_17 = 0x17, MOVER_STAND_18 = 0x18,
+       MOVER_MOVE = 0x1E, MOVER_START_MOVE = 0x20, MOVER_START_MOVE_BUSY = 0x21, MOVER_TARGET_NEXT = 0xFB };
+enum { HOLDER_KIND_3 = 3 };
+
+typedef struct {
+    uint32_t vtable, kind;       /* +0x00, +0x04 */
+    union { uint8_t flag; uint32_t state; } about;                                         /* +0x08  Enter: the state before */
+    uint32_t layer;              /* +0x0C  from here on: a clip's event */
+    uint32_t event;              /* +0x10 */
+    uint8_t  unknown_0x14[8];
+    uint32_t unknown_0x1C;       /* +0x1C  not 0: never looked at */
+    uint8_t  unknown_0x20[0x0C];
+    uint32_t model;              /* +0x2C  whose clip it is */
+} MoverMessage;
+_Static_assert(offsetof(MoverMessage, event) == 0x10, "MoverMessage layout");
+_Static_assert(offsetof(MoverMessage, unknown_0x1C) == 0x1C, "MoverMessage layout");
+_Static_assert(offsetof(MoverMessage, model) == 0x2C, "MoverMessage layout");
+typedef struct { uint8_t leave, replace; } MoverAnswer;
+
+/* WalkingOwner again, with what the states use past its named fields */
+typedef struct {
+    uint32_t vtable;             /* +0x000  StatedMoverVtable */
+    uint8_t  unknown_0x004[0x10];
+    float    turn_rate;          /* +0x014 */
+    uint8_t  unknown_0x018[8];
+    float    height;             /* +0x020 */
+    uint8_t  unknown_0x024[0x0C];
+    uint8_t  states[0x1C];       /* +0x030 */
+    uint32_t flags_obj;          /* +0x04C  MoverFlags *, or 0 */
+    uint8_t  unknown_0x050[0x1C];
+    uint32_t character;          /* +0x06C  StatedCharacter * */
+    uint8_t  unknown_0x070[0x18];
+    uint32_t jetpack;            /* +0x088  StatedJetpackVtable * at its start */
+    uint8_t  unknown_0x08C[0x11C];
+    uint32_t unknown_0x1A8;      /* +0x1A8  0 after the jetpack's start */
+    uint8_t  unknown_0x1AC[0x0C];
+    float    idle_until;         /* +0x1B8  on the world's clock */
+    int32_t  band;               /* +0x1BC  locomotion_drive's, 1000 = none */
+    uint8_t  unknown_0x1C0[0xCE];
+    uint8_t  is_held;            /* +0x28E  by two clips of its own */
+    uint8_t  unknown_0x28F;
+    uint8_t  band_set;           /* +0x290 */
+    uint8_t  unknown_0x291[0x0F];
+    float    speed;              /* +0x2A0  smoothed */
+} StatedMover;
+_Static_assert(offsetof(StatedMover, turn_rate) == 0x14, "StatedMover layout");
+_Static_assert(offsetof(StatedMover, states) == 0x30, "StatedMover layout");
+_Static_assert(offsetof(StatedMover, flags_obj) == 0x4C, "StatedMover layout");
+_Static_assert(offsetof(StatedMover, character) == 0x6C, "StatedMover layout");
+_Static_assert(offsetof(StatedMover, jetpack) == 0x88, "StatedMover layout");
+_Static_assert(offsetof(StatedMover, unknown_0x1A8) == 0x1A8, "StatedMover layout");
+_Static_assert(offsetof(StatedMover, band) == 0x1BC, "StatedMover layout");
+_Static_assert(offsetof(StatedMover, is_held) == 0x28E, "StatedMover layout");
+_Static_assert(offsetof(StatedMover, band_set) == 0x290, "StatedMover layout");
+_Static_assert(offsetof(StatedMover, speed) == 0x2A0, "StatedMover layout");
+typedef struct { uint8_t unknown_0x00[0x20]; uint32_t set_velocity; } StatedMoverVtable;      /* +0x20  (vec3) */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t flags; } MoverFlags;                        /* +0x08 */
+typedef struct {
+    uint8_t  unknown_0x00[0x94];
+    uint32_t is_out;             /* +0x94  (); al */
+    uint32_t is_starting;        /* +0x98  (); al */
+    uint32_t open;               /* +0x9C  () */
+    uint8_t  unknown_0xA0[8];
+    uint32_t supply;             /* +0xA8  (); ST0 */
+} StatedJetpackVtable;
+_Static_assert(offsetof(StatedJetpackVtable, supply) == 0xA8, "StatedJetpackVtable layout");
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t is_away; } StatedBodyVtable;            /* +0x48  (); al */
+typedef struct {
+    uint8_t  unknown_0x000[0x1C];
+    uint32_t type;               /* +0x01C  StatedMoverType * */
+    uint8_t  unknown_0x020[8];
+    uint32_t model;              /* +0x028  StatedModel * */
+    uint8_t  unknown_0x02C[0x90];
+    uint32_t body;               /* +0x0BC  an interface: StatedBodyVtable */
+    uint8_t  unknown_0x0C0[0x78];
+    uint32_t holder;             /* +0x138  StatedHolder * */
+    uint8_t  unknown_0x13C[0x1AC];
+    uint32_t going_on;           /* +0x2E8 */
+    uint32_t mirror;             /* +0x2EC  StatedCharacter * */
+    uint8_t  unknown_0x2F0[0x0C];
+    uint32_t is_mirrored;        /* +0x2FC */
+    uint8_t  unknown_0x300[0x5C];
+    uint32_t unknown_0x35C;      /* +0x35C */
+} StatedCharacter;
+_Static_assert(offsetof(StatedCharacter, body) == 0xBC, "StatedCharacter layout");
+_Static_assert(offsetof(StatedCharacter, holder) == 0x138, "StatedCharacter layout");
+_Static_assert(offsetof(StatedCharacter, mirror) == 0x2EC, "StatedCharacter layout");
+_Static_assert(offsetof(StatedCharacter, unknown_0x35C) == 0x35C, "StatedCharacter layout");
+typedef struct {
+    uint8_t  unknown_0x000[0x58];
+    uint32_t held;               /* +0x058 */
+    uint8_t  unknown_0x05C[0xAC];
+    uint8_t  target[0x28];       /* +0x108 */
+    uint8_t  other_target[0x8C]; /* +0x130 */
+    uint32_t kind;               /* +0x1BC */
+} StatedHolder;
+_Static_assert(offsetof(StatedHolder, target) == 0x108, "StatedHolder layout");
+_Static_assert(offsetof(StatedHolder, other_target) == 0x130, "StatedHolder layout");
+_Static_assert(offsetof(StatedHolder, kind) == 0x1BC, "StatedHolder layout");
+typedef struct {
+    uint8_t  unknown_0x000[0x1E4];
+    float    landed_height;      /* +0x1E4 */
+    uint8_t  unknown_0x1E8[0x30];
+    float    busy_time;          /* +0x218  how long after its last use the upper body counts as busy */
+    uint8_t  unknown_0x21C[0x0C];
+    float    landed_height_too;  /* +0x228 */
+    uint8_t  unknown_0x22C[0xB4];
+    float    idle_wait[2];       /* +0x2E0  between two idle clips, least and most */
+    uint8_t  unknown_0x2E8[0x14];
+    float    walk_speed;         /* +0x2FC  the slowest band's */
+    uint8_t  unknown_0x300[0x48];
+    float    walk_margin;        /* +0x348 */
+} StatedMoverType;
+_Static_assert(offsetof(StatedMoverType, busy_time) == 0x218, "StatedMoverType layout");
+_Static_assert(offsetof(StatedMoverType, landed_height_too) == 0x228, "StatedMoverType layout");
+_Static_assert(offsetof(StatedMoverType, idle_wait) == 0x2E0, "StatedMoverType layout");
+_Static_assert(offsetof(StatedMoverType, walk_speed) == 0x2FC, "StatedMoverType layout");
+_Static_assert(offsetof(StatedMoverType, walk_margin) == 0x348, "StatedMoverType layout");
+typedef struct { uint32_t clip, name; uint8_t unknown_0x08[0x68]; } StatedLayer;
+_Static_assert(sizeof(StatedLayer) == 0x70, "StatedLayer size");
+typedef struct { uint32_t unknown_0x00[2], layers; } StatedModel;                              /* +0x08  StatedLayer[], or 0 */
+typedef struct { uint32_t count, lower, upper; } IdleClips;                                    /* the first of its pairs */
+typedef struct { uint32_t lower, upper; } PartClips;
+
+static const StatedCharacter *mover_character(const StatedMover *m) { return GUEST(const StatedCharacter, m->character); }
+static const StatedMoverType *mover_type(const StatedMover *m) { return GUEST(const StatedMoverType, mover_character(m)->type); }
+static bool mover_ask(uint32_t routine, uint32_t self) { return (guest_thiscall(routine, self, 0, NULL) & 0xFFu) != 0; }
+
+static void mover_answer(uint32_t answer_va)
+{
+    MoverAnswer *answer = GUEST(MoverAnswer, answer_va);
+    answer->leave = 1;
+    answer->replace = 1;
+}
+
+static void mover_shared(uint32_t owner_va, uint32_t message_va, uint32_t answer)
+{
+    guest_call(FN_MOVER_SHARED, owner_va, message_va, 1, &answer);
+}
+
+static void mover_state_ask(uint32_t owner_va, uint32_t state)
+{
+    const uint32_t args[3] = { owner_va, state, SCRIPT_NO_FUNCTION };
+    guest_thiscall(FN_STATES_ASK, walking_field(owner_va, offsetof(StatedMover, states)), 3, args);
+}
+
+static void mover_states_go(uint32_t owner_va)
+{
+    guest_thiscall(FN_STATES_GO, walking_field(owner_va, offsetof(StatedMover, states)), 1, &owner_va);
+}
+
+/* of the register that says `when_due` / `again` the original sets the low byte only, and only that is read */
+static void mover_idle_start(uint32_t owner_va, bool when_due, uint32_t at_once, uint32_t upper_clip)
+{
+    const uint32_t args[2] = { at_once, upper_clip };
+    guest_call(FN_IDLE_START, owner_va, when_due, 2, args);
+}
+
+static void mover_locomotion(uint32_t owner_va, bool again, uint32_t upper_clip)
+{
+    const uint32_t args[2] = { upper_clip, 1 };
+    guest_call(FN_LOCOMOTION_DRIVE, owner_va, again, 2, args);
+}
+
+/* two_clips_start with each layer's clip mirrored by the other's, at normal speed */
+static void mover_clips(uint32_t owner_va, PartClips clips, float blend_lower, float blend_upper)
+{
+    const uint32_t args[7] = { clips.upper, clips.lower, clips.upper, bits_of_float(blend_lower), bits_of_float(blend_upper),
+                               bits_of_float(1.0f), 0 };
+    guest_call(FN_TWO_CLIPS, owner_va, clips.lower, 7, args);
+}
+
+static bool mover_part_clips(uint32_t routine, const StatedMover *m, uint32_t lower_va, uint32_t upper_va)
+{
+    const uint32_t args[2] = { lower_va, upper_va };
+    return (guest_thiscall(routine, m->character, 2, args) & 0xFFu) != 0;
+}
+
+static double mover_abs(float value)
+{
+    const uint32_t bits = bits_of_float(value);
+    guest_call(FN_ABS_F, 0, 0, 1, &bits);
+    return guest_pop_st0();
+}
+
+static double mover_heading_gap_of(uint32_t owner_va)
+{
+    guest_thiscall(FN_HEADING_GAP, owner_va, 0, NULL);
+    return guest_pop_st0();
+}
+
+/* the end of a clip on that layer of the model he is shown by? */
+static bool mover_clip_event(const StatedMover *m, const MoverMessage *message, uint32_t layer)
+{
+    const StatedCharacter *c = mover_character(m);
+    if (c->is_mirrored)
+        c = GUEST(const StatedCharacter, c->mirror);
+    return message->model == c->model && message->layer == layer && !message->unknown_0x1C;
+}
+
+static bool mover_clip_ended(const StatedMover *m, const MoverMessage *message, uint32_t layer)
+{
+    return mover_clip_event(m, message, layer) && message->event == CLIP_EVENT_END;
+}
+
+/* moving faster than a standing character may (standing), or turning */
+static bool mover_starts_to_move(const StatedMover *m, const StatedMoverType *type)
+{
+    return x87_add(type->walk_margin, type->walk_speed) < m->speed || mover_abs(m->turn_rate) > gfloat(TURN_LEAST_STANDING);
+}
+
+/* 0x000537E0: state 0x14, standing. Entered, it starts the idle clips of what he holds (or the two of being held),
+ * sets when the next may come, and stops him. While it lasts: falling, moving or turning ends it; turned by
+ * enough from where he should face, a clip of turning is started; an idle clip that ended or is gone is followed
+ * by the next. */
+typedef struct { uint32_t blend_upper, blend_lower; float wait[2]; } StandFrame;               /* 0x10 below */
+
+static PartClips stand_idle_clips(StatedMover *m, const StatedMoverType *type, uint32_t frame_va, float *slot)
+{
+    StandFrame *f = GUEST(StandFrame, frame_va);
+    const uint32_t range = walking_field(frame_va, offsetof(StandFrame, wait));
+    const IdleClips *idle = GUEST(const IdleClips, guest_thiscall(FN_CLIP_FOR_STATE, m->character, 0, NULL));
+    PartClips clips;
+    *slot = engine()->clock;
+    f->wait[0] = type->idle_wait[0];
+    f->wait[1] = type->idle_wait[1];
+    guest_thiscall(FN_RNG_IN_RANGE, RNG_VA, 1, &range);
+    m->idle_until = (float)x87_add(guest_pop_st0(), *slot);
+    const uint32_t upper = idle->upper;
+    clips.lower = guest_thiscall(FN_CLIP_OF_NAME, m->character, 2, (const uint32_t[2]){ idle->lower, 1 });
+    clips.upper = guest_thiscall(FN_CLIP_OF_NAME, m->character, 2, (const uint32_t[2]){ upper, 1 });
+    return clips;
+}
+
+static void stand_enter(uint32_t owner_va, uint32_t frame_va, float *slot)
+{
+    StatedMover *m = GUEST(StatedMover, owner_va);
+    StandFrame *f = GUEST(StandFrame, frame_va);
+    const uint32_t stop = NO_VELOCITY_VA;
+    PartClips clips = { 0x8506ACDDu, 0x7AE6BAABu };
+    f->blend_lower = gu32(BLEND_LOWER);
+    f->blend_upper = gu32(BLEND_UPPER);
+    if (!m->is_held)
+        clips = stand_idle_clips(m, mover_type(m), frame_va, slot);
+    mover_clips(owner_va, clips, gfloat(walking_field(frame_va, offsetof(StandFrame, blend_lower))),
+                gfloat(walking_field(frame_va, offsetof(StandFrame, blend_upper))));
+    guest_thiscall(GUEST(const StatedMoverVtable, m->vtable)->set_velocity, owner_va, 1, &stop);
+}
+
+static void stand_step(uint32_t owner_va, const StatedMoverType *type, uint32_t slot_va)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    const uint32_t layer = 0;
+    if (mover_ask(FN_STARTS_TO_FALL, owner_va))
+        return;
+    if (mover_starts_to_move(m, type)) {
+        mover_states_go(owner_va);
+        return;
+    }
+    *GUEST(uint8_t, slot_va) = 0;
+    if (guest_call(FN_TURN_IN_PLACE, owner_va, slot_va, 0, NULL) & 0xFFu)
+        return;
+    if (*GUEST(const uint8_t, slot_va) || !guest_thiscall(FN_LAYER_CLIP, m->character, 1, &layer))
+        mover_idle_start(owner_va, false, 0, 0);
+}
+
+static void mover_state_14_message(uint32_t owner_va, uint32_t message_va, uint32_t slot_va, uint32_t frame_va)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    const MoverMessage *message = GUEST(const MoverMessage, message_va);
+    const StatedMoverType *type = mover_type(m);
+
+    switch (message->kind) {
+    case MOVER_UPPER_ENDED:
+        mover_idle_start(owner_va, false, 1, 0);
+        break;
+    case MOVER_ASK_REPLACE:
+        mover_answer(gu32(slot_va));
+        break;
+    case MOVER_ENTER:
+        stand_enter(owner_va, frame_va, GUEST(float, slot_va));
+        break;
+    case MOVER_CLIP_EVENT:
+        if (mover_clip_ended(m, message, 0))
+            mover_idle_start(owner_va, false, 0, 0);
+        else if (mover_clip_event(m, message, 0) && message->event == CLIP_EVENT_82A742DC)
+            mover_idle_start(owner_va, true, 0, 0);
+        break;
+    case MOVER_STEP:
+        stand_step(owner_va, type, slot_va);
+        break;
+    default:
+        mover_shared(owner_va, message_va, gu32(slot_va));
+        break;
+    }
+}
+
+/* All nine: the owner in ecx, the message in edx, one argument, ret 4, no result. They start clips and change states:
+ * movement_owner_writes_decline. This one: 0x10 bytes of locals and two saved registers. */
+void movement_owner_glue_mover_state_14_message(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(StandFrame);
+    g_esp = frame - 8u;
+    mover_state_14_message(g_ecx, g_edx, entry + 4u, frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00053A00: state 0x15, standing while the upper body is in use, with the clips for that. When there are none,
+ * and when they or the use end, state 0x17 follows. */
+static void stand_busy_enter(uint32_t owner_va, const MoverMessage *message, uint32_t slot_va, uint32_t lower_va)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    GUEST(StatedCharacter, m->character)->unknown_0x35C = 0;
+    if (message->about.state == MOVER_START_MOVE_BUSY)
+        return;
+    if (!mover_part_clips(FN_PART_CLIPS_A, m, lower_va, slot_va)) {
+        mover_state_ask(owner_va, MOVER_STAND_17);
+        return;
+    }
+    mover_clips(owner_va, (PartClips){ gu32(lower_va), gu32(slot_va) }, gfloat(BLEND_LOWER), gfloat(BLEND_UPPER));
+}
+
+static void stand_busy_step(uint32_t owner_va, const StatedMoverType *type)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    const uint32_t holder = mover_character(m)->holder, layer = 1;
+    if (mover_ask(FN_STARTS_TO_FALL, owner_va)) {
+        guest_thiscall(FN_HOLDER_STOP, holder, 0, NULL);
+        return;
+    }
+    if (mover_starts_to_move(m, type))
+        mover_state_ask(owner_va, MOVER_START_MOVE_BUSY);
+    else if (mover_heading_gap_of(owner_va) < gfloat(GAP_STANDING) && !guest_thiscall(FN_LAYER_CLIP, m->character, 1, &layer))
+        mover_state_ask(owner_va, MOVER_STAND_17);
+}
+
+static void mover_state_15_message(uint32_t owner_va, uint32_t message_va, uint32_t slot_va, uint32_t lower_va)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    const MoverMessage *message = GUEST(const MoverMessage, message_va);
+    const StatedMoverType *type = mover_type(m);
+
+    switch (message->kind) {
+    case MOVER_UPPER_ENDED:
+        mover_idle_start(owner_va, false, 1, 0);
+        mover_state_ask(owner_va, MOVER_STAND_17);
+        break;
+    case MOVER_ASK_LEAVE:
+        if (GUEST(const StatedHolder, mover_character(m)->holder)->held)
+            mover_answer(gu32(slot_va));
+        break;
+    case MOVER_ASK_REPLACE:
+        mover_answer(gu32(slot_va));
+        break;
+    case MOVER_ENTER:
+        stand_busy_enter(owner_va, message, slot_va, lower_va);
+        break;
+    case MOVER_CLIP_EVENT:
+        if (mover_clip_ended(m, message, 1))
+            mover_state_ask(owner_va, MOVER_STAND_17);
+        break;
+    case MOVER_STEP:
+        stand_busy_step(owner_va, type);
+        break;
+    default:
+        mover_shared(owner_va, message_va, gu32(slot_va));
+        break;
+    }
+}
+
+/* one word of locals, two saved registers */
+void movement_owner_glue_mover_state_15_message(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 12u;
+    mover_state_15_message(g_ecx, g_edx, entry + 4u, entry - 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00053BF0: state 0x17, standing after the upper body was in use. In use again: state 0x16. Not used for the type's
+ * time: state 0x18 where there are clips for it, else back to 0x14. */
+typedef struct { uint32_t first, second; } AfterUseFrame;                                      /* 8 below */
+
+/* which of the two words is the lower clip's differs between the two places that ask (kept) */
+static void after_use_ended(uint32_t owner_va, uint32_t slot_va, uint32_t frame_va)
+{
+    const uint32_t lower_va = walking_field(frame_va, offsetof(AfterUseFrame, first));
+    if (mover_part_clips(FN_PART_CLIPS_B, GUEST(const StatedMover, owner_va), lower_va, slot_va))
+        mover_clips(owner_va, (PartClips){ gu32(lower_va), gu32(slot_va) }, 0.0f, 0.0f);
+    else
+        mover_idle_start(owner_va, false, 1, 0);
+}
+
+static void after_use_stay(uint32_t owner_va, uint32_t slot_va, uint32_t frame_va)
+{
+    const uint32_t lower_va = walking_field(frame_va, offsetof(AfterUseFrame, second));
+    const uint32_t upper_va = walking_field(frame_va, offsetof(AfterUseFrame, first));
+    if (mover_part_clips(FN_PART_CLIPS_B, GUEST(const StatedMover, owner_va), lower_va, upper_va))
+        mover_clips(owner_va, (PartClips){ gu32(lower_va), gu32(upper_va) }, gfloat(BLEND_LOWER), gfloat(BLEND_UPPER));
+    else if (!(guest_call(FN_TURN_IN_PLACE, owner_va, slot_va, 0, NULL) & 0xFFu))
+        mover_idle_start(owner_va, false, 0, gu32(upper_va));
+}
+
+static void after_use_step(uint32_t owner_va, const StatedMoverType *type, uint32_t slot_va, uint32_t frame_va)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    uint32_t holder = mover_character(m)->holder;
+    if (mover_ask(FN_STARTS_TO_FALL, owner_va)) {
+        guest_thiscall(FN_HOLDER_STOP, holder, 0, NULL);
+        return;
+    }
+    holder = mover_character(m)->holder;
+    if (mover_ask(FN_UPPER_BODY_ACTIVE, holder)) {
+        mover_state_ask(owner_va, MOVER_STAND_16);
+        return;
+    }
+    *GUEST(float, slot_va) = engine()->clock;
+    guest_thiscall(FN_HOLDER_STAMP, holder, 0, NULL);
+    if (x87_sub(gfloat(slot_va), guest_pop_st0()) > type->busy_time) {
+        const uint32_t lower_va = walking_field(frame_va, offsetof(AfterUseFrame, second));
+        mover_state_ask(owner_va, mover_part_clips(FN_PART_CLIPS_B, m, lower_va, slot_va) ? MOVER_STAND_18 : MOVER_STAND);
+    } else if (mover_starts_to_move(m, type)) {
+        mover_state_ask(owner_va, MOVER_START_MOVE);
+    } else {
+        after_use_stay(owner_va, slot_va, frame_va);
+    }
+}
+
+static void mover_state_17_message(uint32_t owner_va, uint32_t message_va, uint32_t slot_va, uint32_t frame_va)
+{
+    const MoverMessage *message = GUEST(const MoverMessage, message_va);
+    const StatedMoverType *type = mover_type(GUEST(const StatedMover, owner_va));
+
+    switch (message->kind) {
+    case MOVER_ENTER:
+        break;
+    case MOVER_ASK_REPLACE:
+        mover_answer(gu32(slot_va));
+        break;
+    case MOVER_UPPER_ENDED:
+        if (message->about.flag)
+            mover_idle_start(owner_va, false, 1, 0);
+        else
+            after_use_ended(owner_va, slot_va, frame_va);
+        break;
+    case MOVER_UPPER_CHANGED:
+        if (message->about.flag)
+            mover_state_ask(owner_va, MOVER_STAND_16);
+        break;
+    case MOVER_STEP:
+        after_use_step(owner_va, type, slot_va, frame_va);
+        break;
+    default:
+        mover_shared(owner_va, message_va, gu32(slot_va));
+        break;
+    }
+}
+
+/* two words of locals, two saved registers; the step saves one more */
+void movement_owner_glue_mover_state_17_message(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(AfterUseFrame);
+    g_esp = frame - 8u;
+    mover_state_17_message(g_ecx, g_edx, entry + 4u, frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00057220: state 0x1E, moving: locomotion_drive every step, until he is as slow as one who stands. */
+static void mover_state_1e_message(uint32_t owner_va, uint32_t message_va, uint32_t answer)
+{
+    StatedMover *m = GUEST(StatedMover, owner_va);
+    const StatedMoverType *type = mover_type(m);
+
+    switch (GUEST(const MoverMessage, message_va)->kind) {
+    case MOVER_UPPER_ENDED:
+        mover_locomotion(owner_va, true, 0);
+        break;
+    case MOVER_ASK_REPLACE:
+        mover_answer(answer);
+        break;
+    case MOVER_ENTER:
+        m->band = MOVER_BAND_NONE;
+        m->band_set = 0;
+        break;
+    case MOVER_UPPER_CHANGED:
+        mover_locomotion(owner_va, false, 0);
+        break;
+    case MOVER_STEP:
+        mover_locomotion(owner_va, false, 0);
+        if (!mover_ask(FN_STARTS_TO_FALL, owner_va) && m->speed < type->walk_speed)
+            mover_states_go(owner_va);
+        break;
+    default:
+        mover_shared(owner_va, message_va, answer);
+        break;
+    }
+}
+
+/* two saved registers */
+void movement_owner_glue_mover_state_1e_message(void)
+{
+    const uint32_t entry = g_esp, answer = guest_arg(0);
+    g_esp = entry - 8u;
+    mover_state_1e_message(g_ecx, g_edx, answer);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000549A0: state 0xE6, the jetpack is taken out. Entered, it is told to open and the clips for it start; what the
+ * hands do is stopped unless the game's switch keeps it. The state may not be left while the jetpack cannot run. */
+static bool jetpack_may_leave(const StatedMover *m)
+{
+    const uint32_t flags = m->flags_obj ? GUEST(const MoverFlags, m->flags_obj)->flags : 0;
+    if (flags & 2u)
+        return false;
+    const uint32_t body = walking_field(m->character, offsetof(StatedCharacter, body));
+    if (mover_ask(GUEST(const StatedBodyVtable, gu32(body))->is_away, body))
+        return false;
+    guest_thiscall(GUEST(const StatedJetpackVtable, gu32(m->jetpack))->supply, m->jetpack, 0, NULL);
+    return guest_pop_st0() > gfloat(JETPACK_SUPPLY_LEAST);
+}
+
+static void jetpack_start_enter(uint32_t owner_va)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    guest_thiscall(GUEST(const StatedJetpackVtable, gu32(m->jetpack))->open, m->jetpack, 0, NULL);
+    const PartClips clips = mover_ask(FN_ARMS_FULL, m->character) ? (PartClips){ 0x5A571652u, 0xC6167482u }
+                                                                  : (PartClips){ 0xA653FE1Bu, 0x3A129CCBu };
+    const uint32_t args[7] = { clips.upper, 0x69B2FF85u, 0, bits_of_float(0.2f), gu32(BLEND_JETPACK), bits_of_float(1.0f), 0 };
+    guest_call(FN_TWO_CLIPS, owner_va, clips.lower, 7, args);
+    guest_thiscall(FN_GOING_ON_END, walking_field(m->character, offsetof(StatedCharacter, going_on)), 0, NULL);
+    if (!*GUEST(const uint8_t, JETPACK_KEEPS_HOLDER))
+        guest_thiscall(FN_HOLDER_STOP, mover_character(m)->holder, 0, NULL);
+}
+
+static void mover_state_e6_message(uint32_t owner_va, uint32_t message_va, uint32_t answer)
+{
+    StatedMover *m = GUEST(StatedMover, owner_va);
+
+    switch (GUEST(const MoverMessage, message_va)->kind) {
+    case MOVER_ASK_LEAVE:
+        if (!mover_ask(FN_JETPACK_RUN_OUT, owner_va))
+            GUEST(MoverAnswer, answer)->leave = 0;
+        else if (jetpack_may_leave(m))
+            GUEST(MoverAnswer, answer)->leave = 1;
+        break;
+    case MOVER_EXIT:
+        m->unknown_0x1A8 = 0;
+        break;
+    case MOVER_ENTER:
+        jetpack_start_enter(owner_va);
+        break;
+    case MOVER_STEP:
+        if (!mover_ask(GUEST(const StatedJetpackVtable, gu32(m->jetpack))->is_starting, m->jetpack))
+            mover_states_go(owner_va);
+        break;
+    default:
+        mover_shared(owner_va, message_va, answer);
+        break;
+    }
+}
+
+/* one saved register */
+void movement_owner_glue_mover_state_e6_message(void)
+{
+    const uint32_t entry = g_esp, answer = guest_arg(0);
+    g_esp = entry - 4u;
+    mover_state_e6_message(g_ecx, g_edx, answer);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00055050: state 0xAA, falling slowly, with other clips when the jetpack is out. Near the ground it is over; when
+ * the clip ends first, state 0xB4 follows. */
+static PartClips falling_clips(const StatedMover *m)
+{
+    const bool jetpack = mover_ask(GUEST(const StatedJetpackVtable, gu32(m->jetpack))->is_out, m->jetpack);
+    const bool arms_full = mover_ask(FN_ARMS_FULL, m->character);
+    if (jetpack)
+        return arms_full ? (PartClips){ 0x5A571652u, 0xC6167482u } : (PartClips){ 0xA653FE1Bu, 0x3A129CCBu };
+    return arms_full ? (PartClips){ 0xA1ACAE11u, 0x3DEDCCC1u } : (PartClips){ 0xB778CD13u, 0x2B39AFC3u };
+}
+
+static void mover_state_aa_message(uint32_t owner_va, uint32_t message_va, uint32_t answer)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    const MoverMessage *message = GUEST(const MoverMessage, message_va);
+    const StatedMoverType *type = mover_type(m);
+    const PartClips clips = falling_clips(m);
+
+    switch (message->kind) {
+    case MOVER_ENTER:
+        mover_clips(owner_va, clips, 0.04f, 0.08f);
+        if (!*GUEST(const uint8_t, JETPACK_KEEPS_HOLDER))
+            guest_thiscall(FN_HOLDER_STOP, mover_character(m)->holder, 0, NULL);
+        break;
+    case MOVER_STEP:
+        mover_clips(owner_va, clips, 0.04f, 0.08f);
+        if (m->height < type->landed_height || m->height < type->landed_height_too)
+            mover_states_go(owner_va);
+        break;
+    case MOVER_CLIP_EVENT:
+        if (mover_clip_ended(m, message, 0))
+            mover_state_ask(owner_va, FALL_FAST);
+        break;
+    default:
+        mover_shared(owner_va, message_va, answer);
+        break;
+    }
+}
+
+/* three saved registers */
+void movement_owner_glue_mover_state_aa_message(void)
+{
+    const uint32_t entry = g_esp, answer = guest_arg(0);
+    g_esp = entry - 12u;
+    mover_state_aa_message(g_ecx, g_edx, answer);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000551D0: state 0xBE, landing: clips by whether he moves, and the blast under the jetpack if it is wanted. It is
+ * over when the clip ends, or in one of the clips as soon as he moves. */
+static void landing_enter(uint32_t owner_va, const StatedMover *m, const StatedMoverType *type)
+{
+    PartClips clips;
+    if (m->speed < type->walk_speed)
+        clips = mover_ask(FN_ARMS_FULL, m->character) ? (PartClips){ 0xF79BF5B9u, 0x6BDA9769u }
+                                                      : (PartClips){ 0x9264B87Fu, 0x0E25DAAFu };
+    else
+        clips = mover_ask(FN_ARMS_FULL, m->character) ? (PartClips){ 0xF56E62D2u, 0x692F0002u }
+                                                      : (PartClips){ 0x3B80B012u, 0xA7C1D2C2u };
+    mover_clips(owner_va, clips, 0.04f, 0.2f);
+    guest_thiscall(FN_BLAST_START, owner_va, 0, NULL);
+}
+
+static bool landing_may_move(const StatedMover *m, const StatedMoverType *type)
+{
+    const uint32_t layers = GUEST(const StatedModel, mover_character(m)->model)->layers;
+    if (!layers || !GUEST(const StatedLayer, layers)->clip || GUEST(const StatedLayer, layers)->name != CLIP_LANDED)
+        return false;
+    return m->speed > type->walk_speed;
+}
+
+static void mover_state_be_message(uint32_t owner_va, uint32_t message_va, uint32_t answer)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    const MoverMessage *message = GUEST(const MoverMessage, message_va);
+    const StatedMoverType *type = mover_type(m);
+
+    switch (message->kind) {
+    case MOVER_ENTER:
+        landing_enter(owner_va, m, type);
+        break;
+    case MOVER_STEP:
+        if (landing_may_move(m, type))
+            mover_states_go(owner_va);
+        break;
+    case MOVER_CLIP_EVENT:
+        if (mover_clip_ended(m, message, 0))
+            mover_states_go(owner_va);
+        break;
+    default:
+        mover_shared(owner_va, message_va, answer);
+        break;
+    }
+}
+
+/* two saved registers */
+void movement_owner_glue_mover_state_be_message(void)
+{
+    const uint32_t entry = g_esp, answer = guest_arg(0);
+    g_esp = entry - 8u;
+    mover_state_be_message(g_ecx, g_edx, answer);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000553F0: state 0xFA: the legs move while the upper body plays the clip of what he does to a target. Without a
+ * live target it is over (state 0x20); once he faces it and that clip is not playing, state 0xFB follows when the
+ * holder's kind is 3, else 0x20. */
+typedef struct { float sine; uint32_t upper, lower; } TargetFrame;                             /* 0xC below */
+
+static bool target_clips(const StatedMover *m, uint32_t frame_va)
+{
+    return mover_part_clips(FN_PART_CLIPS_A, m, walking_field(frame_va, offsetof(TargetFrame, lower)),
+                            walking_field(frame_va, offsetof(TargetFrame, upper)));
+}
+
+static void target_enter(uint32_t owner_va, float *slot, uint32_t frame_va)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    TargetFrame *f = GUEST(TargetFrame, frame_va);
+    const uint32_t angle = GAP_ON_ENTRY;
+    GUEST(StatedCharacter, m->character)->unknown_0x35C = 0;
+    if (!target_clips(m, frame_va))
+        return;
+    *slot = (float)mover_heading_gap_of(owner_va);
+    guest_call(FN_SINE, 0, 0, 1, &angle);
+    f->sine = (float)guest_pop_st0();
+    if (!(mover_abs(*slot) > f->sine))
+        mover_locomotion(owner_va, false, f->upper);
+}
+
+static uint32_t target_upper_playing(const StatedMover *m)
+{
+    const uint32_t layers = GUEST(const StatedModel, mover_character(m)->model)->layers;
+    return layers && GUEST(const StatedLayer, layers)[1].clip ? GUEST(const StatedLayer, layers)[1].name : 0;
+}
+
+static bool target_is_live(uint32_t holder)
+{
+    const uint32_t first = walking_field(holder, offsetof(StatedHolder, target));
+    return mover_ask(FN_TARGET_IS_LIVE,
+                     mover_ask(FN_TARGET_IS_LIVE, first) ? first : walking_field(holder, offsetof(StatedHolder, other_target)));
+}
+
+static void target_step(uint32_t owner_va, float *slot, uint32_t frame_va)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    const TargetFrame *f = GUEST(const TargetFrame, frame_va);
+    const uint32_t holder = mover_character(m)->holder;
+    uint32_t next = MOVER_START_MOVE;
+    if (target_is_live(holder)) {
+        target_clips(m, frame_va);
+        *slot = (float)mover_heading_gap_of(owner_va);
+        const uint32_t playing = target_upper_playing(m);
+        const bool faces = mover_abs(*slot) < gfloat(GAP_MOVING);
+        if (!faces || (playing && playing == f->upper)) {
+            mover_locomotion(owner_va, false, f->upper);
+            return;
+        }
+        if (GUEST(const StatedHolder, holder)->kind == HOLDER_KIND_3)
+            next = MOVER_TARGET_NEXT;
+    }
+    mover_state_ask(owner_va, next);
+    mover_states_go(owner_va);
+}
+
+static void mover_state_fa_message(uint32_t owner_va, uint32_t message_va, uint32_t slot_va, uint32_t frame_va)
+{
+    switch (GUEST(const MoverMessage, message_va)->kind) {
+    case MOVER_EXIT:
+        break;
+    case MOVER_ASK_REPLACE:
+        mover_answer(gu32(slot_va));
+        break;
+    case MOVER_ENTER:
+        target_enter(owner_va, GUEST(float, slot_va), frame_va);
+        break;
+    case MOVER_STEP:
+        target_step(owner_va, GUEST(float, slot_va), frame_va);
+        break;
+    default:
+        mover_shared(owner_va, message_va, gu32(slot_va));
+        break;
+    }
+}
+
+/* three words of locals, one saved register; the step saves two more */
+void movement_owner_glue_mover_state_fa_message(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(TargetFrame);
+    g_esp = frame - 4u;
+    mover_state_fa_message(g_ecx, g_edx, entry + 4u, frame);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00055B50: state 0xFE: moves on while the upper body's clip of the third kind plays, or stands with it when he is
+ * slow and does not turn. When that clip is over or was never there, state 0x1E follows. */
+static void upper_clip_step(uint32_t owner_va, uint32_t slot_va, uint32_t lower_va)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    if (mover_ask(FN_STARTS_TO_FALL, owner_va))
+        return;
+    mover_part_clips(FN_PART_CLIPS_C, m, lower_va, slot_va);
+    if (!target_upper_playing(m)) {
+        mover_state_ask(owner_va, MOVER_MOVE);
+        return;
+    }
+    if (m->speed < mover_type(m)->walk_speed && mover_abs(m->turn_rate) < gfloat(TURN_LEAST_AIMING))
+        mover_clips(owner_va, (PartClips){ gu32(lower_va), gu32(slot_va) }, gfloat(BLEND_LOWER), gfloat(BLEND_UPPER));
+    else
+        mover_locomotion(owner_va, false, gu32(slot_va));
+}
+
+static void mover_state_fe_message(uint32_t owner_va, uint32_t message_va, uint32_t slot_va, uint32_t lower_va)
+{
+    const StatedMover *m = GUEST(const StatedMover, owner_va);
+    const MoverMessage *message = GUEST(const MoverMessage, message_va);
+
+    switch (message->kind) {
+    case MOVER_EXIT:
+        break;
+    case MOVER_ASK_REPLACE:
+        mover_answer(gu32(slot_va));
+        break;
+    case MOVER_ENTER:
+        if (mover_part_clips(FN_PART_CLIPS_C, m, lower_va, slot_va)) {
+            mover_locomotion(owner_va, false, gu32(slot_va));
+        } else {
+            mover_state_ask(owner_va, MOVER_MOVE);
+            mover_states_go(owner_va);
+        }
+        break;
+    case MOVER_CLIP_EVENT:
+        if (mover_clip_ended(m, message, 1))
+            mover_state_ask(owner_va, MOVER_MOVE);
+        break;
+    case MOVER_STEP:
+        upper_clip_step(owner_va, slot_va, lower_va);
+        break;
+    default:
+        mover_shared(owner_va, message_va, gu32(slot_va));
+        break;
+    }
+}
+
+/* one word of locals, one saved register */
+void movement_owner_glue_mover_state_fe_message(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    mover_state_fe_message(g_ecx, g_edx, entry + 4u, entry - 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x00057F90: turn the character's body, and his upper body on it, once a frame. Five springs: where the body
+ * points, where he aims, how far the bones are twisted for that, how far the head goes on, and how fast he turns.
+ * By the owner's flags:
+ *     neither       body and aim go to the heading; nothing is twisted
+ *     0x80 | 0x100  the aim goes to the wanted heading; the body follows it, by no more than the limit from it
+ *                   with 0x10, and more than 8 degrees off, the heading itself is turned after it
+ *     0x80          the aim goes to the wanted heading but stays within the limit of the body
+ * The limit is a quarter turn, or a value of what he holds. The springs of the two angles are told which way round
+ * to go: not the shorter one when that would lead through his back. */
+#define FN_WANTED_HEADING    0x00082310u     /* thiscall on the owner; ST0: mover_wanted_heading */
+#define FN_ANGLE_SPRING      0x0005BF00u     /* thiscall (dt, shorter, pulls): angle_spring_step */
+#define FN_VALUE_SPRING      0x0005BEB0u     /* thiscall (dt, pulls): spring_step */
+#define FN_ANGLE_TURN        0x0010EE10u     /* (from, to); ST0: angle_turn_between */
+#define FN_ANGLE_GAP         0x0010EDC0u     /* (one, other); ST0: angle_gap */
+#define FN_ANGLE_APPROACH    0x0010ECE0u     /* (from, to, at most); ST0 */
+#define FN_HEADING_STORE     0x00050800u     /* thiscall on the owner (angle): heading_store */
+#define FN_TWIST_BONES       0x00057D50u     /* thiscall on the owner, six arguments: twist_bones */
+#define ANGLE_QUARTER        0x00247E2Cu     /* pi / 2 */
+#define ANGLE_TILT_MOST      0x00247E28u     /* 80 degrees */
+#define ANGLE_GAP_LEAST      0x00247E24u     /* 8 degrees */
+#define ANGLE_TURN_RATE      0x00247E00u     /* 12.0f, radians a second */
+#define ANGLE_HALF           0x00229EF8u     /* pi */
+#define ANGLE_FULL           6.2831855f      /* 2 pi, an immediate */
+enum { TURN_AIMS = 0x80, TURN_FOLLOWS = 0x100, TURN_HEADING_TOO = 0x10 };
+typedef struct { uint8_t unknown_0x00[0x10]; uint32_t type; } HeldThing;                       /* +0x10 */
+typedef struct { uint8_t unknown_0x00[0x18C]; float turn_limit; } HeldThingType;               /* +0x18C */
+typedef struct { uint8_t unknown_0x00[0x58]; uint32_t held; } AimingPart;                      /* +0x58  HeldThing *, or 0 */
+typedef struct {
+    uint8_t   unused_0x00[0x1C];
+    uint32_t  extra, first, middle;                   /* +0x1C  the bones' keys */
+    uint32_t  unused_0x28;
+    float     axis[3];           /* +0x2C */
+    TwistQuat rotation, given;   /* +0x38, +0x48 */
+} TurnFrame;
+_Static_assert(sizeof(TurnFrame) == 0x58, "TurnFrame size");
+/* what the three ways share */
+typedef struct { uint32_t owner, flags; float dt, heading, wanted, limit; } TurnStep;
+
+static double turn_ask(uint32_t routine_va, float one, float other)
+{
+    const uint32_t args[2] = { bits_of_float(one), bits_of_float(other) };
+    guest_call(routine_va, 0, 0, 2, args);
+    return guest_pop_st0();
+}
+
+static double turn_abs(float value)
+{
+    const uint32_t bits = bits_of_float(value);
+    guest_call(FN_ABS_F, 0, 0, 1, &bits);
+    return guest_pop_st0();
+}
+
+static double turn_clamp(double value, float limit)
+{
+    if (!(-limit < value))
+        value = -limit;
+    return value > limit ? limit : value;
+}
+
+static void turn_angle_spring(const TurnStep *step, size_t spring, uint32_t shorter)
+{
+    const uint32_t args[3] = { bits_of_float(step->dt), shorter, 1 };
+    guest_thiscall(FN_ANGLE_SPRING, walking_field(step->owner, spring), 3, args);
+}
+
+static void turn_value_spring(const TurnStep *step, size_t spring)
+{
+    const uint32_t args[2] = { bits_of_float(step->dt), 1 };
+    guest_thiscall(FN_VALUE_SPRING, walking_field(step->owner, spring), 2, args);
+}
+
+/* The original makes the flag in the low byte of a slot that still holds an angle, and passes all of it (kept). */
+static uint32_t turn_flag_in(float slot, bool shorter)
+{
+    return (bits_of_float(slot) & ~0xFFu) | (shorter ? 1u : 0u);
+}
+
+static void turn_plain(const TurnStep *step)
+{
+    WalkingOwner *owner = GUEST(WalkingOwner, step->owner);
+    owner->body.target = step->heading;
+    turn_angle_spring(step, offsetof(WalkingOwner, body), 1);
+    owner->aim.target = owner->body.value;
+    turn_angle_spring(step, offsetof(WalkingOwner, aim), 1);
+    owner->twist.target = 0.0f;
+    turn_value_spring(step, offsetof(WalkingOwner, twist));
+    owner->tilt.target = 0.0f;
+    turn_value_spring(step, offsetof(WalkingOwner, tilt));
+    owner->turning.target = 0.0f;
+    turn_angle_spring(step, offsetof(WalkingOwner, turning), 1);
+}
+
+/* is the way the body is behind the aim the other way round than the way it is to go, and are both together more
+ * than half a turn? Then the shorter way is not the right one. */
+static bool turn_through_front(float to_body, float ahead)
+{
+    const float zero = gfloat(GAME_FLOAT_0_VA), size = (float)turn_abs(to_body);
+    double around = turn_ask(FN_FMOD, (float)x87_add(turn_abs(ahead), size), ANGLE_FULL);
+    if (around < zero)
+        around = x87_add(around, gfloat(F_TWO_PI));
+    if ((to_body < zero) == (ahead < zero))
+        return true;
+    return !(around > gfloat(ANGLE_HALF));
+}
+
+/* the heading itself goes to the wanted one, and how fast it turns is kept */
+static void turn_heading_too(const TurnStep *step)
+{
+    WalkingOwner *owner = GUEST(WalkingOwner, step->owner);
+    const float dt = step->dt, before = owner->heading;
+    const uint32_t most = bits_of_float((float)x87_mul(gfloat(ANGLE_TURN_RATE), dt));
+    const uint32_t args[3] = { bits_of_float(step->heading), bits_of_float(step->wanted), most };
+    guest_call(FN_ANGLE_APPROACH, 0, 0, 3, args);
+    const float now = (float)guest_pop_st0();
+    const uint32_t bits = bits_of_float(now);
+    owner->heading_shown = now;
+    guest_thiscall(FN_HEADING_STORE, step->owner, 1, &bits);
+    owner->turning.target = (float)x87_div(turn_ask(FN_ANGLE_TURN, before, owner->heading_shown), dt);
+    turn_angle_spring(step, offsetof(WalkingOwner, turning), 1);
+}
+
+static void turn_body_follows(const TurnStep *step)
+{
+    WalkingOwner *owner = GUEST(WalkingOwner, step->owner);
+    const float zero = gfloat(GAME_FLOAT_0_VA);
+    owner->aim.target = step->wanted;
+    turn_angle_spring(step, offsetof(WalkingOwner, aim), 1);
+    const float ahead = (float)turn_clamp(turn_ask(FN_ANGLE_TURN, owner->aim.value, step->heading), step->limit);
+    const double wrapped = turn_ask(FN_FMOD, (float)x87_add(owner->aim.value, ahead), ANGLE_FULL);
+    float goal = (float)wrapped;
+    if (wrapped < zero)
+        goal = (float)x87_add(goal, gfloat(F_TWO_PI));
+    const float body = owner->body.value;
+    const bool shorter = turn_through_front((float)turn_ask(FN_ANGLE_TURN, owner->aim.value, body), ahead);
+    owner->body.target = goal;
+    turn_angle_spring(step, offsetof(WalkingOwner, body), turn_flag_in(body, shorter));
+    owner->twist.target = owner->twist.value = (float)turn_ask(FN_ANGLE_TURN, owner->body.value, owner->aim.value);
+    owner->twist.velocity = 0.0f;
+    owner->tilt.target = 0.0f;
+    turn_value_spring(step, offsetof(WalkingOwner, tilt));
+    const double gap = turn_ask(FN_ANGLE_GAP, step->heading, step->wanted);
+    if ((step->flags & TURN_HEADING_TOO) && gap > gfloat(ANGLE_GAP_LEAST)) {
+        turn_heading_too(step);
+        return;
+    }
+    owner->turning.target = 0.0f;
+    turn_angle_spring(step, offsetof(WalkingOwner, turning), 1);
+}
+
+static void turn_aim_on_body(const TurnStep *step)
+{
+    WalkingOwner *owner = GUEST(WalkingOwner, step->owner);
+    if (!(step->flags & TURN_HEADING_TOO)) {
+        owner->body.target = step->heading;
+        turn_angle_spring(step, offsetof(WalkingOwner, body), 1);
+        owner->turning.target = 0.0f;
+        turn_angle_spring(step, offsetof(WalkingOwner, turning), 1);
+    }
+    const float whole = (float)turn_ask(FN_ANGLE_TURN, owner->body.value, step->wanted);
+    const float turn = (float)turn_clamp(whole, step->limit), goal = (float)x87_add(turn, owner->body.value);
+    const float now = (float)turn_ask(FN_ANGLE_TURN, owner->body.value, owner->aim.value);
+    const float both = (float)x87_add(turn_ask(FN_ANGLE_TURN, owner->aim.value, goal), now);
+    const bool shorter = turn_abs(both) < gfloat(ANGLE_HALF);
+    owner->aim.target = goal;
+    turn_angle_spring(step, offsetof(WalkingOwner, aim), turn_flag_in(now, shorter));
+    owner->twist.target = (float)turn_clamp(turn_ask(FN_ANGLE_TURN, owner->body.value, owner->aim.value), gfloat(ANGLE_QUARTER));
+    turn_value_spring(step, offsetof(WalkingOwner, twist));
+    owner->tilt.target = (float)turn_clamp(x87_sub(whole, turn), gfloat(ANGLE_TILT_MOST));
+    turn_value_spring(step, offsetof(WalkingOwner, tilt));
+}
+
+/* the bones' twist, and where the body as a whole points: a quarter turn on from its angle, about z */
+static void turn_show(const WalkingOwner *owner, uint32_t owner_va, uint32_t frame_va, uint32_t dt_va)
+{
+    TurnFrame *frame = GUEST(TurnFrame, frame_va);
+    const WalkingCharacter *character = GUEST(const WalkingCharacter, owner->character);
+    const uint32_t keys[3] = { walking_field(frame_va, offsetof(TurnFrame, middle)), walking_field(frame_va, offsetof(TurnFrame, first)),
+                               walking_field(frame_va, offsetof(TurnFrame, extra)) };
+    const uint32_t model = character->model;
+    frame->middle = BONE_MIDDLE;
+    frame->first = BONE_FIRST;
+    frame->extra = BONE_EXTRA;
+    if (character->is_mirrored) {
+        *GUEST(uint32_t, dt_va) = model;        /* (kept) */
+        guest_thiscall(FN_MIRROR_BONES, character->mirror, 3, keys);
+    }
+    const uint32_t twist[6] = { bits_of_float(owner->twist.value), bits_of_float(owner->tilt.value),
+                                frame->middle, frame->first, frame->extra, model };
+    guest_thiscall(FN_TWIST_BONES, owner_va, 6, twist);
+
+    const uint32_t angle = bits_of_float((float)x87_add(owner->body.value, gfloat(F_HEADING_OFFSET)));
+    frame->axis[0] = frame->axis[1] = 0.0f;
+    frame->axis[2] = 1.0f;
+    guest_call(FN_QUAT_AXIS_ANGLE, walking_field(frame_va, offsetof(TurnFrame, rotation)),
+               walking_field(frame_va, offsetof(TurnFrame, axis)), 1, &angle);
+    frame->given = frame->rotation;
+    const uint32_t place = walking_field(owner->character, offsetof(WalkingCharacter, place));
+    const uint32_t args[2] = { walking_field(frame_va, offsetof(TurnFrame, given)), 1 };
+    guest_thiscall(GUEST(const WalkingPlaceVtable, GUEST_U32(place))->set_rotation, place, 2, args);
+}
+
+static void walking_turn_step(uint32_t owner_va, uint32_t frame_va, uint32_t dt_va)
+{
+    const WalkingOwner *owner = GUEST(const WalkingOwner, owner_va);
+    TurnStep step = { .owner = owner_va, .dt = *GUEST(const float, dt_va), .heading = owner->heading, .limit = gfloat(ANGLE_QUARTER) };
+    guest_thiscall(FN_WANTED_HEADING, owner_va, 0, NULL);
+    step.wanted = (float)guest_pop_st0();
+    const uint32_t held = GUEST(const AimingPart, GUEST(const WalkingCharacter, owner->character)->aiming)->held;
+    if (held)
+        step.limit = GUEST(const HeldThingType, GUEST(const HeldThing, held)->type)->turn_limit;
+    step.flags = owner_flags(owner->flags_obj);
+    if (!(step.flags & TURN_AIMS))
+        turn_plain(&step);
+    else if (step.flags & TURN_FOLLOWS)
+        turn_body_follows(&step);
+    else
+        turn_aim_on_body(&step);
+    turn_show(owner, owner_va, frame_va, dt_va);
+}
+
+/* thiscall (dt), ret 4; four saved registers below the frame; no result. It turns the character by his own
+ * methods: movement_owner_writes_decline. */
+void movement_owner_glue_walking_turn_step(void)
+{
+    const uint32_t entry = g_esp, frame = entry - (uint32_t)sizeof(TurnFrame);
+    g_esp = frame - 16u;
+    walking_turn_step(g_ecx, frame, entry + 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
+/* 0x000585A0 (a vtable method): fasten the object's part at +0x14 to a bone of the character it belongs to, when
+ * his model has that bone. Returns what the fastening said, or 0. */
+#define FN_ATTACH            0x0010E1B0u     /* thiscall on the attachments (what, bone key) -> al */
+#define BONE_FASTENED_TO     0x3B3D89AFu
+typedef struct {
+    uint8_t  unknown_0x00[0x14];
+    uint32_t part;               /* +0x14  an interface: what is fastened */
+    uint8_t  unknown_0x18[0xA8];
+    uint32_t character;          /* +0xC0 */
+} BoneFastened;
+_Static_assert(offsetof(BoneFastened, character) == 0xC0, "BoneFastened layout");
+typedef struct { uint8_t unknown_0x00[0x28]; uint32_t model; uint8_t unknown_0x2C[0x3C]; uint8_t attachments[4]; } BoneCharacter;
+_Static_assert(offsetof(BoneCharacter, attachments) == 0x68, "BoneCharacter layout");
+
+static uint32_t bone_fasten(uint32_t object_va)
+{
+    const BoneFastened *object = GUEST(const BoneFastened, object_va);
+    const uint32_t args[2] = { walking_field(object_va, offsetof(BoneFastened, part)), BONE_FASTENED_TO };
+    if (!guest_thiscall(FN_OBJECT_RECORD, GUEST(const BoneCharacter, object->character)->model, 1, &args[1]))
+        return 0;
+    return guest_thiscall(FN_ATTACH, walking_field(object->character, offsetof(BoneCharacter, attachments)), 2, args);
+}
+
+/* thiscall, no arguments, plain ret; one saved register; a node is made: movement_owner_writes_decline */
+void movement_owner_glue_bone_fasten(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 4u;
+    const uint32_t result = bone_fasten(g_ecx);
+    g_esp = entry;
+    g_eax = result;
+    guest_return(0);
+}
+
+/* 0x000588C0: the hold hears a message: one of them starts phase 1. The second argument is not used. */
+#define FN_HOLD_PHASE        0x00058780u     /* thiscall on the hold (phase) */
+#define HOLD_MESSAGE_START   0x9E7EDF34u
+
+static void hold_hear(uint32_t hold_va, uint32_t message)
+{
+    const uint32_t phase = HOLD_PHASE_1;
+    if (message == HOLD_MESSAGE_START)
+        guest_thiscall(FN_HOLD_PHASE, hold_va, 1, &phase);
+}
+
+/* thiscall, two arguments, ret 8; no result: movement_owner_writes_decline */
+void movement_owner_glue_hold_hear(void)
+{
+    hold_hear(g_ecx, guest_arg(0));
+    guest_return(8);
+}
+
+/* 0x00051BE0 (slot +0x40 of the owner's vtable): feel for the ground after a move. Three probes go along: one at the
+ * character's height, one the owner keeps for itself, and one 100 above, for the floor. What is under him, or the water
+ * when it is higher, gives his height over the floor (+0x78); the ground under his feet gives +0x20. When he comes down
+ * on something, the last four speeds tell how hard: too hard hurts. Then he is told what he stands on, or that he
+ * stands on nothing. */
+#define FN_PROBE_MOVE          0x00111A80u   /* thiscall on a probe (vec3 *): probe_move */
+#define FN_PROBE_LOOK          0x001119F0u   /* thiscall on a probe () */
+#define FN_PROBE_RECORD        0x00111AF0u   /* thiscall on a probe (record out); al: optional_record_copy */
+#define FN_BODY_IS_SUPPORTED   0x00058750u   /* thiscall on the character's +0x308 (); al: hold_body_is_supported */
+#define FN_FELL_THROUGH        0x0007E4B0u   /* thiscall on the character () */
+#define GROUND_RNG_VA          0x00278A58u
+#define FN_GROUND_RNG_UNIT     0x000D42C0u   /* thiscall () -> 0 to 1 on the x87 */
+#define FLOOR_PROBE_ABOVE_VA   0x00229C44u   /* 100 */
+#define NO_WATER_LEVEL_VA      0x00229A48u   /* -1000 */
+#define THROUGH_FLOOR_VA       0x00229C40u   /* -0.65 */
+#define TOUCHED_LATELY_VA      0x00226178u   /* 0.001 */
+#define CUE_HARD_LANDING       0x12562984u
+#define FLOOR_UNKNOWN_BITS     0xFF7FFFFFu   /* -FLT_MAX: no floor was found */
+#define HEIGHT_UNSET_BITS      0x7F7FFFFFu   /* FLT_MAX */
+enum { SPEEDS_KEPT = 4, GROUND_OF_KIND_5 = 5 };
+typedef struct {
+    uint32_t    vtable;
+    uint8_t     unknown_0x004[8];
+    uint32_t    own_probe;       /* +0x00C */
+    uint8_t     unknown_0x010[0x10];
+    float       over_ground;     /* +0x020 */
+    float       touched_at;      /* +0x024  when; at most 0.001 while he has not come down yet */
+    float       unknown_0x28;    /* +0x028 */
+    uint8_t     unknown_0x02C[0x40];
+    uint32_t    character;       /* +0x06C */
+    uint32_t    ground_probe;    /* +0x070 */
+    uint32_t    floor_probe;     /* +0x074 */
+    float       over_floor;      /* +0x078 */
+    uint8_t     unknown_0x07C[0x138];
+    float       felt_at;         /* +0x1B4 */
+    uint8_t     unknown_0x1B8[0x118];
+    uint32_t    next_speed;      /* +0x2D0 */
+    MoverVector speed[SPEEDS_KEPT];                                                        /* +0x2D4 */
+} GroundFeeler;
+_Static_assert(offsetof(GroundFeeler, over_ground) == 0x20, "GroundFeeler layout");
+_Static_assert(offsetof(GroundFeeler, character) == 0x6C, "GroundFeeler layout");
+_Static_assert(offsetof(GroundFeeler, over_floor) == 0x78, "GroundFeeler layout");
+_Static_assert(offsetof(GroundFeeler, felt_at) == 0x1B4, "GroundFeeler layout");
+_Static_assert(offsetof(GroundFeeler, next_speed) == 0x2D0, "GroundFeeler layout");
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t velocity; } GroundFeelerVtable;      /* +0x1C  (vec3 out) */
+typedef struct { uint8_t unknown_0x00[0x14]; float height; uint8_t has_hit; } GroundProbe; /* +0x14, +0x18 */
+_Static_assert(offsetof(GroundProbe, has_hit) == 0x18, "GroundProbe layout");
+typedef struct {
+    uint32_t vtable;
+    uint8_t  unknown_0x004[0x14];
+    uint32_t place;              /* +0x018 */
+    uint32_t type;               /* +0x01C  GroundCharacterType * */
+    uint8_t  unknown_0x020[0x9C];
+    uint32_t health;             /* +0x0BC  its vtable's first: (damage record) */
+    uint8_t  unknown_0x0C0[0x248];
+    uint8_t  held[4];            /* +0x308 */
+} GroundCharacter;
+_Static_assert(offsetof(GroundCharacter, health) == 0xBC, "GroundCharacter layout");
+_Static_assert(offsetof(GroundCharacter, held) == 0x308, "GroundCharacter layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x84];
+    uint32_t stands_on;          /* +0x84  (record, record) */
+    uint32_t stands_on_nothing;  /* +0x88  () */
+    uint8_t  unknown_0x8C[0x74];
+    uint32_t probe_height;       /* +0x100  () -> the x87 */
+    uint8_t  unknown_0x104[0x3C];
+    uint32_t play_cue;           /* +0x140  (cue, 0, 0, 0, 1) */
+} GroundCharacterVtable;
+_Static_assert(offsetof(GroundCharacterVtable, probe_height) == 0x100, "GroundCharacterVtable layout");
+_Static_assert(offsetof(GroundCharacterVtable, play_cue) == 0x140, "GroundCharacterVtable layout");
+typedef struct {
+    uint8_t unknown_0x000[0x1C4];
+    float   fall_time, unknown_0x1C8;                                                      /* +0x1C4 */
+    uint8_t unknown_0x1CC[0x18];
+    float   touch_height;        /* +0x1E4 */
+    uint8_t unknown_0x1E8[0xB8];
+    float   hard_speed;          /* +0x2A0 */
+    uint8_t unknown_0x2A4[4];
+    float   hurt_least, hurt_more;                                                         /* +0x2A8, and up to so much more */
+} GroundCharacterType;
+_Static_assert(offsetof(GroundCharacterType, touch_height) == 0x1E4, "GroundCharacterType layout");
+_Static_assert(offsetof(GroundCharacterType, hard_speed) == 0x2A0, "GroundCharacterType layout");
+_Static_assert(offsetof(GroundCharacterType, hurt_least) == 0x2A8, "GroundCharacterType layout");
+typedef struct { uint8_t unknown_0x00[8]; int32_t kind; } TouchedGround;                   /* +0x08 */
+typedef struct {
+    uint8_t  unknown_0x00[0x18];
+    float    unknown_0x18;
+    uint32_t unknown_0x1C, ground;                                                         /* +0x20  TouchedGround * */
+    uint16_t unknown_0x24, unknown_0x26;
+    uint32_t unknown_0x28, unknown_0x2C;
+    float    unknown_0x30, unknown_0x34;
+} GroundRecord;
+_Static_assert(offsetof(GroundRecord, ground) == 0x20, "GroundRecord layout");
+_Static_assert(sizeof(GroundRecord) == 0x38, "GroundRecord size");
+typedef struct { uint32_t amount[3]; MoverVector place; uint8_t unknown_0x18[0x38]; } LandingHurt;            /* a damage record */
+_Static_assert(offsetof(LandingHurt, place) == 0x0C, "LandingHurt layout");
+_Static_assert(sizeof(LandingHurt) == 0x50, "LandingHurt size");
+typedef struct {                 /* from 0xAC below the return address */
+    float        floor, ground;                                                            /* +0x00 */
+    MoverVector  point;          /* +0x08 */
+    float        now;            /* +0x14 */
+    GroundRecord record;         /* +0x18 */
+    uint32_t     unknown_0x50[3];
+    LandingHurt  hurt;           /* +0x5C */
+} GroundFrame;
+_Static_assert(sizeof(GroundFrame) == 0xAC, "GroundFrame size");
+#define GROUND_FRAME(frame_va, member) ((frame_va) + (uint32_t)offsetof(GroundFrame, member))
+
+static void ground_probe_move(uint32_t probe, uint32_t point_va) { guest_thiscall(FN_PROBE_MOVE, probe, 1, &point_va); }
+
+static void ground_probes_follow(const GroundFeeler *feeler, const MoverVector *position, uint32_t frame_va)
+{
+    GroundFrame *frame = GUEST(GroundFrame, frame_va);
+    const uint32_t point_va = GROUND_FRAME(frame_va, point), character = feeler->character;
+    frame->point = *position;
+    guest_thiscall(GUEST(const GroundCharacterVtable, GUEST_U32(character))->probe_height, character, 0, NULL);
+    frame->point.z = (float)x87_add(guest_pop_st0(), frame->point.z);
+    ground_probe_move(feeler->ground_probe, point_va);
+    ground_probe_move(feeler->own_probe, point_va);
+    frame->point.z = (float)x87_add(position->z, gfloat(FLOOR_PROBE_ABOVE_VA));
+    ground_probe_move(feeler->floor_probe, point_va);
+    guest_thiscall(FN_PROBE_LOOK, feeler->ground_probe, 0, NULL);
+    guest_thiscall(FN_PROBE_LOOK, feeler->own_probe, 0, NULL);
+    guest_thiscall(FN_PROBE_LOOK, feeler->floor_probe, 0, NULL);
+}
+
+/* the floor, or the water's level when that is higher */
+static float ground_floor_height(uint32_t floor_probe)
+{
+    const uint32_t water = GUEST(const WorldWithWater, gu32(ENGINE_SINGLETON))->water;
+    const uint32_t surface = GUEST(const WaterScene, GUEST(const WorldWater, water)->scene)->surface;
+    const float level = surface ? GUEST(const WaterSurface, surface)->level : gfloat(NO_WATER_LEVEL_VA);
+    const GroundProbe *probe = GUEST(const GroundProbe, floor_probe);
+    const uint32_t unknown = FLOOR_UNKNOWN_BITS;
+    float height;
+    memcpy(&height, &unknown, sizeof height);
+    if (probe->has_hit)
+        height = probe->height;
+    return height < level ? level : height;
+}
+
+static double ground_slowest_speed(const GroundFeeler *feeler)
+{
+    float least = gfloat(FLOAT_ZERO);
+    for (int i = 0; i < SPEEDS_KEPT; i++) {
+        const float speed = feeler->speed[i].z;
+        if (i == 0 ? speed < least : least > speed)
+            least = speed;
+    }
+    return least;
+}
+
+/* he came down too hard: hurt him, somewhere between the least and the most his type says, and let it be heard */
+static void ground_hard_landing(const GroundFeeler *feeler, const GroundCharacterType *type, uint32_t hurt_va)
+{
+    static const uint32_t cue[5] = { CUE_HARD_LANDING, 0, 0, 0, 1 };
+    guest_thiscall(FN_GROUND_RNG_UNIT, GROUND_RNG_VA, 0, NULL);
+    const float amount = (float)x87_add(x87_mul(guest_pop_st0(), type->hurt_more), type->hurt_least);
+    const uint32_t init[5] = { bits_of_float(amount), 0, 0, 0xFFFFFFFFu, 0 };
+    guest_thiscall(FN_DAMAGE_INIT, hurt_va, 5, init);
+    const uint32_t place = feeler->character + (uint32_t)offsetof(GroundCharacter, place);
+    const uint32_t position = guest_thiscall(gu32(gu32(place)), place, 0, NULL);
+    GUEST(LandingHurt, hurt_va)->place = *GUEST(const MoverVector, position);
+    const uint32_t health = feeler->character + (uint32_t)offsetof(GroundCharacter, health);
+    guest_thiscall(gu32(gu32(health)), health, 1, &hurt_va);
+    const uint32_t character = feeler->character;
+    guest_thiscall(GUEST(const GroundCharacterVtable, gu32(character))->play_cue, character, 5, cue);
+}
+
+static void ground_note_touch(uint32_t feeler_va, const MoverVector *position, uint32_t frame_va)
+{
+    GroundFeeler *feeler = GUEST(GroundFeeler, feeler_va);
+    const uint32_t vtable = feeler->vtable;
+    feeler->over_ground = (float)x87_sub(position->z, GUEST(const GroundFrame, frame_va)->ground);
+    const float now = GUEST(const WalkingWorld, gu32(ENGINE_SINGLETON))->now;
+    const GroundCharacterType *type = GUEST(const GroundCharacterType, GUEST(const GroundCharacter, feeler->character)->type);
+    const uint32_t speed = feeler_va + (uint32_t)offsetof(GroundFeeler, speed) + feeler->next_speed * (uint32_t)sizeof(MoverVector);
+    feeler->felt_at = now;
+    guest_thiscall(GUEST(const GroundFeelerVtable, vtable)->velocity, feeler_va, 1, &speed);
+    feeler->next_speed = (feeler->next_speed + 1u) & (SPEEDS_KEPT - 1u);
+    if (!(feeler->over_ground < type->touch_height))
+        return;
+    if (feeler->touched_at < gfloat(TOUCHED_LATELY_VA)) {
+        if (ground_slowest_speed(feeler) <= -type->hard_speed)
+            ground_hard_landing(feeler, type, GROUND_FRAME(frame_va, hurt));
+        feeler->touched_at = now;
+    } else if (x87_sub(now, feeler->touched_at) > type->fall_time) {
+        feeler->unknown_0x28 = -type->unknown_0x1C8;
+    }
+}
+
+static void ground_tell_character(const GroundFeeler *feeler, uint32_t frame_va)
+{
+    GroundRecord *record = &GUEST(GroundFrame, frame_va)->record;
+    const uint32_t record_va = GROUND_FRAME(frame_va, record), both[2] = { record_va, record_va };
+    record->unknown_0x18 = 0.0f;
+    record->unknown_0x1C = 0;
+    record->ground = 0;
+    record->unknown_0x24 = 0;
+    record->unknown_0x28 = 0;
+    record->unknown_0x2C = 0;
+    record->unknown_0x30 = 0.0f;
+    record->unknown_0x34 = 0.0f;
+    const bool touches = (guest_thiscall(FN_PROBE_RECORD, feeler->ground_probe, 1, &record_va) & 0xFFu) != 0;
+    const uint32_t character = feeler->character;
+    const GroundCharacterVtable *vtable = GUEST(const GroundCharacterVtable, gu32(character));
+    if (touches && GUEST(const TouchedGround, record->ground)->kind == GROUND_OF_KIND_5)
+        guest_thiscall(vtable->stands_on, character, 2, both);
+    else
+        guest_thiscall(vtable->stands_on_nothing, character, 0, NULL);
+}
+
+static void movement_owner_feel_ground(uint32_t feeler_va, const MoverVector *position, uint32_t frame_va)
+{
+    GroundFeeler *feeler = GUEST(GroundFeeler, feeler_va);
+    GroundFrame *frame = GUEST(GroundFrame, frame_va);
+    const uint32_t unset = HEIGHT_UNSET_BITS;
+
+    ground_probes_follow(feeler, position, frame_va);
+    frame->floor = ground_floor_height(feeler->floor_probe);
+    const double over_floor = x87_sub(position->z, frame->floor);
+    feeler->over_floor = (float)over_floor;
+    if (over_floor < gfloat(THROUGH_FLOOR_VA))
+        guest_thiscall(FN_FELL_THROUGH, feeler->character, 0, NULL);
+
+    const GroundProbe *probe = GUEST(const GroundProbe, feeler->ground_probe);
+    const bool has_ground = probe->has_hit != 0;
+    if (has_ground)
+        frame->ground = probe->height;
+    if (guest_thiscall(FN_BODY_IS_SUPPORTED, feeler->character + (uint32_t)offsetof(GroundCharacter, held), 0, NULL) & 0xFFu) {
+        frame->ground = position->z;
+    } else if (!has_ground) {
+        const uint32_t character = feeler->character;
+        guest_thiscall(GUEST(const GroundCharacterVtable, gu32(character))->stands_on_nothing, character, 0, NULL);
+        feeler->over_ground = (float)x87_sub(position->z, frame->floor);
+        return;
+    }
+    ground_note_touch(feeler_va, position, frame_va);
+    ground_tell_character(feeler, frame_va);
+    if (frame->ground > frame->floor)
+        memcpy(&feeler->over_floor, &unset, sizeof unset);
+}
+
+/* thiscall (not read, position, not read), ret 0xC; the frame above and four saved registers; a vtable method that
+ * leaves whatever its last call did in eax: no result. It hurts, plays and probes: movement_owner_writes_decline. */
+void movement_owner_glue_feel_ground(void)
+{
+    const uint32_t entry = g_esp, position = guest_arg(1), frame = entry - (uint32_t)sizeof(GroundFrame);
+    g_esp = frame - 16u;
+    movement_owner_feel_ground(g_ecx, GUEST(const MoverVector, position), frame);
+    g_esp = entry;
+    guest_return(12);
+}
+
+
+/* ---- how a character that hovers is steered, and how it leans ----
+ * The mover of the class 0x0022EE50, whose engine sound is hover_engine_sound (0x0008E4E0). The stick's values go into `stick`; `eased` follows them,
+ * no faster than the type allows a frame. */
+#define FN_CLAMP_VEC3      0x000D5170u  /* ecx = v, (low, high) */
+#define FN_VEC3_LESS       0x000D4820u  /* ecx = out, edx = a, (b): a - b */
+#define FN_TURN_XY         0x0008DC30u  /* thiscall on two floats (angle): vector2_rotate */
+#define FN_HOVER_SOUND     0x0008E4E0u  /* thiscall (speed): hover_engine_sound */
+#define FN_HOVER_BODY      0x00054B00u  /* thiscall () -> the body: mover_body */
+#define FN_HOVER_IS_RAISED 0x000861C0u  /* thiscall on the character (); al */
+#define FN_FLOAT_MOST      0x000144C0u  /* (a, b), on the x87 */
+#define FN_FLOAT_LEAST     0x000144A0u  /* (a, b), on the x87 */
+#define FN_LEAN_SET        0x0005BDE0u  /* thiscall on a lean (value, start again if it changed) */
+#define FN_LEAN_STEP       0x0005BE40u  /* thiscall on a lean (step) */
+#define FN_VEC3_SLOWED     0x0010EED0u  /* ecx = out, edx = v, (by): v against itself, no more than to a stop */
+#define F_TURN_LEAST       0x0022EE20u  /* 1e-6f */
+#define F_STICK_LEAST      0x0022EE24u  /* 1e-4f */
+#define F_MINUS_ONE        0x002262E8u  /* -1.0f */
+#define F_FULL_TURN        0x0022897Cu  /* 6.2831855f */
+#define LEAN_STATICS_SET   0x00265C9Cu  /* bit 0, 1: the two below have their value */
+#define F_LEAN_PITCH       0x00265C98u  /* set to 5 degrees the first time */
+#define F_LEAN_ROLL        0x00265C94u  /* the same */
+#define F_LEAN_BY_TURN     0x00249C9Cu  /* 0.5f; these four are in writable data */
+#define F_LEAN_RATE        0x00249C98u  /* 2.0f */
+#define F_LEAN_RATE_MOVING 0x00249C94u  /* 4.0f */
+#define F_LEAN_RATE_OUT    0x00249C90u  /* 2.0f */
+#define LEAN_FIVE_DEGREES  0.08726647f
+enum { HOVER_STATE_LOCKED = 0xBB8, HOVER_STATE_STEER_1 = 0x14, HOVER_STATE_STEER_2 = 0x1E };
+
+typedef struct { float x, y, z; } HoverVector;
+typedef struct { float side, ahead, turn; } HoverStick;
+typedef struct { uint8_t unknown_0x00[0x18]; } HoverLean;
+typedef struct {
+    uint32_t vtable;            /* +0x00  HoverMoverVtable * */
+    uint32_t session;           /* +0x04  HoverSession * */
+    uint32_t parts;             /* +0x08  HoverParts * */
+    uint32_t surface;           /* +0x0C  HoverSurface * */
+    float    speed;             /* +0x10 */
+    float    turning;           /* +0x14 */
+    float    heading;           /* +0x18 */
+    uint8_t  unknown_0x1C[0x11];
+    uint8_t  wants_active;       /* +0x2D */
+    uint8_t  unknown_0x2E[0x1E];
+    uint32_t state;             /* +0x4C  its first word: the state's number */
+    uint8_t  unknown_0x50[0x1C];
+    uint32_t character;         /* +0x6C */
+    uint32_t is_low;            /* +0x70 */
+    HoverStick stick;           /* +0x74 */
+    HoverStick eased;           /* +0x80 */
+    uint8_t  unknown_0x8C[0x0C];
+    HoverLean pitch, roll;      /* +0x98, +0xB0 */
+    HoverVector velocity;       /* +0xC8  the last frame's */
+    float    side_push;         /* +0xD4 */
+    float    side_push_gain;    /* +0xD8  a second */
+    float    brake;             /* +0xDC */
+    uint8_t  unknown_0xE0[4];
+    uint8_t  is_steered;        /* +0xE4 */
+    uint8_t  has_height;        /* +0xE5 */
+} HoverMover;
+_Static_assert(offsetof(HoverMover, wants_active) == 0x2D && offsetof(HoverMover, state) == 0x4C, "HoverMover layout");
+_Static_assert(offsetof(HoverMover, stick) == 0x74 && offsetof(HoverMover, eased) == 0x80, "HoverMover layout");
+_Static_assert(offsetof(HoverMover, roll) == 0xB0 && offsetof(HoverMover, velocity) == 0xC8, "HoverMover layout");
+_Static_assert(offsetof(HoverMover, brake) == 0xDC && offsetof(HoverMover, has_height) == 0xE5, "HoverMover layout");
+typedef struct {
+    uint8_t  unknown_0x00[0x1C];
+    uint32_t velocity_get, velocity_set;     /* +0x1C (out), +0x20 (v) */
+    uint32_t unknown_0x24;
+    uint32_t spin_set, push;                 /* +0x28 (v), +0x2C (v) */
+    uint32_t unknown_0x30;
+    uint32_t heading_set;                    /* +0x34  (angle) */
+    uint8_t  unknown_0x38[8];
+    uint32_t moved;                          /* +0x40  (dt, position, 0) */
+} HoverMoverVtable;
+_Static_assert(offsetof(HoverMoverVtable, heading_set) == 0x34 && offsetof(HoverMoverVtable, moved) == 0x40, "HoverMoverVtable layout");
+typedef struct {
+    uint8_t  unknown_0x00[0xDC];
+    uint32_t is_active;                      /* +0xDC  (); al */
+    uint8_t  unknown_0xE0[0x28];
+    uint32_t activate, deactivate;           /* +0x108, +0x10C */
+} HoverCharacterVtable;
+_Static_assert(offsetof(HoverCharacterVtable, deactivate) == 0x10C, "HoverCharacterVtable layout");
+typedef struct { uint8_t unknown_0x00[0x0C]; uint32_t turn_set; } HoverPlaceVtable;           /* +0x0C  (quaternion, 1) */
+typedef struct { uint8_t unknown_0x00[0xC0]; uint32_t body_holder; uint8_t unknown_0xC4[0x68]; uint32_t view; } HoverParts;   /* +0xC0, +0x12C */
+_Static_assert(offsetof(HoverParts, view) == 0x12C, "HoverParts layout");
+typedef struct { uint8_t unknown_0x00[0x51]; uint8_t turn_reversed; } HoverView;              /* +0x51 */
+typedef struct { uint8_t unknown_0x00[8]; uint32_t body; } HoverBodyHolderVtable;             /* +0x08  () -> body */
+typedef struct { uint8_t unknown_0x00[0x48]; uint32_t position_set, position_get; } HoverBodyVtable;   /* +0x48 (v, 0), +0x4C (out) */
+typedef struct { uint8_t unknown_0x00[0x14]; float height; uint8_t is_known; } HoverSurface;  /* +0x14, +0x18 */
+typedef struct { uint8_t unknown_0x0000[4]; float frames_a_second; uint8_t unknown_0x0008[0x3034]; uint8_t is_held; } HoverWorld;   /* +0x303C */
+_Static_assert(offsetof(HoverWorld, is_held) == 0x303C, "HoverWorld layout");
+typedef struct { uint8_t unknown_0x000[0x141]; uint8_t is_braked; } HoverBraked;              /* +0x141  the character */
+typedef struct { uint8_t unknown_0x000[0x134]; uint32_t camera; } HoverPlayer;                /* +0x134 */
+typedef struct {                             /* the same object as HoverType */
+    uint8_t unknown_0x000[0x190];
+    float   lowest;                          /* +0x190  a height */
+    float   fastest;                         /* +0x194 */
+    uint8_t unknown_0x198[4];
+    float   climb_change;                    /* +0x19C  a frame */
+    float   side_push_most;                  /* +0x1A0 */
+    float   ahead_push, lift_push, slowing;  /* +0x1A4, +0x1A8, +0x1AC  a second */
+    float   turn_rate;                       /* +0x1B0 */
+    float   ease;                            /* +0x1B4  a frame */
+    uint8_t unknown_0x1B8[0x0C];
+    float   height, height_low;              /* +0x1C4, +0x1C8  over the surface */
+} HoverSteerType;
+_Static_assert(offsetof(HoverSteerType, fastest) == offsetof(HoverType, full_effort), "HoverSteerType layout");
+_Static_assert(offsetof(HoverSteerType, climb_change) == 0x19C && offsetof(HoverSteerType, ease) == 0x1B4, "HoverSteerType layout");
+_Static_assert(offsetof(HoverSteerType, height_low) == 0x1C8, "HoverSteerType layout");
+
+static uint32_t hover_call(uint32_t object, uint32_t method, unsigned n, const uint32_t *args) { return guest_thiscall(method, object, n, args); }
+static const HoverMoverVtable *hover_vtable(const HoverMover *m) { return GUEST(const HoverMoverVtable, m->vtable); }
+static const HoverSteerType *hover_type(const HoverMover *m)
+{
+    return GUEST(const HoverSteerType, GUEST(const HoverCharacter, m->character)->type);
+}
+static const HoverCharacterVtable *hover_character_vtable(const HoverMover *m) { return GUEST(const HoverCharacterVtable, GUEST_U32(m->character)); }
+static bool hover_is_active(const HoverMover *m)
+{
+    return (hover_call(m->character, hover_character_vtable(m)->is_active, 0, NULL) & 0xFFu) != 0;
+}
+static bool hover_is_raised(const HoverMover *m) { return (guest_thiscall(FN_HOVER_IS_RAISED, m->character, 0, NULL) & 0xFFu) != 0; }
+
+static double hover_x87(uint32_t function, float x)
+{
+    const uint32_t bits = bits_of_float(x);
+    guest_call(function, 0, 0, 1, &bits);
+    return guest_pop_st0();
+}
+
+static void hover_turn_xy(uint32_t v_va, float angle)
+{
+    const uint32_t bits = bits_of_float(angle);
+    guest_thiscall(FN_TURN_XY, v_va, 1, &bits);
+}
+
+static double hover_flat_sq(const HoverVector *v) { return x87_add(x87_mul(v->y, v->y), x87_mul(v->x, v->x)); }
+
+static void hover_position_get(const HoverMover *m, uint32_t out_va)
+{
+    const uint32_t holder = m->parts + (uint32_t)offsetof(HoverParts, body_holder);
+    const uint32_t body = hover_call(holder, GUEST(const HoverBodyHolderVtable, GUEST_U32(holder))->body, 0, NULL);
+    hover_call(body, GUEST(const HoverBodyVtable, GUEST_U32(body))->position_get, 1, &out_va);
+}
+
+/* 0x0008DF20 (slot +0x38 of the class): steer. The arguments are the turn, the stick's two directions and the lift; only two states take the
+ * stick, and only they lift and turn. In order: the velocity is slowed by friction, the heading turned (not below 0), a push to the side added along the
+ * character, one ahead and up as the camera looks, the whole held to the type's speed, and the climb changed towards the height it is to
+ * have over the surface. The original keeps the numbers it works out in the argument slots (kept). */
+typedef struct { float turn, side, ahead, lift; } HoverSteerSlots;                            /* the arguments, as they are passed */
+typedef struct { HoverVector velocity, position; } HoverSteerFrame;                           /* two of the original's locals, at its end */
+
+static void hover_friction(HoverVector *v, float least)
+{
+    const float sum = (float)hover_flat_sq(v);
+    if (!(hover_flat_sq(v) > *GUEST(const float, FLOAT_ZERO)))
+        return;
+    const double speed = hover_x87(FN_SQRTF, sum);
+    if (speed > least) {
+        const double part = x87_div(least, speed);
+        v->x = (float)x87_sub(v->x, x87_mul(v->x, part));
+        v->y = (float)x87_sub(v->y, x87_mul(v->y, part));
+    } else {
+        v->x = 0.0f;
+        v->y = 0.0f;
+    }
+}
+
+/* the heading after the turn */
+static float hover_heading_turn(uint32_t mover_va, float turn, float dt)
+{
+    HoverMover *m = GUEST(HoverMover, mover_va);
+    const HoverSteerType *type = hover_type(m);
+    float heading = m->heading;
+    const double much = hover_x87(FN_ABS_F, turn);
+    if (!(much > *GUEST(const float, F_TURN_LEAST))) {
+        m->turning = 0.0f;
+        return heading;
+    }
+    const bool reversed = GUEST(const HoverView, GUEST(const HoverParts, m->parts)->view)->turn_reversed != 0;
+    const float way = *GUEST(const float, reversed ? F_MINUS_ONE : FLOAT_ONE);
+    m->turning = (float)x87_mul(much, type->turn_rate);
+    const double turned = x87_sub(heading, x87_mul(x87_mul(x87_mul(way, dt), turn), type->turn_rate));
+    heading = (float)turned;
+    if (turned < *GUEST(const float, FLOAT_ZERO))
+        heading = (float)x87_add(heading, *GUEST(const float, F_FULL_TURN));
+    const uint32_t bits = bits_of_float(heading);
+    hover_call(mover_va, hover_vtable(m)->heading_set, 1, &bits);
+    return heading;
+}
+
+static void hover_push(const HoverMover *m, HoverSteerSlots *slots, uint32_t velocity_va, float heading, float dt)
+{
+    HoverVector *v = GUEST(HoverVector, velocity_va);
+    const HoverSteerType *type = hover_type(m);
+    hover_turn_xy(velocity_va, -heading);
+    v->y = (float)x87_sub(v->y, x87_mul(x87_mul(dt, m->side_push), slots->side));
+    v->z = (float)x87_add(x87_mul(x87_mul(dt, type->lift_push), slots->lift), v->z);
+    hover_turn_xy(velocity_va, heading);
+
+    guest_thiscall(FN_HEADING, GUEST(const HoverPlayer, GUEST(const HoverSession, m->session)->player)->camera, 0, NULL);
+    slots->side = (float)x87_sub(guest_pop_st0(), *GUEST(const float, F_HEADING_OFFSET));
+    hover_turn_xy(velocity_va, -slots->side);
+    v->y = (float)x87_add(x87_mul(x87_mul(dt, type->ahead_push), slots->ahead), v->y);
+    const float fastest = type->fastest;
+    const double speed_sq = hover_flat_sq(v);
+    slots->turn = fastest;
+    slots->ahead = (float)speed_sq;
+    if (speed_sq > x87_mul(fastest, fastest)) {
+        const double part = x87_div(fastest, hover_x87(FN_SQRTF, slots->ahead));
+        v->x = (float)x87_mul(v->x, part);
+        v->y = (float)x87_mul(v->y, part);
+    }
+    hover_turn_xy(velocity_va, slots->side);
+}
+
+/* the height it is to be at: over the surface, or over the type's lowest where the surface lies below that */
+static double hover_height_wanted(const HoverMover *m, HoverSteerSlots *slots)
+{
+    const HoverSteerType *type = hover_type(m);
+    const float over = hover_is_raised(m) || !m->is_low ? type->height : type->height_low;
+    const float surface = GUEST(const HoverSurface, m->surface)->height;
+    slots->turn = type->lowest < surface ? surface : type->lowest;
+    slots->side = (float)x87_add(slots->turn, over);
+    return hover_is_raised(m) ? x87_add(slots->turn, type->height) : slots->side;
+}
+
+static void hover_climb(uint32_t mover_va, HoverSteerSlots *slots, uint32_t frame_va)
+{
+    HoverMover *m = GUEST(HoverMover, mover_va);
+    HoverSteerFrame *f = GUEST(HoverSteerFrame, frame_va);
+    const HoverSteerType *type = hover_type(m);
+    const double wanted = hover_height_wanted(m, slots);
+    if (!m->has_height) {
+        /* the first time a surface is known it is put there at once */
+        if (GUEST(const HoverSurface, m->surface)->is_known) {
+            const uint32_t place[2] = { frame_va + (uint32_t)offsetof(HoverSteerFrame, position), 0 };
+            f->position.z = (float)wanted;
+            m->has_height = 1;
+            const uint32_t body = guest_thiscall(FN_HOVER_BODY, mover_va, 0, NULL);
+            hover_call(body, GUEST(const HoverBodyVtable, GUEST_U32(body))->position_set, 2, place);
+        }
+        f->velocity.z = 0.0f;
+        return;
+    }
+    slots->turn = (float)x87_sub(wanted, f->position.z);
+    const bool falls = f->velocity.z > slots->turn;
+    const double climb = falls ? x87_sub(f->velocity.z, type->climb_change) : x87_add(f->velocity.z, type->climb_change);
+    const uint32_t args[2] = { bits_of_float((float)climb), bits_of_float(slots->turn) };
+    guest_call(falls ? FN_FLOAT_MOST : FN_FLOAT_LEAST, 0, 0, 2, args);
+    f->velocity.z = (float)guest_pop_st0();
+}
+
+static void hover_steer(uint32_t mover_va, HoverSteerSlots *slots, uint32_t frame_va)
+{
+    HoverMover *m = GUEST(HoverMover, mover_va);
+    HoverSteerFrame *f = GUEST(HoverSteerFrame, frame_va);
+    const uint32_t limits[2] = { bits_of_float(-1.0f), bits_of_float(1.0f) }, state = GUEST_U32(m->state);
+    const HoverWorld *world = GUEST(const HoverWorld, GUEST_U32(ENGINE_SINGLETON));
+    const float dt = (float)x87_div(*GUEST(const float, FLOAT_ONE), world->frames_a_second);
+    if (world->is_held || state == HOVER_STATE_LOCKED || !hover_is_active(m))
+        return;
+    const float slowing = (float)x87_mul(dt, hover_type(m)->slowing);
+    const bool steered = state == HOVER_STATE_STEER_1 || state == HOVER_STATE_STEER_2;
+    if (!steered) {
+        slots->lift = 0.0f;
+        slots->turn = 0.0f;
+    }
+    m->stick.side = steered ? x87_float_copy(slots->side) : *GUEST(const float, FLOAT_ZERO);
+    m->stick.ahead = steered ? x87_float_copy(slots->ahead) : *GUEST(const float, FLOAT_ZERO);
+    m->stick.turn = slots->turn;
+    guest_call(FN_CLAMP_VEC3, mover_va + (uint32_t)offsetof(HoverMover, stick), 0, 2, limits);
+    slots->side = m->eased.side;
+    slots->ahead = m->eased.ahead;
+
+    hover_position_get(m, frame_va + (uint32_t)offsetof(HoverSteerFrame, position));
+    hover_call(mover_va, hover_vtable(m)->velocity_get, 1, &frame_va);
+    hover_friction(&f->velocity, slowing);
+    const float heading = hover_heading_turn(mover_va, slots->turn, dt);
+    hover_push(m, slots, frame_va, heading, dt);
+    hover_climb(mover_va, slots, frame_va);
+    hover_call(mover_va, hover_vtable(m)->velocity_set, 1, &frame_va);
+    m->is_steered = 1;
+}
+
+/* thiscall (four floats), ret 0x10; 0x28 bytes of locals and three saved registers; a slot without a result. It moves the character:
+ * movement_owner_writes_decline. */
+void movement_glue_hover_steer(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 0x34u;
+    hover_steer(g_ecx, GUEST(HoverSteerSlots, entry + 4u), entry - (uint32_t)sizeof(HoverSteerFrame));
+    g_esp = entry;
+    guest_return(0x10);
+}
+
+/* 0x0008E650: the frame of the same mover: its speed and the sound for it, the push to the side growing to the type's most, the character made active
+ * or not when it is not what the mover wants, then how it leans. Hovering: `eased` follows the stick, and the leans go to 5 degrees
+ * times the stick (the roll by its side and half its turn, held to 1), faster while it is moved. Not: the character is turned upright and the
+ * leans go back to 0. Last the class's own step, with the place it is at. The change of velocity it works out, and the velocity as the character sees
+ * it, are used by nothing (kept: the calls). */
+typedef struct {                             /* the original's locals */
+    HoverVector velocity;                    /* +0x00 */
+    union { HoverVector to_go; float turn[4]; } a;            /* +0x0C */
+    HoverVector own_velocity;                /* +0x1C  and the axis */
+    HoverVector change;                      /* +0x28 */
+    HoverVector position;                    /* +0x34 */
+    float       upright[4];                  /* +0x40 */
+} HoverFrame;
+#define HOVER_LOCAL(frame_va, member) ((frame_va) + (uint32_t)offsetof(HoverFrame, member))
+
+/* whether it grew */
+static bool hover_side_push_grow(HoverMover *m, float dt)
+{
+    const float most = hover_type(m)->side_push_most;
+    if (!(m->side_push < most))
+        return false;
+    const double grown = x87_add(x87_mul(dt, m->side_push_gain), m->side_push);
+    m->side_push = grown > most ? most : (float)grown;
+    return true;
+}
+
+static void hover_velocity_change(uint32_t mover_va, uint32_t frame_va, float dt)
+{
+    HoverMover *m = GUEST(HoverMover, mover_va);
+    const uint32_t change = HOVER_LOCAL(frame_va, change);
+    const uint32_t rate = bits_of_float((float)x87_div(*GUEST(const float, FLOAT_ONE), dt));
+    guest_call(FN_VEC3_LESS, change, mover_va + (uint32_t)offsetof(HoverMover, velocity), 1, &frame_va);
+    m->velocity = GUEST(const HoverFrame, frame_va)->velocity;
+    guest_call(FN_VEC3_SCALE, change, change, 1, &rate);
+}
+
+static void hover_active_tell(const HoverMover *m)
+{
+    const uint8_t wanted = m->wants_active;
+    const HoverCharacterVtable *methods = hover_character_vtable(m);
+    const uint8_t now = (uint8_t)hover_call(m->character, methods->is_active, 0, NULL);
+    if (wanted != now)
+        hover_call(m->character, wanted ? hover_character_vtable(m)->activate : hover_character_vtable(m)->deactivate, 0, NULL);
+}
+
+static void hover_stick_ease(uint32_t mover_va, uint32_t frame_va)
+{
+    HoverMover *m = GUEST(HoverMover, mover_va);
+    const uint32_t to_go = HOVER_LOCAL(frame_va, a), eased = mover_va + (uint32_t)offsetof(HoverMover, eased);
+    const float most = hover_type(m)->ease;
+    const uint32_t limits[2] = { bits_of_float(-most), bits_of_float(most) };
+    memcpy(&GUEST(HoverFrame, frame_va)->a, &m->stick, sizeof m->stick);
+    guest_call(FN_VEC3_LESS, to_go, to_go, 1, &eased);
+    guest_call(FN_CLAMP_VEC3, to_go, 0, 2, limits);
+    guest_call(FN_VEC3_ADD, eased, eased, 1, &to_go);
+}
+
+static void hover_lean_set(uint32_t lean_va, float value)
+{
+    const uint32_t args[2] = { bits_of_float(value), 1 };
+    guest_thiscall(FN_LEAN_SET, lean_va, 2, args);
+}
+
+static void hover_lean_step(uint32_t lean_va, float rate, float dt)
+{
+    const uint32_t step = bits_of_float((float)x87_mul(rate, dt));
+    guest_thiscall(FN_LEAN_STEP, lean_va, 1, &step);
+}
+
+static void hover_lean_statics_set(void)
+{
+    uint32_t *set = GUEST(uint32_t, LEAN_STATICS_SET);
+    if (!(*set & 1u)) {
+        *set |= 1u;
+        *GUEST(float, F_LEAN_PITCH) = LEAN_FIVE_DEGREES;
+    }
+    if (!(*set & 2u)) {
+        *set |= 2u;
+        *GUEST(float, F_LEAN_ROLL) = LEAN_FIVE_DEGREES;
+    }
+}
+
+static bool hover_stick_moved(float value) { return hover_x87(FN_ABS_F, value) > *GUEST(const float, F_STICK_LEAST); }
+
+static void hover_lean(uint32_t mover_va, float dt)
+{
+    const HoverMover *m = GUEST(const HoverMover, mover_va);
+    const uint32_t pitch_va = mover_va + (uint32_t)offsetof(HoverMover, pitch), roll_va = mover_va + (uint32_t)offsetof(HoverMover, roll);
+    const float one = *GUEST(const float, FLOAT_ONE), minus_one = *GUEST(const float, F_MINUS_ONE);
+    const float pitch = (float)x87_mul(*GUEST(const float, F_LEAN_PITCH), m->stick.ahead);
+    float over = (float)x87_add(x87_mul(*GUEST(const float, F_LEAN_BY_TURN), m->stick.turn), m->stick.side);
+    if (!(minus_one < over))
+        over = minus_one;
+    else if (over > one)
+        over = one;
+    const float roll = (float)-x87_mul(over, *GUEST(const float, F_LEAN_ROLL));
+    hover_lean_set(pitch_va, pitch);
+    hover_lean_set(roll_va, roll);
+
+    float rate = *GUEST(const float, F_LEAN_RATE);
+    if (hover_stick_moved(m->stick.side) || hover_stick_moved(m->stick.turn))
+        rate = *GUEST(const float, F_LEAN_RATE_MOVING);
+    hover_lean_step(roll_va, rate, dt);
+    rate = *GUEST(const float, F_LEAN_RATE);
+    if (hover_stick_moved(m->stick.ahead))
+        rate = *GUEST(const float, F_LEAN_RATE_MOVING);
+    hover_lean_step(pitch_va, rate, dt);
+}
+
+/* a locked character that is braked: once, against the way it moves, and it stops spinning */
+static void hover_brake(uint32_t mover_va, uint32_t state, uint32_t frame_va)
+{
+    static const uint32_t k_still = DIR_IDLE;
+    HoverMover *m = GUEST(HoverMover, mover_va);
+    if (!GUEST(const HoverBraked, m->character)->is_braked || state != HOVER_STATE_LOCKED || !(m->brake > *GUEST(const float, FLOAT_ZERO)))
+        return;
+    const uint32_t by = bits_of_float(m->brake);
+    guest_call(FN_VEC3_SLOWED, frame_va, frame_va, 1, &by);
+    hover_call(mover_va, hover_vtable(m)->push, 1, &frame_va);
+    hover_call(mover_va, hover_vtable(m)->spin_set, 1, &k_still);
+    m->brake = 0.0f;
+}
+
+static void hover_upright(uint32_t mover_va, uint32_t frame_va, float dt)
+{
+    const HoverMover *m = GUEST(const HoverMover, mover_va);
+    HoverFrame *f = GUEST(HoverFrame, frame_va);
+    const uint32_t pitch_va = mover_va + (uint32_t)offsetof(HoverMover, pitch), roll_va = mover_va + (uint32_t)offsetof(HoverMover, roll);
+    const uint32_t angle = bits_of_float((float)x87_add(m->heading, *GUEST(const float, F_HEADING_OFFSET)));
+    const uint32_t place = m->character + (uint32_t)offsetof(HoverCharacter, place), turn[2] = { HOVER_LOCAL(frame_va, upright), 1 };
+    f->own_velocity = (HoverVector){ 0.0f, 0.0f, 1.0f };
+    guest_call(FN_QUAT_AXIS_ANGLE, HOVER_LOCAL(frame_va, a), HOVER_LOCAL(frame_va, own_velocity), 1, &angle);
+    memcpy(f->upright, f->a.turn, sizeof f->upright);
+    hover_call(place, GUEST(const HoverPlaceVtable, GUEST_U32(place))->turn_set, 2, turn);
+    hover_lean_set(pitch_va, 0.0f);
+    hover_lean_set(roll_va, 0.0f);
+    hover_lean_step(pitch_va, *GUEST(const float, F_LEAN_RATE_OUT), dt);
+    hover_lean_step(roll_va, *GUEST(const float, F_LEAN_RATE_OUT), dt);
+}
+
+static void hover_update(uint32_t mover_va, float dt, uint32_t frame_va)
+{
+    HoverMover *m = GUEST(HoverMover, mover_va);
+    HoverFrame *f = GUEST(HoverFrame, frame_va);
+    const uint32_t moved[3] = { bits_of_float(dt), HOVER_LOCAL(frame_va, position), 0 };
+    if (GUEST(const HoverWorld, GUEST_U32(ENGINE_SINGLETON))->is_held)
+        return;
+    hover_call(mover_va, hover_vtable(m)->velocity_get, 1, &frame_va);
+    const float speed = (float)hover_x87(FN_SQRTF, (float)hover_flat_sq(&f->velocity));
+    const uint32_t speed_bits = bits_of_float(speed);
+    m->speed = speed;
+    const bool pushed = hover_side_push_grow(m, dt);
+    guest_thiscall(FN_HOVER_SOUND, mover_va, 1, &speed_bits);
+    hover_velocity_change(mover_va, frame_va, dt);
+    const uint32_t state = GUEST_U32(m->state);
+    hover_active_tell(m);
+    if (hover_is_active(m)) {
+        hover_lean_statics_set();
+        const float heading = m->heading;
+        hover_stick_ease(mover_va, frame_va);
+        if (pushed) {
+            f->own_velocity = f->velocity;
+            hover_turn_xy(HOVER_LOCAL(frame_va, own_velocity), -heading);
+        }
+        hover_lean(mover_va, dt);
+        hover_brake(mover_va, state, frame_va);
+        m->is_steered = 0;
+    } else {
+        hover_upright(mover_va, frame_va, dt);
+    }
+    hover_position_get(m, HOVER_LOCAL(frame_va, position));
+    hover_call(mover_va, hover_vtable(m)->moved, 3, moved);
+}
+
+/* thiscall (dt), ret 4; 0x60 bytes of locals and four saved registers; its one caller reads no result. It turns and places the character:
+ * movement_owner_writes_decline. */
+void movement_glue_hover_update(void)
+{
+    const uint32_t entry = g_esp;
+    const float dt = *GUEST(const float, entry + 4u);
+    g_esp = entry - 0x70u;
+    hover_update(g_ecx, dt, entry - (uint32_t)sizeof(HoverFrame));
+    g_esp = entry;
+    guest_return(4);
+}
+
+
+/* 0x00058C30: give the hold its body: a character proxy of its own (0x0012B6C0), with seven numbers from the image,
+ * the size the player's type names, the player as its owner, and one of the flags at +0xB3 set. The player's body
+ * owner is told of it, and the hold starts let go. */
+#define HOLD_ALLOCATE_VA        0x0006B6F0u      /* cdecl (bytes) */
+#define PROXY_CONSTRUCT_VA      0x0012B6C0u      /* thiscall () -> this */
+#define PROXY_TARGETS_VA        0x0012B280u      /* thiscall, seven floats: pivot_controller_set */
+#define HOLD_TARGETS_VA         0x00247E78u      /* the first six: 0.4, 0.6, 0.25, ... */
+#define HOLD_TARGET_LAST_VA     0x0025AC54u
+enum { PROXY_BYTES = 0xC0, HOLD_TARGETS = 6, PROXY_FLAG_3 = 8 };
+typedef struct {
+    uint32_t unknown_0x00[4];
+    uint32_t set_size;           /* +0x10  (three floats) */
+    uint32_t unknown_0x14;
+    uint32_t set_owner;          /* +0x18  (owner, float) */
+    uint8_t  unknown_0x1C[0x24];
+    uint32_t unknown_0x40;       /* +0x40  (0, 0) */
+    uint8_t  unknown_0x44[0x24];
+    uint32_t unknown_0x68;       /* +0x68  (0) */
+} ProxyVtable;
+_Static_assert(offsetof(ProxyVtable, set_owner) == 0x18, "ProxyVtable layout");
+_Static_assert(offsetof(ProxyVtable, unknown_0x40) == 0x40, "ProxyVtable layout");
+_Static_assert(offsetof(ProxyVtable, unknown_0x68) == 0x68, "ProxyVtable layout");
+typedef struct { uint8_t unknown_0x00[0xB3]; uint8_t flags; } ProxyFlags;                     /* +0xB3 */
+typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t type; } HoldingPlayer;                  /* +0x1C */
+typedef struct {
+    uint8_t  unknown_0x00[0x54];
+    uint32_t size[2];            /* +0x54, +0x58  floats */
+    uint8_t  unknown_0x5C[0x3C];
+    uint32_t size_0x98;          /* +0x98 */
+} HoldingPlayerType;
+_Static_assert(offsetof(HoldingPlayerType, size_0x98) == 0x98, "HoldingPlayerType layout");
+typedef struct { uint32_t set_body; } BodyOwnerSetVtable;                                      /* +0x00: (body) */
+
+static const ProxyVtable *hold_proxy_vtable(const HoldStates *hold)
+{
+    return GUEST(const ProxyVtable, GUEST_U32(hold->body));
+}
+
+static const HoldingPlayerType *hold_player_type(const HoldStates *hold)
+{
+    return GUEST(const HoldingPlayerType, GUEST(const HoldingPlayer, hold->player)->type);
+}
+
+static uint32_t hold_proxy_make(void)
+{
+    const uint32_t bytes = PROXY_BYTES;
+    const uint32_t made = guest_thiscall(HOLD_ALLOCATE_VA, 0, 1, &bytes);
+    return made ? guest_thiscall(PROXY_CONSTRUCT_VA, made, 0, NULL) : 0;
+}
+
+static void hold_proxy_set_up(HoldStates *hold)
+{
+    static const uint32_t zeros[2] = { 0, 0 };
+    uint32_t targets[HOLD_TARGETS + 1];
+    memcpy(targets, GUEST(const uint32_t, HOLD_TARGETS_VA), HOLD_TARGETS * sizeof(uint32_t));
+    targets[HOLD_TARGETS] = GUEST_U32(HOLD_TARGET_LAST_VA);
+    guest_thiscall(PROXY_TARGETS_VA, hold->body, HOLD_TARGETS + 1, targets);
+
+    const HoldingPlayerType *type = hold_player_type(hold);
+    const uint32_t size[3] = { type->size[0], type->size[1], type->size_0x98 };
+    guest_thiscall(hold_proxy_vtable(hold)->set_size, hold->body, 3, size);
+    const uint32_t owner[2] = { hold->player, hold_player_type(hold)->size[0] };
+    guest_thiscall(hold_proxy_vtable(hold)->set_owner, hold->body, 2, owner);
+    guest_thiscall(hold_proxy_vtable(hold)->unknown_0x68, hold->body, 1, zeros);
+    guest_thiscall(hold_proxy_vtable(hold)->unknown_0x40, hold->body, 2, zeros);
+    GUEST(ProxyFlags, hold->body)->flags |= PROXY_FLAG_3;
+}
+
+static void hold_make_body(uint32_t hold_va)
+{
+    HoldStates *hold = GUEST(HoldStates, hold_va);
+    hold->body = hold_proxy_make();
+    hold_proxy_set_up(hold);
+    const uint32_t owner = hold->player + (uint32_t)offsetof(MovedCharacter, body_owner);
+    guest_thiscall(GUEST(const BodyOwnerSetVtable, GUEST_U32(owner))->set_body, owner, 1, &hold->body);
+    hold_switch(hold_va, false);
+}
+
+/* thiscall, plain ret, two saved registers; the caller reads no result. The proxy is allocated and joins the
+ * physics: movement_owner_writes_decline. */
+void movement_glue_hold_make_body(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 8u;
+    hold_make_body(g_ecx);
+    g_esp = entry;
+    guest_return(0);
 }
