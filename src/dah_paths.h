@@ -26,4 +26,7 @@ int dah_paths_take_xbe(void **data, size_t *size);
 int dah_paths_setting_get(const char *key, char *out, size_t n);
 int dah_paths_setting_set(const char *key, const char *value);
 
+/* The path of `name` beside settings.ini. 0: there is no such folder. */
+int dah_paths_data_file(const char *name, char *out, size_t n);
+
 #endif

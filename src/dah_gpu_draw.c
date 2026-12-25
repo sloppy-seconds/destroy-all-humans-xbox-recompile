@@ -59,6 +59,8 @@ extern uintptr_t g_xbox_mem_offset;
 /* Implemented in dah_gpu_sdl3.c; declared here for the callers below. */
 #include "dah_xr_gpu.h"
 #include "dah_gpu_gather.h"
+#include "dah_gpu_warm.h"
+#include "dah_paths.h"
 #include "dah_vr_present.h"
 #include "dah_vr_view.h"
 
@@ -324,6 +326,18 @@ static int ddg_aniso;
  * though the title asks for trilinear on many). An enhancement: on the console
  * those shimmer at a distance. */
 static int ddg_trilinear;
+/* Against shimmer in the distance, which a headset shows far more than a screen: the head never
+ * holds still. Both are on in the Android build and off elsewhere.
+ * DAH_GPU_A2C=1: with MSAA, an alpha-tested draw that does not blend (leaves, fences, gravel)
+ * turns its alpha into sample coverage, as the browser renderer does (dah_rc_glsl.h).
+ * DAH_GPU_MIP_BIAS: levels added to the title's own bias; above 0 is softer and calmer. */
+#ifdef __ANDROID__
+static int ddg_a2c = 1;
+static float ddg_mip_bias = 0.5f;
+#else
+static int ddg_a2c;
+static float ddg_mip_bias;
+#endif
 /* What the title asks for, for the periodic line: [min filter][mag filter]. */
 static unsigned long ddg_filter_seen[8][8];
 /* Textures created, and how many of those the title gave mip levels
@@ -413,6 +427,8 @@ static SDL_GPUSampler *ddg_sampler_for(const Nv2aTexture *t, int linear)
             /* 13-bit signed, 1/256ths (xemu pgraph_convert_lod_bias_to_float),
              * clamped to the 2.0 every Vulkan device must accept. */
             b = (float)((bias & 0x1000) ? (int)(bias | ~0x1FFFu) : (int)bias) / 256.0f;
+            if (mip)
+                b += ddg_mip_bias;
             si.mip_lod_bias = b > 2.0f ? 2.0f : b < -2.0f ? -2.0f : b;
             si.min_lod = 0.0f;
             si.max_lod = mip ? 1000.0f : 0.0f;    /* the texture's level count clamps it */
@@ -886,8 +902,9 @@ static void ddg_submit_fail(const char *where)
 
 /* --------------------------------------------------------------- shader build */
 
-/* Uniform buffers the next ddg_compile() declares (SDL wants the count). */
-static int ddg_compile_ubos;
+/* Uniform buffers the next ddg_compile() declares (SDL wants the count). Each thread its own:
+ * dah_gpu_warm.c compiles ahead on another. */
+static _Thread_local int ddg_compile_ubos;
 
 #if defined(DAH_HAVE_SPIRV_CROSS)
 /* SPIR-V to MSL for SDL's Metal driver (docs/macos-build-plan.md, phase 4).
@@ -1065,7 +1082,7 @@ static int ddg_compile(SDL_GPUShaderStage stage, const char *src, int samplers,
             if (!(SDL_GetGPUShaderFormats(ddg_dev) & SDL_GPU_SHADERFORMAT_SPIRV) &&
                 (SDL_GetGPUShaderFormats(ddg_dev) & SDL_GPU_SHADERFORMAT_MSL)) {
                 /* Metal: the same shader, translated. */
-                static char entry[64];
+                char entry[64];
                 char *msl = ddg_spirv_to_msl(spv, words, stage, samplers,
                                              ddg_compile_ubos, entry, sizeof entry);
                 if (msl) {
@@ -1287,6 +1304,23 @@ static uint32_t ddg_rc_hash(const Nv2aCombiner *rc)
  * Emits the test for the value about to be written. */
 static int ddg_atest_enable = 1, ddg_atest_on = 1;
 static uint32_t ddg_atest_func = 0x207, ddg_atest_ref = 0;
+
+/* What the combiner shader takes as parameters: its 18 constant colours, then the
+ * alpha reference (dah_rc_glsl.h). As literals in the shader, every new colour of a
+ * fade or a flash was a new shader and pipeline, made in the middle of a frame: a
+ * quarter of a second each on a Quest 2, and a third of a play session in all.
+ * DAH_GPU_RC_BAKED=1 is the old way, to compare. */
+static struct { float rc[18][4], aref[4]; } ddg_rc_push;
+static int ddg_rc_push_on, ddg_rc_baked;
+
+/* Alpha to coverage for the draw at hand: a GREATER/GEQUAL test, not blended (a
+ * blended draw's alpha is its blend factor). */
+static int ddg_a2c_for(int blend)
+{
+    return ddg_a2c && ddg_samples != SDL_GPU_SAMPLECOUNT_1 && !blend
+        && ddg_atest_enable && ddg_atest_on
+        && (ddg_atest_func == 0x204 || ddg_atest_func == 0x206);
+}
 static uint32_t ddg_force_ref, ddg_force_func;
 
 
@@ -1415,34 +1449,78 @@ static uint32_t ddg_stencil_op_code(uint32_t op)
     return (uint32_t)ddg_stencil_op(op) & 7u;
 }
 
+/* A batch's vertices as the fixed vertex shader takes them, and a program's 16 inputs. */
+static const SDL_GPUVertexBufferDescription ddg_vbd = {
+    .slot = 0, .pitch = DDG_VB_STRIDE,
+    .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX, .instance_step_rate = 0,
+};
+static const SDL_GPUVertexAttribute ddg_attrs[9] = {
+    { .location = 0, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 0 },
+    { .location = 1, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 16 },
+    { .location = 2, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = 32 },
+    { .location = 3, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 40 },
+    { .location = 4, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 56 },
+    { .location = 5, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 72 },
+    { .location = 6, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 88 },
+    { .location = 7, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 104 },
+    { .location = 8, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 120 },
+};
+static const SDL_GPUVertexBufferDescription ddg_pvbd = {
+    .slot = 0, .pitch = 16 * 16,
+    .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX, .instance_step_rate = 0,
+};
+
+static SDL_GPUVertexInputState ddg_layout(int program)
+{
+    static SDL_GPUVertexAttribute in[16];
+    if (!in[1].offset)
+        for (Uint32 i = 0; i < 16; i++)
+            in[i] = (SDL_GPUVertexAttribute){ .location = i, .buffer_slot = 0,
+                .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 16 * i };
+    return (SDL_GPUVertexInputState){
+        .vertex_buffer_descriptions = program ? &ddg_pvbd : &ddg_vbd, .num_vertex_buffers = 1,
+        .vertex_attributes = program ? in : ddg_attrs, .num_vertex_attributes = program ? 16 : 9 };
+}
+
+/* ddg_compile for dah_gpu_warm.c, from any thread. */
+static int ddg_compile_ahead(SDL_GPUShaderStage stage, const char *src, int samplers, int uniform_buffers,
+                             SDL_GPUShader **out)
+{
+    const int was = ddg_compile_ubos;
+    int ok;
+    ddg_compile_ubos = uniform_buffers;
+    ok = ddg_compile(stage, src, samplers, out);
+    ddg_compile_ubos = was;
+    return ok;
+}
+
+/* Last run's shaders and pipelines, made again on a thread now (dah_gpu_warm.h), in
+ * gpu-shaders.bin beside settings.ini. DAH_GPU_WARM=0 turns it off, a path names another file. */
+static void ddg_warm_start(void)
+{
+    char path[4096];
+    const char *e = getenv("DAH_GPU_WARM");
+    const int off = ddg_rc_baked || (e && !strcmp(e, "0"));
+    WarmSetup w = { .device = ddg_dev, .compile = ddg_compile_ahead, .fixed_vertex_shader = ddg_vs,
+                    .layout = { ddg_layout(0), ddg_layout(1) }, .samples = ddg_samples };
+    if (e && strlen(e) > 1)
+        w.path = e;
+    else if (!off && dah_paths_data_file("gpu-shaders.bin", path, sizeof path))
+        w.path = path;
+    /* Raise the number when the shaders' text changes for all of them. */
+    w.identity = warm_hash(ddg_vert_src, strlen(ddg_vert_src), 1);
+    warm_start(&w);
+}
+
 static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
                                             const Nv2aCombiner *rc)
 {
-    SDL_GPUVertexBufferDescription vbd = {
-        .slot = 0, .pitch = DDG_VB_STRIDE,
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX, .instance_step_rate = 0,
-    };
-    SDL_GPUVertexAttribute attrs[9] = {
-        { .location = 0, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 0 },
-        { .location = 1, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 16 },
-        { .location = 2, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = 32 },
-        { .location = 3, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 40 },
-        { .location = 4, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 56 },
-        { .location = 5, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 72 },
-        { .location = 6, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 88 },
-        { .location = 7, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 104 },
-        { .location = 8, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = 120 },
-    };
-    SDL_GPUVertexBufferDescription pvbd = {
-        .slot = 0, .pitch = 16 * 16,
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX, .instance_step_rate = 0,
-    };
-    SDL_GPUVertexAttribute pattrs[16];
     SDL_GPUColorTargetDescription target;
     SDL_GPUGraphicsPipelineCreateInfo ci;
     SDL_GPUShader *rc_fs = NULL;
     static char rc_src[DDG_RC_SRC_MAX];
     uint32_t rc_hash = 0;
+    Uint64 t_new = 0, t_fs = 0;
     uint64_t fullkey, stkey = 0;
     int key, i;
 
@@ -1509,13 +1587,21 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     /* The combiner path caches on the program itself: two batches with the same
      * program want the same pipeline however they differ elsewhere, and the
      * register block is a better key than anything derived from it. */
+    ddg_rc_push_on = 0;
     if (ddg_rc_enable && rc) {
+        Nv2aCombiner shape = *rc;
+        if (!ddg_rc_baked) {
+            dah_rc_glsl_key(rc, &shape);
+            dah_rc_glsl_consts(rc, ddg_rc_push.rc);
+            ddg_rc_push.aref[0] = (float)ddg_atest_ref;
+            ddg_rc_push_on = 1;
+        }
         /* An SDL pipeline bakes in blend, depth, cull and write mask, so the
          * fixed-function key has to be part of the cache key. Until 12-04 it
          * was not: the first batch with a given combiner fixed the blend and
          * depth state of every later batch with that combiner
          * (docs/gpu-audit.md finding 13). */
-        rc_hash = ddg_rc_hash(rc) ^ ((uint32_t)fullkey * 0x9E3779B1u)
+        rc_hash = ddg_rc_hash(&shape) ^ ((uint32_t)fullkey * 0x9E3779B1u)
                   ^ ((uint32_t)(fullkey >> 32) * 0x85EBCA6Bu);
         /* The stage count is baked into the emitted program in exactly the way
          * the alpha test is a few lines below: ddg_rc_emit is handed min(tex,4)
@@ -1541,14 +1627,14 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
          * reference value is a different shader. */
         if (ddg_atest_enable && ddg_atest_on && ddg_atest_func != 0x207)
             rc_hash = rc_hash * 16777619u ^ (ddg_atest_func * 2654435761u)
-                    ^ (ddg_atest_ref * 40503u);
+                    ^ (ddg_rc_baked ? ddg_atest_ref * 40503u : 0) ^ (ddg_a2c_for(blend) ? 0x5BD1E995u : 0);
         {
             int hit = ddg_rc_find(rc_hash);
             if (hit >= 0 && ddg_rc_pipes[hit].pipe)
                 return ddg_rc_pipes[hit].pipe;
         }
         DahRcGlsl ro = { 0, ddg_v0_white, ddg_v1_alias, ddg_atest_enable && ddg_atest_on,
-                         ddg_atest_func, ddg_atest_ref };
+                         ddg_atest_func, ddg_atest_ref, ddg_a2c_for(blend), !ddg_rc_baked };
         if (!dah_rc_glsl(rc, tex < 4 ? tex : 4, &ro, rc_src, sizeof rc_src)) {
             if (ddg_rc_log > 0) {
                 ddg_rc_log--;
@@ -1603,8 +1689,10 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
     memset(&ci, 0, sizeof ci);
     ci.vertex_shader = ddg_prog_vs ? ddg_prog_vs : ddg_vs;
     if (rc_hash) {
-        if (!ddg_compile(SDL_GPU_SHADERSTAGE_FRAGMENT, rc_src,
-                         tex < 4 ? tex : 4, &rc_fs) || !rc_fs) {
+        t_new = SDL_GetTicksNS();
+        rc_fs = warm_shader(SDL_GPU_SHADERSTAGE_FRAGMENT, rc_src, tex < 4 ? tex : 4, !ddg_rc_baked);
+        t_fs = SDL_GetTicksNS();
+        if (!rc_fs) {
             if (ddg_rc_log > 0) {
                 ddg_rc_log--;
                 DDG_LOG("rc: GLSL did not compile (control=0x%08X)\n", rc->control);
@@ -1630,21 +1718,7 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
                      : tex >= 4 ? ddg_fs_tex4
                      : tex == 3 ? ddg_fs_tex3
                      : tex == 2 ? ddg_fs_tex2 : ddg_fs_tex;
-    ci.vertex_input_state.vertex_buffer_descriptions = &vbd;
-    ci.vertex_input_state.num_vertex_buffers = 1;
-    ci.vertex_input_state.vertex_attributes = attrs;
-    ci.vertex_input_state.num_vertex_attributes = 9;
-    if (ddg_prog_vs) {
-        for (i = 0; i < 16; i++) {
-            pattrs[i].location = (Uint32)i;
-            pattrs[i].buffer_slot = 0;
-            pattrs[i].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
-            pattrs[i].offset = (Uint32)(16 * i);
-        }
-        ci.vertex_input_state.vertex_buffer_descriptions = &pvbd;
-        ci.vertex_input_state.vertex_attributes = pattrs;
-        ci.vertex_input_state.num_vertex_attributes = 16;
-    }
+    ci.vertex_input_state = ddg_layout(ddg_prog_vs != NULL);
     ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     /* Culling and depth-write were both hardcoded and both vary on this title:
@@ -1679,14 +1753,21 @@ static SDL_GPUGraphicsPipeline *ddg_pipeline(int tex, int blend, int depth,
         ? SDL_GPU_TEXTUREFORMAT_INVALID : ddg_depth_fmt;
     ci.target_info.has_depth_stencil_target = ddg_skip_depth ? false : true;
     ci.multisample_state.sample_count = ddg_samples;
+    ci.multisample_state.enable_alpha_to_coverage = rc_hash && ddg_a2c_for(blend);
 
     if (rc_hash) {
         if (ddg_rc_n < DDG_RC_PIPE_MAX) {
             ddg_rc_pipes[ddg_rc_n].hash = rc_hash;
             ddg_rc_pipes[ddg_rc_n].fs = rc_fs;
-            ddg_rc_pipes[ddg_rc_n].pipe = SDL_CreateGPUGraphicsPipeline(ddg_dev, &ci);
+            ddg_rc_pipes[ddg_rc_n].pipe = warm_pipeline(&ci, ddg_prog_vs != NULL);
             ddg_rc_index(rc_hash, ddg_rc_n);
             ddg_rc_n++;
+            {
+                Uint64 now = SDL_GetTicksNS();
+                if (now - t_new > 20000000u)    /* longer than a display frame: it was seen */
+                    DDG_LOG("made pipeline %d in a frame: shader %.0f ms, pipeline %.0f ms\n",
+                            ddg_rc_n, (t_fs - t_new) / 1e6, (now - t_fs) / 1e6);
+            }
             if (!ddg_rc_pipes[ddg_rc_n - 1].pipe)
                 DDG_LOG("rc pipeline failed (tex=%d blend=%d depth=%d cull=%d dw=%u "
                         "mask=%d): %s\n", tex, blend, depth, (int)ddg_cull_mode(),
@@ -2299,7 +2380,7 @@ static SDL_GPUShader *ddg_prog_shader(const Nv2aProgramBatch *pb)
 {
     static char body[1 << 18], src[(1 << 18) + 8192];
     uint32_t k = (uint32_t)(pb->program_hash % DDG_VSH_SLOTS);
-    int len, ubos;
+    int len;
 
     for (;; k = (k + 1) % DDG_VSH_SLOTS) {
         if (ddg_vsh[k].hash == pb->program_hash)
@@ -2333,11 +2414,8 @@ static SDL_GPUShader *ddg_prog_shader(const Nv2aProgramBatch *pb)
             if ((f = fopen(path, "w"))) { fputs(body, f); fclose(f); }
         }
     }
-    ubos = ddg_compile_ubos;
-    ddg_compile_ubos = 1;
-    if (ddg_compile(SDL_GPU_SHADERSTAGE_VERTEX, src, 0, &ddg_vsh[k].vs) && ddg_vsh[k].vs)
+    if ((ddg_vsh[k].vs = warm_shader(SDL_GPU_SHADERSTAGE_VERTEX, src, 0, 1)) != NULL)
         ddg_vsh[k].failed = 0;
-    ddg_compile_ubos = ubos;
     DDG_LOG("vsh: program %016llx %s (%d programs)\n",
             (unsigned long long)pb->program_hash,
             ddg_vsh[k].failed ? "FAILED to compile" : "compiled", ddg_vsh_n);
@@ -2718,14 +2796,32 @@ static int ddg_tex_format(uint32_t color, SDL_GPUTextureFormat *fmt, uint32_t *b
     }
 }
 
-/* FNV-1a over the guest bytes. Exact, not sampled: a texture that changed only
- * in the middle still has to be noticed. */
+/* A hash of the guest bytes. Exact, not sampled: a texture that changed only
+ * in the middle still has to be noticed. Four sums side by side, eight bytes
+ * each a step: byte by byte (FNV-1a) this was 16% of the drawing thread on a
+ * Quest 2. Only ever compared within a run. */
 static uint64_t ddg_hash(const uint8_t *p, size_t n)
 {
-    uint64_t h = 1469598103934665603ULL;
-    size_t i;
-    for (i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
-    return h;
+    const uint64_t m = 0x9E3779B97F4A7C15ULL;
+    uint64_t h[4] = { 1469598103934665603ULL ^ n, m, ~m, 1099511628211ULL }, w[4], r;
+    int k;
+    for (; n >= sizeof w; p += sizeof w, n -= sizeof w) {
+        memcpy(w, p, sizeof w);
+        for (k = 0; k < 4; k++) {
+            h[k] = (h[k] ^ w[k]) * m;
+            h[k] ^= h[k] >> 32;
+        }
+    }
+    memset(w, 0, sizeof w);
+    memcpy(w, p, n);
+    r = 0;
+    for (k = 0; k < 4; k++) {
+        h[k] = (h[k] ^ w[k]) * m;
+        h[k] ^= h[k] >> 32;
+        r = (r ^ h[k]) * m;
+        r ^= r >> 29;
+    }
+    return r;
 }
 
 /* X8R8G8B8 and its swizzled twin carry no alpha, so the byte sitting in the
@@ -3675,6 +3771,12 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
       { const char *a = getenv("DAH_GPU_ANISO");
         if (a && a[0]) ddg_aniso = (int)strtol(a, NULL, 0);
         if (ddg_aniso > 16) ddg_aniso = 16; }
+      ddg_rc_baked = ddg_env("DAH_GPU_RC_BAKED");
+      { const char *a = getenv("DAH_GPU_A2C"), *m = getenv("DAH_GPU_MIP_BIAS");
+        if (a && a[0]) ddg_a2c = a[0] != '0';
+        if (m && m[0]) ddg_mip_bias = (float)atof(m);
+        DDG_LOG("alpha to coverage %d, mip bias %.2f\n",
+                ddg_a2c && ddg_samples != SDL_GPU_SAMPLECOUNT_1, ddg_mip_bias); }
       ddg_feedback_dump = ddg_env("DAH_GPU_FEEDBACK_DUMP");
       ddg_rt_persist = ddg_env("DAH_GPU_RT_PERSIST");
       ddg_skip_additive = ddg_env("DAH_GPU_SKIP_ADDITIVE");
@@ -3741,6 +3843,7 @@ int dah_gpu_draw_init(SDL_GPUDevice *dev)
         ddg_failed = 1;
         return 0;
     }
+    ddg_warm_start();
     /* The window's present pass (dah_gpu_draw_present). Not fatal: without it
      * the window shows the CPU snapshot as before. */
     {
@@ -4704,7 +4807,9 @@ static void ddg_draw_one(const Nv2aSurface *sc, const Nv2aBatch *b)
             .has_stencil_ref = ddg_st_en != 0, .stencil_ref = (uint8_t)ddg_st_ref,
             .has_vertices = 1, .vertices = ddg_put_v, .indexed = ddg_prog != NULL,
             .indices = ddg_put_i, .count = ddg_prog ? ddg_prog->index_count : b->count,
-            .vertex_uniform = ddg_prog ? ddg_push : NULL, .vertex_uniform_size = ddg_push_size };
+            .vertex_uniform = ddg_prog ? ddg_push : NULL, .vertex_uniform_size = ddg_push_size,
+            .fragment_uniform = ddg_rc_push_on ? &ddg_rc_push : NULL,
+            .fragment_uniform_size = sizeof ddg_rc_push };
         if (!ddg_uv_debug && !ddg_tex_flat)
             for (; g.textures < ntex; g.textures++) {
                 g.texture[g.textures] = (SDL_GPUTextureSamplerBinding){ .texture = texs[g.textures],
@@ -4729,6 +4834,8 @@ static void ddg_draw_one(const Nv2aSurface *sc, const Nv2aBatch *b)
         SDL_SetGPUStencilReference(rp, (Uint8)ddg_st_ref);
     SDL_SetGPUViewport(rp, &view);
     SDL_SetGPUScissor(rp, &clip);
+    if (ddg_rc_push_on)
+        SDL_PushGPUFragmentUniformData(cmd, 0, &ddg_rc_push, sizeof ddg_rc_push);
     SDL_BindGPUVertexBuffers(rp, 0,
         &(SDL_GPUBufferBinding){ .buffer = ddg_ring[ddg_ring_i].vb, .offset = 0 }, 1);
     if (ddg_prog)

@@ -324,6 +324,15 @@ static int use_disc_image(const char *iso, int fd)
  * game_disc=<path> is written here; the graphics settings (src/dah_settings.c)
  * share the file. Setting one key keeps every other line as it was. */
 
+int dah_paths_data_file(const char *name, char *out, size_t n)
+{
+    char p[PATH_LEN];
+    if (!s_data_dir[0])
+        return 0;
+    join(p, s_data_dir, name);
+    return SDL_strlcpy(out, p, n) < n;
+}
+
 static void settings_path(char *out) { join(out, s_data_dir, "settings.ini"); }
 
 int dah_paths_setting_get(const char *key, char *out, size_t n)

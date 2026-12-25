@@ -226,6 +226,7 @@ set(GAME_SOURCES
     src/dah_gpu_draw.c
     src/dah_vr_math.c
     src/dah_gpu_gather.c
+    src/dah_gpu_warm.c
     src/dah_vr_view.c
     src/dah_vr_present.c
     src/dah_rc_glsl.c

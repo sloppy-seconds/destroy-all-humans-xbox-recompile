@@ -40,7 +40,7 @@ static char *ddg_emit(char *p, char *end, const char *fmt, ...)
 static char *ddg_rc_const(char *p, char *end, const DahRcGlsl *o, const char *lhs,
                           uint32_t c, int slot)
 {
-    if (o->es)
+    if (o->es || o->uniforms)
         return ddg_emit(p, end, "%s = u_rc[%d];\n", lhs, slot);
     /* nv2a_rc_unpack: alpha is the top byte, then r, g, b. */
     return ddg_emit(p, end, "%s = vec4(%u, %u, %u, %u) / 255.0;\n", lhs,
@@ -138,7 +138,8 @@ int dah_rc_glsl(const Nv2aCombiner *rc, int ntex, const DahRcGlsl *o, char *out,
             "layout(location = 4) in vec4 vT0;\n"
             "layout(location = 5) in vec4 vT1;\n"
             "layout(location = 6) in vec4 vT2;\n"
-            "layout(location = 7) in vec4 vT3;\n");
+            "layout(location = 7) in vec4 vT3;\n%s",
+            o->uniforms ? "layout(set = 3, binding = 0, std140) uniform Rc { vec4 u_rc[18]; float u_aref; };\n" : "");
     if (!p)
         return 0;
     for (k = 0; k < ntex && k < 4; k++)
@@ -356,7 +357,7 @@ static int atest_emit(char **pp, char *end, const DahRcGlsl *o)
         return 1;                       /* ALWAYS: nothing to test */
     /* ES: the reference is a uniform (u_aref, 0..255), so one shader serves every
      * reference a fading object steps through */
-    if (o->es)
+    if (o->es || o->uniforms)
         snprintf(ref, sizeof ref, "u_aref");
     else
         snprintf(ref, sizeof ref, "%u.0", o->atest_ref);

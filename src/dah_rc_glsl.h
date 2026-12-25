@@ -14,6 +14,8 @@ typedef struct {
     int a2c;                        /* alpha to coverage (MSAA): a GREATER/GEQUAL test
                                        becomes coverage, alpha sharpened around the
                                        reference, instead of a hard discard */
+    int uniforms;                   /* Vulkan GLSL: the constants and the alpha reference
+                                       come from a uniform block, as in ES, not literals */
 } DahRcGlsl;
 
 /* Writes the shader into out[cap]; returns 0 if it did not fit. Inputs vCol,
@@ -21,7 +23,8 @@ typedef struct {
  * samplers s0..s<ntex-1>; output oCol. */
 int dah_rc_glsl(const Nv2aCombiner *rc, int ntex, const DahRcGlsl *o, char *out, size_t cap);
 
-/* ES only: the combiner's constant colours are uniforms, `uniform vec4 u_rc[18]`
+/* ES, or `uniforms` (there a block at set 3, binding 0, u_rc then u_aref): the
+ * combiner's constant colours are uniforms, `uniform vec4 u_rc[18]`
  * (factor0[0..7], factor1[0..7], final c0, c1, as r g b a in 0..1), and the alpha
  * reference `uniform float u_aref` (0..255). dah_rc_glsl_consts fills the array;
  * dah_rc_glsl_key copies the combiner with the constants zeroed, the part that
