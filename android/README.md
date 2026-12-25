@@ -1,6 +1,6 @@
 # The game as an Android app
 
-Two versions of one app, for arm64, Android 10 and newer, written for a Quest 3S:
+Two versions of one app, for arm64, Android 10 and newer, written for a Quest 3S and tried on a Quest 2:
 
 - **flat**: the game in a window, with a gamepad. `org.sloppyseconds.dah`
 - **vr**: the same with OpenXR (`DAH_XR=1` by default). `org.sloppyseconds.dah.vr`

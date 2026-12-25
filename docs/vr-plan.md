@@ -3,8 +3,8 @@
 Goal: a standalone Quest 3S app that shows the game in stereo 3D with head tracking.
 Third person first; first person is an option at the end. Written 2026-12-23.
 
-**Status (2026-12-23): stereo, a headset session, head culling and the controls are written and tried
-on the PC, and the Android apps are built. Nothing has run on a real headset.** What was run is under "Results" below. "Read"
+**Status (2026-12-25): the VR app has been played on a Quest 2, on the farm, at close to the game's
+own 30 pictures a second.** That run and what it took are under "On a Quest 2" below. A 3S has not been tried. "Read"
 means read in the disassembly; "expected" means it still has to be shown.
 
 Issues: 059 (stereo on the PC), 060 (Android, flat), 061 (OpenXR), 062 (first person),
@@ -58,12 +58,23 @@ To be shown, not assumed:
       counts: the game leaves a target bound on later stages all the time.
 - [ ] Lighting, fog and reflections use other constants computed for one eye. Nothing wrong was seen
       on the farm; not looked at anywhere else.
+- [x] What the readable C of the drawables says (2026-12-24, `src/readable/draw.c`): the meshes, ground,
+      plants, shadow volumes, strips and the sky all take their matrix from `cam+0x10`, so C fits them.
+      Exceptions and things to look at:
+  - `0xE9090` (sprites) is given screen positions: C must not touch it.
+  - `0xF1B00` (particles) builds its quads on the CPU in view space, then uses the projection alone. C
+    still puts them at the right depth; both eyes see them facing the point between.
+  - `0xAD520`, `0xADB70`, `0xAD420` and `0xAB6E0` (streaks, stalks, insects) put world corners in the
+    loose quad buffer `[0x270904]`, whose drawing is not read yet: check these in stereo.
+  - `0xE7150` (sky) uses the view's turn without its position. C adds the eye's offset, so the sky gets a
+    depth of its own size. Not checked whether that shows.
+  - `0xE8FF0` and `0xE0C00` must run once a picture: a second `0xE8FF0` overwrites vertices still in use.
 - [x] Nothing has to be kept: each batch is drawn for both eyes at once. So the head's pose is the one
       of the game's frame, and the runtime turns the last pair for the pictures in between.
 
 ## The hard parts
 
-1. **Speed on the headset: unknown, and it decides the project.** An early profile on the
+1. **Speed on the headset decided the project** (measured since: "On a Quest 2"). An early profile on the
    PC had the thread that decodes the GPU commands at about 95% of a core
    (`docs/gpu-vertex-shaders-plan.md`); vertex programs have since moved to the GPU. Measure on the
    Quest before building anything past phase 2. Running the second eye by replaying
@@ -73,6 +84,8 @@ To be shown, not assumed:
    `0xDFED0` also cuts at the near depth. `src/dah_vr_view.c` makes all of them from the head's
    view. The level of detail (`0xE2C90`, `0xF34D0`) uses the scale `+0x280`, which is left alone;
    `0xE5150` updates it only within 200 units.
+   The box test (`0xDF0E0`) takes the half width and half height to be the same on both sides, so the
+   view given to the scene pass must be symmetrical and hold both eyes; detail is chosen once for it.
 3. **30 steps, 72 or more pictures.** The head must be sampled for every picture. Moving things
    still step at 30; turning by the stick will judder unless we do it in the head transform.
 4. **The interface.** Drawn for a 640x480 screen. Put it on a panel in front of the player.
@@ -175,9 +188,45 @@ simulated one (its compositor shows nothing), or `DAH_VR_HEAD`, a head held stil
 | the flat Android app | an emulator that translates arm64, about 2 frames a second | save loaded, farm reached |
 | the headset Android app | same emulator, no OpenXR there | starts, finds no runtime, goes flat |
 
-**Not checked, because it needs the headset:** comfort, scale to the eye, real controllers and
-vibration, taking the headset off, the lopsided fields of view of real lenses (unit-tested only),
-and speed on its processor.
+**Still not checked:** comfort over a long session, scale to the eye, vibration, the saucer and the
+jetpack in VR, first person, and anything on a 3S.
+
+### On a Quest 2, 2026-12-24
+
+The headset there was to test with: Adreno 650, 1440x1584 an eye, 72 Hz, so slower than the 3S this plan names.
+"Pairs" are new pictures for both eyes; the game makes 30 a second at most.
+
+| what | how it was checked | result |
+|---|---|---|
+| the first build | the user, playing | 3 to 5 pictures a second in the game, 15 to 24 in menus and films; it crashed after 4.5 minutes |
+| after the changes below | the farm from a copy of the PC's saves, standing still | 28 pairs a second (6 before), the head followed at 71 (37 before) |
+| MSAA 4 instead of 2 | same | about 49 ms a picture for the graphics chip instead of 11.7; the head at 18 at worst. Not usable |
+| a stronger mip bias (`DAH_GPU_MIP_BIAS=1.0`) | same, twice | no figure: the headset lay still, lost tracking and put its own message up |
+| pauses of 1/4 to 1 s | the log of a 12 minute session | about 200 s of 11.5 minutes in the game |
+| the same with shaders made ahead | the user, playing | "good"; the log was lost, so no figure |
+
+What made the difference, largest first:
+
+- **The table of readable routines was searched from the top on every indirect call:** 79% of the main thread. Now a hash.
+- **Settings meant for a PC.** The display's height chose 4x and MSAA 4, 90 ms a picture. A headset starts at 2x,
+  MSAA 2, anisotropic 4 and no sharpening (`k_mobile`, `src/dah_settings.c`); a saved setting still wins.
+- **Textures were checked for change one byte at a time** (16% of the drawing thread), and **a depth buffer nobody read was cleared** (7%).
+- `-mcpu=cortex-a77`, and the runtime is asked for its highest steady clocks.
+
+The other faults:
+
+- **The crash** was inside the driver, while waiting for earlier drawing. `src/dah_gpu_gather.c` submitted without the lock that OpenXR
+  needs on the queue. With it, one session of 12 minutes ended without the crash, which had come after 2.5 to
+  4.5 minutes in all three runs before. Likely fixed; one session is not proof.
+- **The pauses:** every new colour of a fade or a flash was a new shader and pipeline, made inside a frame. Colours are shader
+  parameters now, and what a run makes is kept in `gpu-shaders.bin` and made again on a thread at the next start
+  (`src/dah_gpu_warm.c`). The file holds shaders translated from the game: never ship one. An effect seen for the
+  first time can still hitch.
+- **Shimmer in the distance:** alpha to coverage for leaves, fences and gravel, and a mip bias of 0.5. The user still sees some. Next to
+  try, with the head moving: `DAH_GPU_MIP_BIAS=1.0`.
+
+In the flat app the Touch controllers are a pointer, not a gamepad; a Bluetooth gamepad was not tried.
+What of this is worth having on the PC: issue 066.
 
 The renderer used to give every batch its own command buffer, render pass and submit. On a tiled GPU
 that is a load and a store of the whole picture for each of hundreds of batches, so gathering them was
@@ -209,10 +258,11 @@ Side by side in one window. The cheapest test of the riskiest idea.
 - [x] Android NDK build (`tools/android/apk.sh`, `android/README.md`). The arm64 work is done on Linux (`docs/macos-build-plan.md` phase 0).
       Expected trouble: signals and memory mapping in the toolkit's POSIX layer.
 - [x] SDL3's Android project and Vulkan: in an emulator the flat app loads a save and reaches the farm.
-- [ ] A Bluetooth gamepad and audible sound: not tried. Whether Android passes the Touch
-      controllers to a flat app as a gamepad is not known: try it.
+- [ ] A Bluetooth gamepad and audible sound: not tried. The Touch controllers are only a pointer in
+      the flat app (Quest 2).
 - [x] The disc, as above.
-- [ ] **Measure**: the farm route for 300 s, time per frame on each thread, temperature. Go or no-go.
+- [ ] **Measure**: the farm route for 300 s, time per frame on each thread, temperature. The user played on
+      a Quest 2 and it is a go; the 300 s figures by thread were not kept.
 
 ### 3. OpenXR (issue 061)
 

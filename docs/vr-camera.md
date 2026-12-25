@@ -1,6 +1,7 @@
 # The third-person camera: which code moves it
 
-Read from the disassembly, 2026-12-23. Nothing here was measured on a running game. "Read" means
+Read from the disassembly, 2026-12-23; corrected 2026-12-24 while writing the readable C
+(`src/readable/camera_follow.c`, structs in `src/readable/types/camera_follow.h`). Nothing here was measured on a running game. "Read" means
 the instructions say so; "guess" and "not traced" are marked.
 
 ## In short
@@ -34,13 +35,13 @@ Both are called from the same step, so the camera moves at the game's step rate.
 | `0x4C9C0` (vtable `+0x08`) | message handler: not paused, message `0xFAEBB4DC`, `[0x258B48]` set -> run the state machine; then `0x7B880` | `0x4C9C0..0x4CA03` |
 | `0x7B880` | measures the eye's velocity since the last step into `cam+0x40` | `(eye - cam[0x4C]) / dt` |
 | `0x4C920` | state machine step: Exit to the old state, Enter to the new, else Process | messages `0x37EC8C25`, `0x9E7EDF34`, `0xBDF7C019` |
-| `0x4CBE0` | asks for another state | looks the state's CRC up in the table `0x2473F0` |
+| `0x4CBE0` | asks for another state; always refuses `D752CEF6`, and while in `E3A1E4A7` takes only `0BBF9B51` and `48C1B938`, unless forced | `0x4CBE7`, `0x4CBFE`; looks the CRC up in the table `0x2473F0` |
 | `0x4CA10` (vtable `+0x40`) | `camera.SetParam` | switch on the name's CRC, below |
 | `0x4D140` | the common step of every state: tuning, collision, springs, place the eye | below |
 | `0x4C4B0` | reads the target offset, pitch and distance from tuning and eases to them | `0x5BDE0` / `0x5BE40` on `+0xEC`, `+0x104`, `+0x11C`, `+0x194`, `+0x1CC` |
 | `0x4C710` | smooths the collision fraction, moves the target with it, fades Crypto out when near | below |
 | `0x4CF60` | **angles and distance -> eye and look-at** | below |
-| `0x4E960` | the "Follow" state's input step; writes yaw and pitch | clamps, then stores to `+0xBC/+0xC0` and `+0xA4/+0xA8` |
+| `0x4E960` | the "Follow" state's input step; writes yaw and pitch, then clears both stick axes (`0x4EA9D`) | clamps, then stores to `+0xBC/+0xC0` and `+0xA4/+0xA8` |
 | `0x4E390` | **stick -> yaw and pitch** | below |
 | `0x4E280` | stretches the stick's circle to a square, limited to its length | `cos x length x sqrt(2)` |
 | `0x4E6A0`, `0x4DFA0`, `0x4DB40` | pull yaw and pitch along with the lock-on target | target id at (player `+0x138`)`+0x154` |
@@ -54,9 +55,9 @@ Both are called from the same step, so the camera moves at the game's step rate.
 |---|---|---|---|
 | `F0689A91` | Initial (name matches the CRC) | `0x4DCF0` | the body's heading (`0x81800`), then goes to Follow |
 | `40FA971A` | Follow (name matches) | `0x4EAB0` | **the stick**, plus the lock-on pull |
-| `3CF925FC` | not named | `0x4D340` | eases behind the body's heading (`0x7DDB0`); entered from Follow when a body value (`0x7DDD0`) plus 0.84 is under 0, back to Follow when it is over 0. Looks like falling or being under something: guess |
+| `3CF925FC` | not named | `0x4D340` | eases behind the body's heading (`0x7DDB0`); entered from Follow when the player is more than 0.84 under a surface (`0x7DDD0`; water, it seems), back to Follow above it. The distance grows by depth / sin 60 degrees |
 | `0BBF9B51` | not named | `0x4D650` | looks at the focus point of player `+0x138` (`+0x68`); asked for by `0x80880` modes 3, 4 |
-| `D752CEF6` | not named | `0x4D810` | the same without the spring on yaw's target side; `0x80880` mode 2 |
+| `D752CEF6` | not named | `0x4D810` | like `0BBF9B51`, but without its downward bias, yaw kept in 0..2 pi, and nothing done while `+0x1B0` is set. **Never entered:** `0x4CBE0` refuses it, so `0x80880` mode 2 does nothing |
 | `48C1B938` | not named | `0x4E090` | none: the eye stays where it is and the look-at point springs to an object (its id at `cam+0xA0`), or to the player if there is none |
 | `E3A1E4A7` | not named | `0x4D9B0` | goes back behind Crypto: yaw = body heading, pitch = default. `0x4CF60` returns to Follow when both are within 5 degrees. Requested by `0x4CF10`; no direct caller found |
 
@@ -71,16 +72,20 @@ spring does nothing.
 | `+0x10` | the camera node (`CameraNode` in `types/camera.h`) | `0x4D06A`, `0x4D093` |
 | `+0x3C`, `+0x9C` | the player | tuning is `[+0x9C]+0x1C` |
 | `+0x80` | byte: camera switched off (toggled by `0x83A50`) or held; the collision fraction then goes to 0.01, which also pulls the eye in to Crypto | `0x4D15B` |
-| `+0x84`..`+0x98` | state machine; `+0x90` current state, `+0x98` "enter" already sent | `0x4C920` |
+| `+0x84`..`+0x98` | state machine; `+0x90` current state, `+0x94` the state asked for, `+0x98` set: the next change sends no Exit | `0x4C920` |
 | `+0xA4`, `+0xA8`, `+0xAC` | **pitch**, wanted pitch, its speed (`+0xB4` stiffness, `+0xB8` damping) | `0x5BEB0`, axis (1,0,0) |
-| `+0xBC`, `+0xC0`, `+0xC4` | **yaw**, wanted yaw, its speed (`+0xCC`, `+0xD0`); 0..2 pi | `0x5BF00`, axis (0,0,1) |
+| `+0xBC`, `+0xC0`, `+0xC4` | **yaw**, wanted yaw, its speed (`+0xCC`, `+0xD0`); -pi..pi in Follow, 0..2 pi in others | `0x5BF00`, axis (0,0,1) |
 | `+0xD4` | target offset in use, from the player's position | added at `0x4CFF2` |
 | `+0xE0` | target offset wanted (eased parts at `+0xEC`, `+0x104`, `+0x11C`) | `0x4C7F7` |
 | `+0x134`, `+0x14C`, `+0x164` | **target point** x, y, z, each a spring (value, wanted, speed, ...) | `0x4D006..0x4D030` |
 | `+0x19C` | **distance** eased towards the tuning value (tween at `+0x194`) | `0x4D03B` |
 | `+0x1D4` | default pitch, eased | `0x4DCDC`, `0x4DA36` |
 | `+0x1B4`, `+0x1B8`, `+0x1BC` | countdowns; state `3CF925FC` swings round only when `+0x1B4` and `+0x1BC` have run out | `0x4D440`, `0x51448` |
+| `+0x17C` | taken off the height of the focus point, eased | camera_follow.c |
+| `+0x1AC`, `+0x1B0` | how long the focus point is held | tuning `+0x3F4` |
+| `+0x1E4` | multiplies the collision fraction | camera_follow.c |
 | `+0x1E8` | **collision fraction** 0.01..1 | `0x4C710` |
+| `+0x1EC` | byte: use the near distance | camera_follow.c |
 | `+0x1EE`, `+0x1EF` | bytes: spring on pitch, spring on yaw | arguments of the two spring calls |
 | `+0x1F0` | the collision volume (vtable `0x22C7A0`), a stack of spheres along the arm | `0x7D390`, `0x7D440` |
 | `+0x260` | the control block (below) | |
@@ -105,14 +110,15 @@ the map (`0x4D7F0` gets yaw as the angle of a map vector); z is up. Positive yaw
 3. `0x4E390`, once a step in Follow. With s = yaw sensitivity (settings `+0x58`; pitch uses `+0x54`):
 
        base(s) = 0.3 + s x (1 + 0.67 s)
-       yaw rate   = base x (0.5  + 3 x ramp)     ramp = held time x 2/3, at most 1 (1.5 s)
+       yaw rate   = base x (0.5  + 3 x ramp)     ramp = held time x 2/3, at most 1 (reached after about 0.75 s: below)
        pitch rate = base x (0.25 + 3 x ramp)     ramp = held time x 4/3, at most 1 (0.75 s)
        yaw   -= yaw axis   x yaw rate   x dt
        pitch += pitch axis x pitch rate x dt
 
    in radians a second. The held time counts up while the axis is past 0.5, its square is past the
    limit (0.7 yaw, 0.5 pitch) and it has not changed sign; past 0.5 but under the limit it counts down
-   twice as fast; else it is 0.
+   twice as fast; else it is 0. For yaw the step is then added once more every time (`0x4E57A`), so yaw's
+   time counts up at twice the rate and down only at the plain one.
 4. `0x4E960` clamps pitch, wraps yaw to -pi..pi, writes both.
 5. `SetCameraYawSensitivity`, `...PitchSensitivity`, `...YawInvert`, `...PitchInvert` are cases of
    `0x83A50`. That they fill settings `+0x58`, `+0x54`, `+0x51`, `+0x50` follows from the readers;
@@ -136,7 +142,7 @@ others, 80 / 10 for `48C1B938` (table `0x25ABD0`).
 - `0x7D520` -> `0x129E40` asks the physics world for contacts and gives the distance from the target
   to the nearest. `0x4D1AA` clamps it to 0..distance and divides by the distance.
 - `0x4C710` moves the fraction: in at 1.5 a second at most, out at 0.35 a second, never under 0.01. The
-  target offset is scaled by the same fraction.
+  target offset goes with it, from (0, 0, 1.2) at 0 to the full offset at 1.
 - Below 0.3 Crypto is not drawn (`[player+0x14]` vtable `+0`, argument 0); between 0.3 and 0.5 he
   fades (vtable `+8`). **This is the game's own way of hiding him.** Phase 4 can use it.
 
@@ -163,15 +169,18 @@ saucer (`player.Move`'s first number). The look-at point is the springs at `+0xD
 
 ## What this means for VR
 
-- **Smooth turning:** set control `+0x0C`, or subtract from `cam+0xBC` **and** `+0xC0`. The ramp (up to
-  7 times the starting rate over 1.5 s) will feel bad in a headset: replace the rate, not the integration.
+- **Smooth turning:** set control `+0x0C`, or subtract from `cam+0xBC` **and** `+0xC0`. The axis
+  is cleared after every step, so write it before each one. The ramp (up to
+  7 times the starting rate in about 0.75 s) will feel bad in a headset: replace the rate, not the integration.
 - **Snap turning:** in Follow add the step to `+0xBC` and `+0xC0` and clear `+0xC4`: the eye is worked
   out from the angle in the same step, so there is no swing. `SetHeading` does just that from Lua.
 - **At display rate:** the camera moves only on game steps. A turn drawn between steps has to go into
   the head transform about the *target* point, then be handed to `+0xBC` at the next step.
 - **Pitch:** hold the pitch axis at 0 for a level horizon; pitch then stays at its last value (the
   default is tuning `+0x3D4`). For a level view the head transform still has to undo that pitch.
-- **Lock-on pulls the camera:** `0x4E6A0` turns yaw and pitch towards the target. That moves the view
+- **Lock-on pulls the camera:** `0x4E6A0` turns yaw and pitch towards the target. The pull builds up
+  over 0.1 s, is a quarter with the stick past 0.95, half while the ability is not locking, and is left
+  out when the target jumps more than 22.5 degrees. That moves the view
   without the player asking, so it needs a comfort switch.
 - **Collision** changes the distance at up to 1.5 of its length a second: another unasked-for movement.
 - **First person (phase 4):** the smallest change is distance 0 at `0x4CF60`: eye = target. The target

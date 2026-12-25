@@ -17,7 +17,7 @@ Any agent or person can pick a routine, claim it, do it, verify it and mark it d
 coordinating beyond the claim. This file is the procedure; the checklist files are the
 inventory.
 
-12679 routines lifted · readable C: 640 verified (readability: R1 50, R2 382, R3? 234, from `tools/routine_grade.py --write`), 26 written, 8 claimed · game-side tiers (.text and other non-library sections): T1 3302, T2 995, T3 7028, T4 104 (generated 2026-12-15)
+12679 routines lifted · readable C: 3310 verified, 375 written, 1 claimed (`src/readable/manifest.json`, 2026-12-25; the tables below are from 2026-12-15 and were not regenerated) · game-side tiers (.text and other non-library sections): T1 3302, T2 995, T3 7028, T4 104
 
 ## The procedure for one routine
 
@@ -419,6 +419,23 @@ DAH_READABLE_TRACE_FRAME=0x40 DAH_READABLE_TRACE_DUMP=0xD8,0xE4,0x10C ...
   - **A tail jump is not seen** unless the test build sends it through `RECOMP_ABI_CALL`.
   - **A path the route never takes is not checked**, however many calls passed. The jetpack states used a field's
     value as an address and still traced clean on 2026-12-16. `-Wfloat-conversion` found it: compile new C with it.
+  - **Every traced call may have left early.** The ribbon (0x00093480) traced clean on 600 calls that all returned
+    before drawing. Look at what the calls did, not only at how many passed.
+- And before you write the C (2026-12-25), the mistakes the checks caught most often:
+  - **A register the original merely leaves behind** (ecx at a cdecl call, the upper half of a pushed bool): pass 0
+    for ecx, which trace then does not compare. Do not invent a meaning for it.
+  - **The call to 0x00139D50 counts.** The C runtime moves the stack down there for a frame over 4 KB (eax = bytes).
+    Leave it out and every later call is compared with the wrong one: 0x000F6420 had passed with it missing.
+  - **A local whose address goes to a callee** sits at the original's own offset below the entry esp.
+  - **Count from the original's loop bound, not from the array.** 0x00092DB0 subtracts 3 twice; the C did it once
+    and laid three points too many in all 47,720 live calls.
+  - **A list head's address and the list's own** differ by 0x10 here (0x0011A060): check which one the callee takes.
+  - **Read the arguments before you move `g_esp`.** `guest_arg` counts from it. 0x00113FF0 read its first argument after
+    and crashed the game; nothing had run it yet.
+- **After merging a batch, play a route with all of it on** (`DAH_READABLE=on`, no list). It takes two minutes, and it is
+  how the fault above was found. It is no proof of anything else.
+- Trace cannot see a result returned in an xmm register, and a counter that another thread changes shows up as a
+  false mismatch.
 
 ## Compiled, not ported: the lifted C in wasm
 

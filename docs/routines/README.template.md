@@ -57,7 +57,8 @@ box is ticked.
         (`guest_return(bytes)`).
       - `xxx_writes(GuestRange *, int)`, declaring every guest range the routine may write
         (the harness compares and restores exactly these; return 0 if it writes nothing).
-        At most 7 ranges of 512 bytes each: return **-1** when a call would write more,
+        At most `READABLE_MAX_RANGES` (512) ranges of up to 512 bytes, 32 KB together
+        (`READABLE_SNAP_BYTES`): return **-1** when a call would write more,
         and the harness runs only the original for that call. Never declare less than
         is written for a routine that moves data in place -- it would run twice over
         the undeclared part.
@@ -88,8 +89,12 @@ box is ticked.
 - [ ] **8. Build clean.** `cmake --build build -j16` with no new warnings.
 - [ ] **9. Shadow-verify.** A headless run of a route that calls it, with
       `DAH_READABLE=shadow` (optionally `DAH_READABLE_ONLY=0xVA`), at least **300 s**
-      (see "Running a verification"). Pass: `calls` > 0 and `mismatches=0` in the last
-      `[READABLE] summary` line, and no `Warning:` lines that were not there before.
+      (see "Running a verification"). Pass: `calls` > 0 and `mismatches=0` in the
+      `[READABLE] final` line, no `[READABLE] MISMATCH` line for it, and no `Warning:`
+      lines that were not there before. Not the last `summary` line: it prints at most
+      every 30 s and only when a compared routine runs, so it can stop short of a
+      routine's last calls (a burst during a load read as 0 calls, and a mismatch after
+      it was not counted, until 2026-12-20). `timeout`'s SIGTERM prints the `final` line.
       `skipped=N` counts calls run as the original only (nested too deep, or `writes`
       returned -1); they are not in `calls`. Report it when it is not 0.
 - [ ] **10. Negative control.** Same run with `DAH_READABLE_BREAK=0xVA` for ~60 s: every
@@ -326,6 +331,13 @@ calls of the game are recorded once and replayed without it (`src/readable/repla
   control, always on). A call whose replay does not do what the live call did (it reads
   host-side state: kernel objects, devices) is counted unfaithful and not used. The
   runtime's kernel-data page (region base + 0x40000, `KeTickCount`) is never compared.
+  Replay also finds what the live shadow cannot: every word the original changes outside
+  the declared ranges, the argument area and its own frame (a callee's global, the middle
+  of a partly declared array), and a declared range inside the frame. Shadow restores
+  only declared ranges, so either one passes replay's comparison and fails live; replay
+  reports it as `VERDICT=UNDECLARED` with the address. Guest memory is a shared mapping
+  (the RAM mirrors alias it), so a child's writes show in the parent: the parent reloads
+  the entry pages before asking `writes()`.
 - `tools/readable_check.py 0xA 0xB ...` wraps both and the rest of the procedure: scope
   (only routine files changed), build, registry row, grade (R1 fails, R2 warns), replay.
   `--capture` records first; `--live` is the gate instead: shadow, break and on runs of
@@ -350,7 +362,107 @@ are scratch in every convention the title uses and are not compared.
 Not seen: a write outside the declared ranges (declare generously -- a whole struct, not the
 one field you think changes), and side effects through callees that touch memory you did not
 declare. A routine with callees must declare what its callees write too, or be verified
-after its callees are readable.
+after its callees are readable. `g_fs_base` is saved per replay case but never compared: an
+SEH-touching port (one that registers a chain frame) passes replay while corrupting the
+chain, and only the live gate shows it. And `guest_call_raw` writes its arguments at the
+current `g_esp` — a glue that builds a frame below entry esp must move `g_esp` below that
+frame before calling, or the call lands on the frame's slots (181490's saved chain read
+back the return mark).
+
+## `DAH_READABLE=trace`: routines with unported callees
+
+`shadow` cannot check a routine whose callees are not ported (it would run them twice) and
+`shadow-all` cannot isolate its copy (`g_xbox_mem_offset` is process-wide; see
+`docs/HANDOFF.md`). `trace` runs the lifted routine once while recording every **depth-1**
+call it makes (target, ecx, 8 stack args, eax, an x87 push, and the before/after bytes of
+the watched ranges), restores the ranges and the argument area, then runs the readable
+routine with `guest_call` answered from that recording: each call must match in order,
+target, ecx (skipped when the readable passes 0, a cdecl callee) and arguments, and gets
+the callee's recorded byte changes applied. At the end the watched ranges, the argument
+area, esp, the callee-saved registers and the result are compared. The game keeps the
+lifted results.
+
+```bash
+DAH_READABLE=trace DAH_READABLE_ONLY=0x50120 \
+DAH_READABLE_TRACE_SPAN="0x114,0x28:0x58,0x28/0x8:0x1E0,0xC0:0x400" \
+DAH_READABLE_TRACE_FRAME=0x40 DAH_READABLE_TRACE_DUMP=0xD8,0xE4,0x10C ...
+```
+
+- `TRACE_SPAN`: comma-separated ranges from ecx. `len` alone = ecx..ecx+len; `path:len`
+  follows pointers (`0x28/0x8:0x1E0` = `[[ecx+0x28]+0x8]`, 0x1E0 bytes). At most 24 ranges,
+  0x2000 bytes in all (frame included); anything over that, or past 24 ranges, is left out with a `Warning:`. `@ADDR` starts from an absolute address instead of ecx
+  (`@0x286768/0:0x14` = the world's first 0x14 bytes) and a final `+off` adds without
+  following (`@0x286768/0+0x303C:1`). `$N` starts from the value of stack argument N
+  (`$0:0x10` = the message a handler was given). **Declare the whole object**, not the fields you expect: the
+  movement struct was 4 bytes off for every field past +0xCC and a shadow comparing only
+  the declared (wrong) offsets passed it; the trace over the whole 0x114 caught it at once.
+- `TRACE_FRAME=n`: also replay the n bytes below esp, and the return address and 0x40
+  bytes of arguments above it (callees writing into the caller's locals or argument
+  slots through pointers: out-parameters, vectors scaled in place, `0x54680`'s `&a3`).
+  Replayed, never compared as a range; the argument area has its own comparison. The readable routine must then reproduce the original's frame layout (locals
+  at the same `esp_at_entry - k`), as `movement_thrust_step` does.
+- `TRACE_DUMP=off,...`: on a mismatch, print those dwords of range 0 at entry / lifted /
+  readable.
+- Calls the routine makes while already inside a traced routine are not traced (no
+  nesting): trace a callee on its own (`DAH_READABLE_ONLY` = just it) to count it.
+- Negative control as always: `DAH_READABLE_BREAK` flips one byte of the readable result.
+- What it found on its first day (2026-12-16): a struct 4 bytes off, two AND-for-OR
+  slips, a direct C call where the original went through the guest (not replayable), an
+  argument slot the original reuses as a local, a wrong float literal and three
+  strictness errors. Every one had passed `shadow` or `on`.
+- Before you blame the C for a mismatch, or trust a clean run (2026-12-24):
+  - **A list that leaves the watched ranges** replays wrongly or never ends: watch every node the walk reads.
+  - **"in the argument area"** usually means that a callee writes its own argument slots: give a `TRACE_FRAME`.
+  - **More depth-1 calls than `TRACE_MAX_CALLS`**, or a frame over the byte limit, needs a test build with both raised.
+  - **The control flips byte 0x10 of the packed ranges.** If a range before it can drop out (a null pointer), some
+    calls are not flagged: make the first range at least 0x11 bytes.
+  - **A tail jump is not seen** unless the test build sends it through `RECOMP_ABI_CALL`.
+  - **A path the route never takes is not checked**, however many calls passed. The jetpack states used a field's
+    value as an address and still traced clean on 2026-12-16. `-Wfloat-conversion` found it: compile new C with it.
+  - **Every traced call may have left early.** The ribbon (0x00093480) traced clean on 600 calls that all returned
+    before drawing. Look at what the calls did, not only at how many passed.
+- And before you write the C (2026-12-25), the mistakes the checks caught most often:
+  - **A register the original merely leaves behind** (ecx at a cdecl call, the upper half of a pushed bool): pass 0
+    for ecx, which trace then does not compare. Do not invent a meaning for it.
+  - **The call to 0x00139D50 counts.** The C runtime moves the stack down there for a frame over 4 KB (eax = bytes).
+    Leave it out and every later call is compared with the wrong one: 0x000F6420 had passed with it missing.
+  - **A local whose address goes to a callee** sits at the original's own offset below the entry esp.
+  - **Count from the original's loop bound, not from the array.** 0x00092DB0 subtracts 3 twice; the C did it once
+    and laid three points too many in all 47,720 live calls.
+  - **A list head's address and the list's own** differ by 0x10 here (0x0011A060): check which one the callee takes.
+  - **Read the arguments before you move `g_esp`.** `guest_arg` counts from it. 0x00113FF0 read its first argument after
+    and crashed the game; nothing had run it yet.
+- **After merging a batch, play a route with all of it on** (`DAH_READABLE=on`, no list). It takes two minutes, and it is
+  how the fault above was found. It is no proof of anything else.
+- Trace cannot see a result returned in an xmm register, and a counter that another thread changes shows up as a
+  false mismatch.
+
+## Compiled, not ported: the lifted C in wasm
+
+Since 2026-12-17 (issue 047, the user's decision) the web side can also run the lifted
+code itself: `src/recomp/gen` compiled unchanged to wasm. That is the game's code, not a
+translation, so it takes no readable C; it is checked by `tools/wasm_build.sh` and a
+capture of the live game instead (`docs/physics-step-plan.md` § "wasm"). Everything
+written by hand in TypeScript still follows this file.
+
+## Checking a TypeScript port against the game
+
+`DAH_READABLE_TRACE_LOG=<file>` (with `trace`) writes every traced call as the original
+ran it: its arguments, the watched ranges before, each depth-1 call with its result and
+byte changes, the ranges after. `web/headless/tools/jetpack-replay.ts <log>` runs the TS
+port of each routine over that, with its calls answered from the log, and holds it to the
+same comparison the C passed (`--break` is the negative control). Reads outside the logged
+ranges fall back to the XBE's read-only sections; anything else is reported, so a missing
+range shows up as an error naming the address, never as a guess.
+
+`DAH_READABLE=on` with `DAH_READABLE_LEAFLOG=<file>` records a whole cluster at its edges
+instead (the knobs are in the comment above `leaflog_init` in `registry.c`): each entry
+from the game, the ranges and a stack window, and only the calls out of the cluster.
+`jetpack-replay.ts --composed` runs the cluster composed - its routines call each other
+in TS - and reports which movement-object bytes something outside the cluster changed
+between entries. `tools/jetpack-session.ts <leaf.log> <out.json>` (all of it: `tools/record_jetpack_session.sh`) turns the same log into
+a session for a page: the bytes the cluster read and did not write, and the leaves'
+answers, checked by running the session runner (`src/jetpackSession.ts`) over it.
 
 ## Tiers
 

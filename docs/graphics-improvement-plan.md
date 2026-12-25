@@ -39,7 +39,11 @@ lines**, unless a line says otherwise. Runs: `/var/tmp/dah-mips1` (phase 0 defau
 | `DAH_GPU_ANISO` | 0 | 16 | done |
 | `DAH_GPU_TRILINEAR` | 0 | 1 | done: GPU-generated chains, 512 of 529 textures |
 | `DAH_GPU_RES_SCALE` | 1 | 2 | done; downscaled frames match native in content |
-| `DAH_GPU_MSAA` | 1 | 4 | done; no alpha-to-coverage yet |
+| `DAH_GPU_MSAA` | 1 | 4 | done |
+| `DAH_GPU_A2C` | 0 | 0 | done 2026-12-24: alpha to coverage under MSAA, as in the browser build. On in the Android build; not yet looked at on the PC |
+| `DAH_GPU_MIP_BIAS` | 0 | 0 | levels added to the game's own bias, against shimmer. 0.5 in the Android build |
+| `DAH_GPU_WARM` | on | on | shaders and pipelines of the last run, made ahead on a thread (`gpu-shaders.bin` beside `settings.ini`; `0` off, a path names another file). Changes no pixel |
+| `DAH_GPU_RC_BAKED` | 0 | 0 | 1: combiner colours as literals in the shader, the old way, to compare |
 | `DAH_GPU_FXAA`, `DAH_GPU_CAS` | off | off, 0.4 | written, shader compiles; **not yet seen on screen** (headless runs never present) |
 | `DAH_LOD_BIAS` | 1 | 1 | works, **changes the objective beam**: experimental, off |
 

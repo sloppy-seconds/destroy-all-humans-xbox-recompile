@@ -1,14 +1,13 @@
-# Playing on a Meta Quest 3S
+# Playing on a Meta Quest
 
-From a new headset to the game, on Linux. **Nobody has done this on a real headset yet**
-(2026-12-24). Each part says what it rests on:
+From a new headset to the game, on Linux. **Done once, on a Quest 2 (2026-12-24).** The Quest 3S this was written
+for has not been tried; it is faster. Each part says what it rests on:
 
+- **[Quest 2]** done on that headset;
 - **[emulator]** done in an Android 14 emulator, which has no VR;
 - **[PC]** done on the PC with a simulated headset;
 - **[Meta]** from Meta's instructions, not tried;
 - **[untried]** nobody has tried it.
-
-Correct this page after the first real run.
 
 There are two apps, and both can be installed at once:
 
@@ -27,9 +26,9 @@ Xbox copy, NTSC. An extracted folder does not work here.
     brew install --cask android-platform-tools
 
 It is under [Google's SDK licence](https://developer.android.com/studio/terms), and so is building
-the apps. No USB rules should be needed: systemd already has one for Android devices. [untried]
+the apps. No USB rules are needed: systemd already has one for Android devices. [Quest 2]
 
-## 2. Turn on developer mode [Meta]
+## 2. Turn on developer mode [Meta, Quest 2]
 
 From [Meta's device setup page](https://developers.meta.com/horizon/documentation/native/android/mobile-device-setup/).
 Meta says the mode is for running, debugging and testing apps, and that other use can lead to
@@ -66,8 +65,8 @@ VR one, and the flat one is easier to look into.
     adb install -r android/apk/app-flat-debug.apk
     adb push your-disc.iso /sdcard/Download/
 
-Start it from the headset's app library; apps from outside the store are usually in a section of
-their own, called "Unknown Sources". [untried] Or start it from the PC:
+Start it from the headset's app library: the filter near the top has **Unknown Sources** for apps from outside the
+store. The flat app is **DAH recomp**, the other **DAH recomp VR**. [Quest 2] Or start it from the PC:
 
     adb shell am start -n org.sloppyseconds.dah/.DiscActivity
 
@@ -84,8 +83,9 @@ the app is uninstalled. The app must be installed first: [emulator]
 
 - [ ] The title screen appears, and the picture looks right.
 - [ ] Sound.
-- [ ] A Bluetooth gamepad. Do the Touch controllers work as one? Not known.
-- [ ] Load or start a game and stay on the farm for 5 minutes. Is it smooth, does the headset get hot?
+- [ ] A Bluetooth gamepad. The Touch controllers are only a pointer here: none of their buttons does anything in
+      the game. They work in the VR app. [Quest 2]
+- [ ] With a gamepad: load or start a game and stay on the farm for 5 minutes. Is it smooth, does the headset get hot?
 - [ ] Go to the headset's home and come back: the game waits and goes on. [emulator]
 
 Keep the log of that run; it has the frame rate every few seconds:
@@ -99,7 +99,7 @@ Keep the log of that run; it has the frame rate every few seconds:
 It is a separate app and asks for the disc again; the image in Download can be used by both. To push
 the image instead, use the same commands with `org.sloppyseconds.dah.vr` in the path.
 
-The disc page is a flat panel. **Play** should then switch to VR. [untried] What you should see: [PC]
+The disc page is a flat panel. **Play** then switches to VR. What you should see: [Quest 2]
 
 - menus, films and cutscenes on a flat screen in front of you;
 - on foot, the game around you in 3D, behind Crypto, turning with your head;
@@ -107,6 +107,10 @@ The disc page is a flat panel. **Play** should then switch to VR. [untried] What
 
 Stop if you feel sick. The game itself runs at 30 frames a second. Your head's turns are shown at
 the headset's own rate.
+
+On a Quest 2 the farm runs at about 28 of those 30, and your head's turns at 71 a second. The first time an effect
+appears it can hitch for a moment. The app keeps what it learned, and from the next start on makes it ready while the title
+and loading screens are up. Fine patterns in the distance still shimmer a little.
 
 ## 6. Controls in VR
 
@@ -145,6 +149,9 @@ with commas: [emulator]
 | `DAH_VR_TILT=0` | the right stick does not tilt the camera |
 | `DAH_VR_LAYOUT=2` | right grip + A, B gives X, Y, so you can walk while using them |
 | `DAH_VR_SCENES=3d` | cutscenes around you instead of on the flat screen |
+| `DAH_GPU_MIP_BIAS=1.0` | softer in the distance, against shimmer (0.5 if not given). How it looks is not judged yet |
+| `DAH_GPU_WARM=0` | do not make the effects ready ahead |
+| `DAH_GPU_MSAA=4` | smoother edges, but on a Quest 2 four times too slow: leave it at 2 |
 | `DAH_XR=0` | the VR app without VR |
 
 ## 8. Saves
@@ -177,8 +184,10 @@ Clear the log, make it happen again, and save it:
 | `INSTALL_FAILED_UPDATE_INCOMPATIBLE` | the installed app was signed on another machine: copy the saves out, `adb uninstall <package>`, install again |
 | the disc page refuses the image | it must be an Xbox image, not a zip or a folder. The game then checks that it is this game |
 | the VR app stays a flat panel | look for `[XR]` in the log. `no OpenXR runtime or headset`: the headset's VR system was not found. No `[XR]` lines at all: suspect how the app is declared (`GameActivity` in `android/app/src/vr/AndroidManifest.xml`) |
+| it does not start, or a message of the headset stays in front | the headset's own messages ("Finding position in room", "Customize your space") hold every app back: put it on, in a lit room, and answer them |
 | black picture, or it closes at once | look for `[GPU]` lines: the graphics driver may lack something the game needs |
 | it closes later | `adb logcat -d -b crash > quest-crash.log` as well. One crash in the sound code while the farm loads is known |
 | you face the wrong way | hold both grips |
 
+The headset keeps the log only for a short time: plug it in soon after something goes wrong.
 A log names files and devices. Read it before posting it anywhere public.

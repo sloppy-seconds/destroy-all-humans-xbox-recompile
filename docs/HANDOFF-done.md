@@ -6,6 +6,63 @@ when they stop being current (AGENTS.md rule 14). Read the live file first; come
 here only for how something was decided or what was already ruled out.
 -->
 
+# Status (2026-12-24): VR on the PC, CF470, the two audits
+
+## VR on the Quest 3S (branch `feat/vr`, local, not pushed)
+
+Everything below was checked on the PC only. **Nothing has run on a headset.** Plan, switches and
+results: `docs/vr-plan.md`; the camera: `docs/vr-camera.md`; the app: `android/README.md`.
+
+- Each eye is drawn from its own place, with the head's turn, culling that follows the head, the
+  HUD on a screen in the world, scenes and menus on a flat panel, first or third person.
+- OpenXR through SDL (3.5.2 preview, `-DDAH_SDL3_XR=ON`), with the Touch controllers mapped.
+- A frame's draws are gathered into few passes (`DAH_GPU_GATHER`), on when a VR switch is set.
+- Two Android apps build in a container: `tools/android/apk.sh` (flat) and `--vr`.
+- **Next: a device.** The flat app first (Vulkan features, gamepad, sound, frame time and heat over
+  300 s on the farm), then the headset app. How to: `docs/quest.md`. The first-run list is in issue 060.
+- The toolkit commit is on `feat/android` in the submodule, local like `feat/wasm-runtime` under it.
+  **Both must be on the fork before this repository is pushed.**
+- Open: a crash in DirectSound's voice list, not from this work (issue 065).
+
+## Readable C: CF470 done, 171 new routines in, both audits fixed
+
+- **CF470 and 14 others are verified** on `farm_jetpack` (300 s a phase, 0 mismatches, every
+  control call caught, route finished): CF470, CF390, CF080, CDDA0, CED40, and the new 63E60,
+  74000, 954D0, D1870, 110570, 112F0, BA420, B9CB0, 10D950, 10DFE0. CBB30 and E2630 were just
+  as clean, but a few of their calls were skipped (below).
+  `farm_jetpack` plays all of `farm_from_title` first, so one gate covers both routes.
+- **The earlier clean CF470 figures are void** (2,132,905 shadow calls and the replays before
+  it). Its writes function appended keys to guest memory before the snapshot, so both versions
+  started from the altered state. Fixed; the same slip was in CBB30's.
+- **171 new routines** from eight subagent batches, plus 0x8AEF0 rewritten: 140 pass the live gate
+  with nothing skipped. The other 32 stay `written`: 17 never called on `farm_jetpack`, 12 passed
+  with skipped calls, 3 failed on too many skipped calls. The manifest says which.
+- **A skipped call was never compared**, so a routine with any goes back to `written` (Paul's
+  decision, 2026-12-23): 0xCBB30, 0xE2630, and 0xE6430 / 0xE5FF0 before them. 0xE37E0 and
+  0xE35F0 stay unwritten for the same reason.
+- **"Verified" on a few calls means little.** An audit against the disassembly of the 230 routines
+  with 3 or fewer calls found 20 with wrong behaviour. 27 fixes are in: 26 pass replay and the live
+  gate (0 skipped), 675D0 is never called there and stays `written`. They still have 1 to 3 calls
+  each, so the evidence is mainly the comparison with the disassembly.
+- **Second audit (87 routines, 4 to 10 calls): 8 more bugs**, plus smaller differences and blind
+  checks. 15 fixes pass replay and the live gate with nothing skipped.
+- **`powers.c` is rewritten with named structs and checked by trace** (`DAH_READABLE=trace`; its shadow
+  check always skips): 11 routines, 4 to 1938 calls, 0 mismatches, every control caught; `state_request`
+  (0x4F6B0) by shadow: 140 calls, 0 mismatches, 0 skipped. A play-through
+  on it makes the same 36 state changes as one on the original. The scan route needs
+  `farm_pk_cows.eval` as its set-up and about 420 s. The rewrite also fixes 0x991A0, which read the
+  pending state before the exit message instead of after; so did `fsmTick` in
+  `web/headless/src/jetpackMovement.ts`. No recorded call has the case: only `test/fsm.test.ts` covers it.
+- **Skipped calls surveyed** for the 1298 older entries without a figure (`survey` in the manifest):
+  1256 clean, 16 with some calls skipped (back to `written`), 17 not called on the routes used, 4 lock-on routines that
+  shadow cannot check, 4 from `powers.c` (above), and 0xC79D0, whose check was wrong, not its C (now
+  by trace). Issue 058 lists them.
+- **80 more routines** (2026-12-24): 65 from two batches and 15 of the camera and level of detail,
+  for VR (issue 063). 74 are verified with nothing skipped: 59 on `farm_jetpack`, 9 on
+  `farm_pk_cows` (420 s), 6 by trace. Still `written`: 0x1C260, 0x1C630, 0x29480, 0x299B0 and
+  0x1138E0, which no route calls, and 0xE5150, which has no usable check yet.
+- Manifest: **1566 verified / 81 written / 1 claimed** (1648 total).
+
 # Status (2026-12-17 to 2026-12-23): readable C, the browser on the GPU, the farm from the disc
 
 ## Previous current state

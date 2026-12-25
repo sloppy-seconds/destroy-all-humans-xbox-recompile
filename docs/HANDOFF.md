@@ -1,59 +1,53 @@
-# Current state (2026-12-24)
+# Current state (2026-12-25)
 
-## VR on the Quest 3S (branch `feat/vr`, local, not pushed)
+Branch `feat/vr`, local, not pushed. What is needed: `issues/`.
 
-Everything below was checked on the PC only. **Nothing has run on a headset.** Plan, switches and
-results: `docs/vr-plan.md`; the camera: `docs/vr-camera.md`; the app: `android/README.md`.
+## VR on the Quest
 
-- Each eye is drawn from its own place, with the head's turn, culling that follows the head, the
-  HUD on a screen in the world, scenes and menus on a flat panel, first or third person.
-- OpenXR through SDL (3.5.2 preview, `-DDAH_SDL3_XR=ON`), with the Touch controllers mapped.
-- A frame's draws are gathered into few passes (`DAH_GPU_GATHER`), on when a VR switch is set.
-- Two Android apps build in a container: `tools/android/apk.sh` (flat) and `--vr`.
-- **Next: a device.** The flat app first (Vulkan features, gamepad, sound, frame time and heat over
-  300 s on the farm), then the headset app. How to: `docs/quest.md`. The first-run list is in issue 060.
-- The toolkit commit is on `feat/android` in the submodule, local like `feat/wasm-runtime` under it.
+- **Played on a Quest 2 on 2026-12-24**, on the farm, at about 28 of the game's 30 pictures a second and with the
+  head followed at 71. What was slow, what crashed and what is left: `docs/vr-plan.md`, "On a Quest 2".
+  Installing and playing: `docs/quest.md`; the app: `android/README.md`; the camera: `docs/vr-camera.md`.
+- **Next, with the user in the headset:** a session of 15 minutes or more with the cable in (is the crash gone?), a second start
+  (are the pauses gone?), `DAH_GPU_MIP_BIAS=1.0` against shimmer. Then the saucer, the jetpack, first person, vibration.
+- **The PC with the headset's shared changes**: `farm_from_title`, 110 s, no window, 2x and MSAA 4, one run each: 61.3 s of processor time
+  before, 56.2 after, 54.3 the second time, when 85 pipelines were made ahead in 0.1 s and none inside a frame (8 the first time).
+  The picture has not been compared again. What is left to check: issue 066.
+- The toolkit commits are on `feat/android` in the submodule, local like `feat/wasm-runtime` under it.
   **Both must be on the fork before this repository is pushed.**
 - Open: a crash in DirectSound's voice list, not from this work (issue 065).
 
-## Readable C: CF470 done, 171 new routines in, both audits fixed
+## Readable C
 
-- **CF470 and 14 others are verified** on `farm_jetpack` (300 s a phase, 0 mismatches, every
-  control call caught, route finished): CF470, CF390, CF080, CDDA0, CED40, and the new 63E60,
-  74000, 954D0, D1870, 110570, 112F0, BA420, B9CB0, 10D950, 10DFE0. CBB30 and E2630 were just
-  as clean, but a few of their calls were skipped (below).
-  `farm_jetpack` plays all of `farm_from_title` first, so one gate covers both routes.
-- **The earlier clean CF470 figures are void** (2,132,905 shadow calls and the replays before
-  it). Its writes function appended keys to guest memory before the snapshot, so both versions
-  started from the altered state. Fixed; the same slip was in CBB30's.
-- **171 new routines** from eight subagent batches, plus 0x8AEF0 rewritten: 140 pass the live gate
-  with nothing skipped. The other 32 stay `written`: 17 never called on `farm_jetpack`, 12 passed
-  with skipped calls, 3 failed on too many skipped calls. The manifest says which.
-- **A skipped call was never compared**, so a routine with any goes back to `written` (Paul's
-  decision, 2026-12-23): 0xCBB30, 0xE2630, and 0xE6430 / 0xE5FF0 before them. 0xE37E0 and
-  0xE35F0 stay unwritten for the same reason.
-- **"Verified" on a few calls means little.** An audit against the disassembly of the 230 routines
-  with 3 or fewer calls found 20 with wrong behaviour. 27 fixes are in: 26 pass replay and the live
-  gate (0 skipped), 675D0 is never called there and stays `written`. They still have 1 to 3 calls
-  each, so the evidence is mainly the comparison with the disassembly.
-- **Second audit (87 routines, 4 to 10 calls): 8 more bugs**, plus smaller differences and blind
-  checks. 15 fixes pass replay and the live gate with nothing skipped.
-- **`powers.c` is rewritten with named structs and checked by trace** (`DAH_READABLE=trace`; its shadow
-  check always skips): 11 routines, 4 to 1938 calls, 0 mismatches, every control caught; `state_request`
-  (0x4F6B0) by shadow: 140 calls, 0 mismatches, 0 skipped. A play-through
-  on it makes the same 36 state changes as one on the original. The scan route needs
-  `farm_pk_cows.eval` as its set-up and about 420 s. The rewrite also fixes 0x991A0, which read the
-  pending state before the exit message instead of after; so did `fsmTick` in
-  `web/headless/src/jetpackMovement.ts`. No recorded call has the case: only `test/fsm.test.ts` covers it.
-- **Skipped calls surveyed** for the 1298 older entries without a figure (`survey` in the manifest):
-  1256 clean, 16 with some calls skipped (back to `written`), 17 not called on the routes used, 4 lock-on routines that
-  shadow cannot check, 4 from `powers.c` (above), and 0xC79D0, whose check was wrong, not its C (now
-  by trace). Issue 058 lists them.
-- **80 more routines** (2026-12-24): 65 from two batches and 15 of the camera and level of detail,
-  for VR (issue 063). 74 are verified with nothing skipped: 59 on `farm_jetpack`, 9 on
-  `farm_pk_cows` (420 s), 6 by trace. Still `written`: 0x1C260, 0x1C630, 0x29480, 0x299B0 and
-  0x1138E0, which no route calls, and 0xE5150, which has no usable check yet.
-- Manifest: **1566 verified / 81 written / 1 claimed** (1648 total).
+**Totals: 3310 verified, 375 written, 1 claimed** (3686), from 1566 and 81 on 2026-12-24.
+
+- **How they were checked** is in the manifest, routine by routine. `verified` means: the live gate, or a trace with its deliberately
+  broken twin caught on every call; 0 mismatches and nothing skipped. A routine with one skipped call stays `written` (the user's
+  decision, 2026-12-23). `written` means it compiles and was compared with the disassembly by its author, no more.
+- **What the checks found in code that was committed as verified:** the slot pool's rebuild (0xD87A0), the jetpack states'
+  `reaction_allowed`, and the scene pass 0xF6420, which left out a call. Each had passed on the calls it was given.
+- **Not checked at all yet:** the last three lists (166 routines: `q1`, `p2`, `p4` below). Run these first.
+- **All of it switched on at once** (`DAH_READABLE=on`, 2026-12-25): `farm_jetpack` (finished),
+  `farm_zap_cows` and `farm_pk_cows` ran their 200 s without a crash. A first run had crashed at once: 0x00113FF0 read an argument from
+  the wrong place (fixed). That is a smoke test, not a comparison with the original.
+- **Differences still open** (all `written`):
+
+  | routine | what differs |
+  |---|---|
+  | 0xF6420 (the scene pass) | 3,318 of 5,298 calls: the watching: the original clears flag 0x10 of a node (`+0x2C`), the nodes are not watched, so the readable run finds it cleared and leaves out one call |
+  | 0xE1220 | probably the tool: the original ends in a jump to a Direct3D routine, which trace does not see, so it records that routine's own first call instead |
+  | 0xE65D0 | 71 of 7,664 calls: probably the watching: the lifted run's calls load the texture, its `+0x1C` is not watched, so the readable run finds it loaded and asks for nothing |
+  | 0xFAD20 (1 of 292), 0x12B890 (1 of 1), 0x136DF0 (6 of 36), 0xDEDF0 (2 of 55) | not looked into; watched memory suspected |
+  | 0x1129F0, 0xD0AB0, 0x122D20, 0xE6A90, 0xE6ED0, 0xF0600, 0xF0DD0 | the unused upper half of an argument or of ecx: probably harmless |
+
+- **Cannot be traced:** 0x128040, 0x12A7E0, 0x12D960, 0x130650, 0x136470. **Never called on the routes:** 0x112890, 0x126150, 0x131600,
+  0x52F20, 0x53160; 0x93480 is called but always returns early.
+- **Left out on purpose:** 0xE37E0, 0xE35F0 and 0xE6430 (the user's decision), and 0xF85D0, 0xF86D0, 0xE3430, 0xE3650, 0xDAAE0, 0xD83E0,
+  0xECD20 (the water), 0xDD5B0 (never returns), 0xF7AF0 (its result is in xmm0).
+- **Names that mislead**, kept for now: `speed` at +0x20 in `movement_owner.c` is the height above the ground; `sound` at +0x104 in
+  `health.c` is the building's collision body; `camera_array_update` (0x92EC0) lays points along a curve.
+- **Unfinished lists** are on branches of their own, not merged and not checked: `wip/readable-q2`, `-q3`, `-r1`, `-r2`, `-s1`, `-t1`, `-u1`.
+  Working files (traces, job lists, the lists not started) are in `/var/tmp/dah-wt`; `BRIEF.md` there is what a writer is given.
+- The lookup table in `registry.c` holds up to 4,096 routines at its size: raise `INDEX_BITS` after that (the compiler says so).
 
 ## Things that turned out to be different from what was written here
 
