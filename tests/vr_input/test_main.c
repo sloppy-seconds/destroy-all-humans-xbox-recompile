@@ -295,6 +295,29 @@ static void test_turn(void)
     t.ltrigger = 0; poll(); CHECK(p.sticks[3] == 0);
 }
 
+static void test_pitch_limit(void)
+{
+    fresh();
+    set.pitch_limit = 1;
+    set.pitch_min = -0.5f;
+    set.pitch_max = 0.25f;
+    CHECK(dah_vr_pitch_clamp(-1.0f, &set) == -0.5f);
+    CHECK(dah_vr_pitch_clamp(1.0f, &set) == 0.25f);
+    CHECK(dah_vr_pitch_clamp(0.0f, &set) == 0.0f);
+    CHECK(dah_vr_pitch_axis(100, 0.25f, &set, 0) == 0);
+    CHECK(dah_vr_pitch_axis(-100, 0.25f, &set, 0) == -100);
+    CHECK(dah_vr_pitch_axis(-100, -0.5f, &set, 0) == 0);
+    CHECK(dah_vr_pitch_axis(100, -0.5f, &set, 0) == 100);
+    CHECK(dah_vr_pitch_axis(100, 0.0f, &set, 0) == 100);
+    CHECK(dah_vr_pitch_axis(100, 0.25f, &set, 1) == 100);
+    CHECK(dah_vr_pitch_axis(-100, 0.25f, &set, 1) == 0);
+    CHECK(dah_vr_pitch_axis(100, -0.5f, &set, 1) == 0);
+    CHECK(dah_vr_pitch_axis(-100, -0.5f, &set, 1) == -100);
+    fresh();
+    CHECK(dah_vr_pitch_clamp(1.0f, &set) == 1.0f);
+    CHECK(dah_vr_pitch_axis(100, 1.0f, &set, 0) == 100);
+}
+
 int main(void)
 {
     test_rows();
@@ -305,6 +328,7 @@ int main(void)
     test_order();
     test_disconnect();
     test_turn();
+    test_pitch_limit();
     printf("vr_input: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

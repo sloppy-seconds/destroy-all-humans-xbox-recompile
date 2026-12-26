@@ -61,6 +61,7 @@ typedef void (*recomp_func_t)(void);
 /* ── Register state (defined in xbox_memory_layout.c) ──────── */
 
 extern __thread uint32_t g_eax;  /* RECOMP_TLS in recomp_types.h */
+extern __thread uint32_t g_ecx;  /* RECOMP_TLS in recomp_types.h */
 extern __thread uint32_t g_esp;   /* a plain extern here is a TLS/non-TLS
                                    * link mismatch once the symbol is used */
 extern ptrdiff_t g_xbox_mem_offset;
@@ -409,6 +410,29 @@ static void dah_visibility_result(void)
 }
 #endif
 
+/* VR's optional on-foot pitch limit belongs after FOLLOW's own input step: its
+ * lock-on pull and stick update happen inside 0x4E960. In shadow mode leave the
+ * readable/lifted pair untouched; in on/off mode call the selected original first. */
+extern void sub_0004E960(void);
+static void dah_vr_pitch_control_step(void)
+{
+    uint32_t control = g_ecx;
+    recomp_func_t original = dah_readable_lookup(0x0004E960u);
+
+    if (original)
+        original();
+    else
+        sub_0004E960();
+    dah_vr_input_limit_control(control);
+}
+
+static int dah_vr_pitch_wrapper_mode(void)
+{
+    const char *mode = getenv("DAH_READABLE");
+    return !mode || !*mode || strcmp(mode, "off") == 0 || strcmp(mode, "0") == 0 ||
+           strcmp(mode, "on") == 0;
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     dah_coverage_hit(xbox_va);   /* DAH_COVERAGE=<file>; one branch when off */
@@ -416,6 +440,8 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
         recomp_func_t c = dah_capture_lookup(xbox_va);   /* DAH_CAPTURE; off: NULL */
         if (c) return c;
     }
+    if (xbox_va == 0x0004E960u && dah_vr_pitch_limit_on() && dah_vr_pitch_wrapper_mode())
+        return dah_vr_pitch_control_step;
     /* Readable C versions of routines (DAH_READABLE=shadow|on); off by default. */
     {
         recomp_func_t r = dah_readable_lookup(xbox_va);

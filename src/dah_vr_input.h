@@ -37,6 +37,8 @@ typedef struct {
     float grip_on, grip_off;    /* a grip closes at grip_on and opens at grip_off */
     float dpad_on, dpad_off;    /* the left stick as a d-pad */
     float snap_on, snap_off;    /* the right stick as a snap turn */
+    int   pitch_limit;          /* 0: off; 1: clamp the on-foot Follow camera */
+    float pitch_min, pitch_max; /* radians; host-side VR limits */
 } DahVrInputSettings;
 
 typedef struct {
@@ -53,6 +55,10 @@ typedef struct {
 
 void dah_vr_input_defaults(DahVrInputSettings *set);
 void dah_vr_input_reset(DahVrInputState *s);
+float dah_vr_pitch_clamp(float pitch, const DahVrInputSettings *set);
+int16_t dah_vr_pitch_axis(int16_t axis, float pitch, const DahVrInputSettings *set, int inverted);
+int dah_vr_pitch_limit_on(void);
+void dah_vr_input_limit_control(uint32_t control_va);
 
 /* One poll. can_snap: the view can take a snap turn now (dah_vr_input_source.c); while it
  * cannot, the right stick reaches the pad as usual. Returns DAH_VR_EV_*. */

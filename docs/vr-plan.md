@@ -162,7 +162,8 @@ d-pad, Black and White. First layout, third person:
 - [ ] Turning: smooth is the stick as it is. Snap cannot be a pad input, because the game builds up a
       turning speed; it is written to the on-foot camera's yaw (`DAH_VR_TURN=snap`,
       `DAH_VR_SNAP_DEG`). Saucer: smooth only. `DAH_VR_TILT=0` stops the stick tilting the camera.
-      Which is comfortable: try on the headset.
+      Which is comfortable: try on the headset. The optional `DAH_VR_PITCH_LIMIT=1` limits the
+      on-foot Follow camera's pitch without moving its pivot; see `vr-camera.md`.
 - [ ] A Bluetooth gamepad works too; phase 2 needs only that.
 - Pointing with a hand (aim, lock, throw) changes how the game picks targets: phase 4, after the
   lock-on code is understood, and as an option.

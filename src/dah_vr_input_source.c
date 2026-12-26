@@ -17,6 +17,9 @@
  *   DAH_VR_LAYOUT=1|2          2: the right grip turns A, B into X, Y (see docs/vr-plan.md)
  *   DAH_VR_TURN=smooth|snap    DAH_VR_SNAP_DEG=<degrees>, 45 if not given
  *   DAH_VR_TILT=0|1            0: the right stick does not tilt the camera
+ *   DAH_VR_PITCH_LIMIT=1       clamp the on-foot Follow camera pitch
+ *   DAH_VR_PITCH_MIN=-30       lower limit in degrees (-30 if not given)
+ *   DAH_VR_PITCH_MAX=10        upper limit in degrees (+10 if not given)
  *
  * Snap turning cannot be a pad input: the game takes the right stick as a turning speed
  * that it builds up and lets run out (0x4E960). So a snap is applied to the on-foot
@@ -37,6 +40,7 @@ extern uintptr_t g_xbox_mem_offset;
 uint32_t dah_route_tick(void);      /* src/dah_route.c */
 
 #define G32(va) (*(volatile uint32_t *)(g_xbox_mem_offset + (uint32_t)(va)))
+#define G8(va)  (*(volatile uint8_t *)(g_xbox_mem_offset + (uint32_t)(va)))
 #define GF(va)  (*(volatile float *)(g_xbox_mem_offset + (uint32_t)(va)))
 
 static DahTouchProvider s_provider;
@@ -162,6 +166,18 @@ int dah_vr_input_on(void)
         s_set.turn = DAH_VR_TURN_SNAP;
     if ((e = getenv("DAH_VR_TILT")) && *e == '0')
         s_set.tilt = 0;
+    e = getenv("DAH_VR_PITCH_LIMIT");
+    s_set.pitch_limit = e && *e && strcmp(e, "0") != 0;
+    if ((e = getenv("DAH_VR_PITCH_MIN")) && *e)
+        s_set.pitch_min = strtof(e, NULL) * (3.14159265f / 180.0f);
+    if ((e = getenv("DAH_VR_PITCH_MAX")) && *e)
+        s_set.pitch_max = strtof(e, NULL) * (3.14159265f / 180.0f);
+    if (s_set.pitch_limit &&
+        (!isfinite(s_set.pitch_min) || !isfinite(s_set.pitch_max) ||
+         s_set.pitch_min > s_set.pitch_max)) {
+        s_set.pitch_limit = 0;
+        fprintf(stderr, "[VR-INPUT] invalid pitch limits; pitch limiting disabled\n");
+    }
     s_snap = 45.0f;
     if ((e = getenv("DAH_VR_SNAP_DEG")) && *e)
         s_snap = strtof(e, NULL);
@@ -206,6 +222,63 @@ static void snap_turn(uint32_t cam, float angle)
     GF(cam + 0xBCu) = yaw;
 }
 
+static int pitch_inverted(uint32_t cam)
+{
+    uint32_t player = G32(cam + 0x9Cu), settings;
+
+    if (!heap_ok(player))
+        return 0;
+    settings = G32(player + 0x12Cu);
+    return heap_ok(settings) && G8(settings + 0x50u) != 0;
+}
+
+int dah_vr_pitch_limit_on(void)
+{
+    return s_set.pitch_limit;
+}
+
+/* After FOLLOW's own step, its lock-on pull and stick update have both run. Clamp the
+ * values it wrote, and do not carry an outward speed into the next step. */
+void dah_vr_input_limit_control(uint32_t control_va)
+{
+    uint32_t cam;
+    float pitch, limited;
+
+    if (!s_set.pitch_limit || !heap_ok(control_va))
+        return;
+    cam = G32(control_va);                 /* CameraControl.camera */
+    if (!heap_ok(cam) || G32(cam) != 0x2298B0u)
+        return;
+    pitch = GF(cam + 0xA4u);
+    limited = dah_vr_pitch_clamp(pitch, &s_set);
+    if (limited == pitch)
+        return;
+    GF(control_va + 0x08u) = limited;       /* CameraControl.pitch */
+    GF(control_va + 0x18u) = 0.0f;          /* pitch_held */
+    GF(control_va + 0x20u) = 0.0f;          /* last_pitch_axis */
+    GF(control_va + 0x48u) = 0.0f;          /* pitch_carry */
+    GF(cam + 0xA4u) = limited;              /* FollowCamera.pitch.value */
+    GF(cam + 0xA8u) = limited;              /* pitch.target */
+    GF(cam + 0xACu) = 0.0f;                 /* pitch.velocity */
+}
+
+static void limit_pitch(uint32_t cam, DahVrPad *pad)
+{
+    float pitch = GF(cam + 0xA4u);
+    float target = GF(cam + 0xA8u);
+    float limited = dah_vr_pitch_clamp(pitch, &s_set);
+    float limited_target = dah_vr_pitch_clamp(target, &s_set);
+    int16_t axis = dah_vr_pitch_axis(pad->sticks[3], limited, &s_set, pitch_inverted(cam));
+
+    if (limited != pitch || limited_target != target || axis != pad->sticks[3])
+        GF(cam + 0xACu) = 0.0f;
+    if (limited != pitch)
+        GF(cam + 0xA4u) = limited;
+    if (limited_target != target)
+        GF(cam + 0xA8u) = limited_target;
+    pad->sticks[3] = axis;
+}
+
 int dah_vr_input_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
 {
     DahTouchState t;
@@ -217,12 +290,15 @@ int dah_vr_input_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
         return 0;
     memset(&t, 0, sizeof t);
     s_provider(&t, s_user);
-    cam = s_set.turn == DAH_VR_TURN_SNAP ? follow_camera() : 0;
-    ev = dah_vr_input_map(&t, &s_set, cam != 0, &s_state, &pad);
+    cam = (s_set.turn == DAH_VR_TURN_SNAP || s_set.pitch_limit) ? follow_camera() : 0;
+    ev = dah_vr_input_map(&t, &s_set,
+                          cam != 0 && s_set.turn == DAH_VR_TURN_SNAP, &s_state, &pad);
     if (ev & DAH_VR_EV_RECENTRE)
         atomic_fetch_add(&s_recentre, 1);
     if (cam && (ev & (DAH_VR_EV_SNAP_LEFT | DAH_VR_EV_SNAP_RIGHT)))
         snap_turn(cam, ev & DAH_VR_EV_SNAP_RIGHT ? -s_snap : s_snap);
+    if (t.connected && cam && s_set.pitch_limit)
+        limit_pitch(cam, &pad);
     *buttons = pad.buttons;
     memcpy(analog, pad.analog, sizeof pad.analog);
     memcpy(sticks, pad.sticks, sizeof pad.sticks);

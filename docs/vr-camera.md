@@ -178,6 +178,11 @@ saucer (`player.Move`'s first number). The look-at point is the springs at `+0xD
   the head transform about the *target* point, then be handed to `+0xBC` at the next step.
 - **Pitch:** hold the pitch axis at 0 for a level horizon; pitch then stays at its last value (the
   default is tuning `+0x3D4`). For a level view the head transform still has to undo that pitch.
+- **Optional VR pitch limit:** `DAH_VR_PITCH_LIMIT=1` clamps only the on-foot Follow camera, with
+  `DAH_VR_PITCH_MIN` / `DAH_VR_PITCH_MAX` in degrees (defaults -30 and +10). The input poll suppresses
+  outward RY at a limit; a `0x4E960` wrapper clamps the final camera and control-block pitch after
+  lock-on and stick updates. The option is off by default and does not change the camera pivot or the
+  ordinary pad path. Shadow mode leaves the readable/lifted comparison path untouched.
 - **Lock-on pulls the camera:** `0x4E6A0` turns yaw and pitch towards the target. The pull builds up
   over 0.1 s, is a quarter with the stick past 0.95, half while the ability is not locking, and is left
   out when the target jumps more than 22.5 degrees. That moves the view

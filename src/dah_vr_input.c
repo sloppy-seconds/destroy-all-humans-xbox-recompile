@@ -35,6 +35,9 @@ void dah_vr_input_defaults(DahVrInputSettings *set)
     set->dpad_off = 0.3f;
     set->snap_on = 0.7f;
     set->snap_off = 0.4f;
+    set->pitch_limit = 0;
+    set->pitch_min = -0.5235988f; /* -30 degrees */
+    set->pitch_max = 0.1745329f;  /* +10 degrees */
 }
 
 void dah_vr_input_reset(DahVrInputState *s)
@@ -52,6 +55,25 @@ static float clampf(float v, float lo, float hi)
 static float stick(float v)
 {
     return v == v ? clampf(v, -1.0f, 1.0f) : 0.0f;
+}
+
+float dah_vr_pitch_clamp(float pitch, const DahVrInputSettings *set)
+{
+    return set->pitch_limit ? clampf(pitch, set->pitch_min, set->pitch_max) : pitch;
+}
+
+/* Positive effective RY increases camera pitch. Do not feed more input outwards at a
+ * limit; inverted is the game's RotateX setting, and the returned axis keeps the pad's sign. */
+int16_t dah_vr_pitch_axis(int16_t axis, float pitch, const DahVrInputSettings *set, int inverted)
+{
+    int32_t effective = inverted ? -(int32_t)axis : axis;
+
+    if (!set->pitch_limit)
+        return axis;
+    if ((pitch >= set->pitch_max && effective > 0) ||
+        (pitch <= set->pitch_min && effective < 0))
+        return 0;
+    return axis;
 }
 
 static float mag(float v)

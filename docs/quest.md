@@ -147,6 +147,7 @@ with commas: [emulator]
 | `DAH_VR_FIRST_PERSON=1` | see from Crypto's head, on foot only: the saucer and jetpack are not adapted yet |
 | `DAH_VR_TURN=snap` | the right stick turns in steps; `DAH_VR_SNAP_DEG=30` sets the step (45 if not given) |
 | `DAH_VR_TILT=0` | the right stick does not tilt the camera |
+| `DAH_VR_PITCH_LIMIT=1` | clamp the on-foot Follow camera pitch; `DAH_VR_PITCH_MIN=-30` and `DAH_VR_PITCH_MAX=10` set the limits in degrees |
 | `DAH_VR_LAYOUT=2` | right grip + A, B gives X, Y, so you can walk while using them |
 | `DAH_VR_SCENES=3d` | cutscenes around you instead of on the flat screen |
 | `DAH_GPU_MIP_BIAS=1.0` | softer in the distance, against shimmer (0.5 if not given). How it looks is not judged yet |
