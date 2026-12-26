@@ -649,6 +649,7 @@ void sub_0007E2A0(void); void small_glue_set_field_338(void); int small_writes_s
 void sub_000CDB80(void); void vecmath_glue_point_track_sample(void); int vecmath_writes_point_track_sample(GuestRange *, int);
 void sub_000CD440(void); void vecmath_glue_vec3_track_speed(void); int vecmath_writes_vec3_track_speed(GuestRange *, int);
 void sub_0010F100(void); void vecmath_glue_look_tracks_sample(void); int vecmath_writes_look_tracks_sample(GuestRange *, int);
+void sub_0010F240(void); void vecmath_glue_look_tracks_reset(void); int vecmath_writes_look_tracks_reset(GuestRange *, int);
 void sub_0010F6D0(void); void vecmath_glue_look_tracks_step(void); int vecmath_writes_look_tracks_step(GuestRange *, int);
 void sub_0010F880(void); void vecmath_glue_look_sets_sample(void); int vecmath_writes_look_sets_sample(GuestRange *, int);
 void sub_001147E0(void); void vecmath_glue_track_player_advance(void); int vecmath_writes_track_player_advance(GuestRange *, int);
@@ -8062,6 +8063,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000CDB80u, "point_track_sample", sub_000CDB80, vecmath_glue_point_track_sample, RET_INT, vecmath_writes_point_track_sample },
     { 0x000CD440u, "vec3_track_speed", sub_000CD440, vecmath_glue_vec3_track_speed, RET_VOID, vecmath_writes_vec3_track_speed },
     { 0x0010F100u, "look_tracks_sample", sub_0010F100, vecmath_glue_look_tracks_sample, RET_VOID, vecmath_writes_look_tracks_sample },
+    { 0x0010F240u, "look_tracks_reset", sub_0010F240, vecmath_glue_look_tracks_reset, RET_INT, vecmath_writes_look_tracks_reset },
     { 0x0010F6D0u, "look_tracks_step", sub_0010F6D0, vecmath_glue_look_tracks_step, RET_VOID, vecmath_writes_look_tracks_step },
     { 0x0010F880u, "look_sets_sample", sub_0010F880, vecmath_glue_look_sets_sample, RET_VOID, vecmath_writes_look_sets_sample },
     { 0x001147E0u, "track_player_advance", sub_001147E0, vecmath_glue_track_player_advance, RET_AL, vecmath_writes_track_player_advance },

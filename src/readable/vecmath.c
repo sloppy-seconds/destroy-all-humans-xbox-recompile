@@ -3876,7 +3876,7 @@ int vecmath_writes_look_sets_sample(GuestRange *out, int max)
  * starts now. A track that is over goes away, or, in a set that loops, its length is added to the start; a
  * set with no track left is off, and back to its fixed values unless it is to keep the last ones. The
  * lengths are compared with the time as it was at first (kept). */
-#define LOOK_TRACKS_RESET_VA 0x0010F240u     /* thiscall () */
+#define LOOK_TRACKS_RESET_VA 0x0010F240u     /* thiscall; plain ret; eax = 0 */
 enum { TRACKS_LOOP = 0x04, TRACKS_KEEP_LAST = 0x40 };
 typedef struct { uint8_t unknown_0x00[0x1C]; uint32_t tracks[3]; } LookTrackPlaces;        /* +0x1C  colour, offset, alpha */
 _Static_assert(offsetof(LookTrackPlaces, tracks) == offsetof(LookTracks, colour_track), "LookTrackPlaces layout");
@@ -3941,6 +3941,34 @@ int vecmath_writes_look_tracks_step(GuestRange *out, int max)
 {
     const int n = add_write_range(out, max, 0, g_ecx, sizeof(LookTracks));
     return add_write_range(out, max, n, g_esp + 4u, sizeof(float));
+}
+
+/* 0x0010F240: restore a track set's fixed colour and offset and switch it off.
+ * The track pointers are not cleared (kept): this resets values, not selection. */
+static void look_tracks_reset(LookTracks *t)
+{
+    t->flags |= TRACKS_OFF;
+    t->offset.x = 0.0f;
+    t->offset.y = 0.0f;
+    t->offset.z = 0.0f;
+    t->colour[0] = 1.0f;
+    t->colour[1] = 1.0f;
+    t->colour[2] = 1.0f;
+    t->colour[3] = 1.0f;
+    t->when = 0.0f;
+}
+
+/* thiscall, plain ret; the original leaves eax zero; its caller returns immediately. */
+void vecmath_glue_look_tracks_reset(void)
+{
+    look_tracks_reset(GUEST(LookTracks, g_ecx));
+    g_eax = 0;
+    guest_return(0);
+}
+
+int vecmath_writes_look_tracks_reset(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(LookTracks));
 }
 
 /* ---- how fast a vec3 curve moves ---- */
