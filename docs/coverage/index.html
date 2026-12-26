@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b111a">
+  <title>DAH recompilation coverage</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main class="page">
+  <header class="hero">
+    <div>
+      <p class="eyebrow">Destroy All Humans! · Original Xbox · 2005</p>
+      <h1>Recompilation coverage</h1>
+      <p class="lede">Every lifted routine, its readable-C progress, and the evidence behind it.</p>
+    </div>
+    <p class="generated" id="generated"></p>
+  </header>
+
+  <section class="stats" id="stats" aria-label="Coverage summary"></section>
+
+  <section class="panel map-panel">
+    <div class="section-head">
+      <div>
+        <h2>Function map</h2>
+        <p>Tile area represents original machine-code size. Select a tile for details.</p>
+      </div>
+      <div class="legend" id="legend" aria-label="State legend"></div>
+    </div>
+    <div class="controls">
+      <label>Search <input id="search" type="search" placeholder="name, address, library…" autocomplete="off"></label>
+      <label>State
+        <select id="state">
+          <option value="">All states</option>
+          <option value="lifted">Generated C only</option>
+          <option value="readable">Readable C, unverified</option>
+          <option value="shadow-verified">Shadow-verified</option>
+          <option value="claimed">Claimed</option>
+          <option value="mismatch">Mismatch</option>
+        </select>
+      </label>
+      <label>Library <select id="library"><option value="">All libraries</option></select></label>
+      <label>Group
+        <select id="group">
+          <option value="library">Library</option>
+          <option value="status">State</option>
+          <option value="region">64 KiB region</option>
+          <option value="flat">No grouping</option>
+        </select>
+      </label>
+      <button type="button" id="clearFilters" class="clear-filters">Clear filters</button>
+    </div>
+    <div class="map-wrap" id="mapWrap">
+      <canvas id="map" aria-label="Interactive routine coverage treemap"></canvas>
+      <div class="tooltip" id="tooltip" hidden></div>
+    </div>
+    <p class="hint">Hover for a tooltip; click a tile or use the table’s Details button for keyboard and touch access.</p>
+  </section>
+
+  <div class="columns">
+    <section class="panel">
+      <h2>Routines by library</h2>
+      <div class="legend" aria-hidden="true"></div>
+      <div id="libraries" class="libraries"></div>
+    </section>
+    <section class="panel details" id="details" aria-live="polite">
+      <p class="eyebrow">Selected function</p>
+      <h2>Hover or select a tile</h2>
+      <p>Details will include the generated source, readable source, and recorded verification evidence.</p>
+    </section>
+  </div>
+
+  <section class="panel">
+    <div class="section-head">
+      <h2>Routines</h2>
+      <span class="count" id="count"></span>
+    </div>
+    <div class="table-wrap" tabindex="0" aria-label="Routine results; scroll horizontally for more columns">
+      <table>
+        <thead><tr><th>Address</th><th>Name</th><th>Library</th><th>State</th><th>Bytes</th><th>Calls compared</th><th>Details</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    Generated from committed lifted C, readable-C manifest, XBE analysis metadata, and Ghidra names.
+    Shadow-verified means the manifest records a nonzero-call shadow run with zero mismatches.
+    No disc images or local run logs are required by the published dashboard.
+  </footer>
+</main>
+<noscript>This dashboard needs JavaScript to draw the coverage map.</noscript>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
