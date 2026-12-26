@@ -172,6 +172,14 @@ the name merge) is described in [`DECOMP_LOG.md`](DECOMP_LOG.md) and
 `-DDAH_BUNDLED_DEPS=OFF` links installed shared SDL3 and glslang instead of the
 bundled static ones.
 
+### Meta Quest / VR
+
+[`docs/quest.md`](docs/quest.md) has the step-by-step VR build, install, disc-copy,
+and controls instructions. The [`android-vr` GitHub Actions workflow](.github/workflows/android-vr.yml)
+builds the VR debug APK on pushes to `main` that change Android/build inputs, and on
+manual dispatch; download the `dah-vr-debug` artifact from the workflow run. Local
+container build commands are in [`android/README.md`](android/README.md).
+
 ## Running
 
 ```bash

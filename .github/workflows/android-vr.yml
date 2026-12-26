@@ -1,0 +1,51 @@
+name: android-vr
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/android-vr.yml
+      - android/**
+      - tools/android/**
+      - src/**
+      - cmake/**
+      - CMakeLists.txt
+      - third_party/xboxrecomp
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-vr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vr-debug:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out source and pinned toolkit
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build Android builder image
+        run: docker build --tag dah-android-builder --file tools/android/Containerfile tools/android
+      - name: Build VR debug APK
+        run: |
+          mkdir -p "$RUNNER_TEMP/dah-android-cache"
+          docker run --rm \
+            --volume "$PWD:/src" \
+            --volume "$RUNNER_TEMP/dah-android-cache:/cache" \
+            --workdir /src \
+            --env HOME=/cache \
+            --env GRADLE_USER_HOME=/cache/gradle \
+            --env ANDROID_USER_HOME=/cache/android \
+            --env JOBS="$(nproc)" \
+            dah-android-builder bash tools/android/ci.sh
+      - name: Upload VR debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: dah-vr-debug
+          path: android/apk/app-vr-debug.apk
+          if-no-files-found: error
