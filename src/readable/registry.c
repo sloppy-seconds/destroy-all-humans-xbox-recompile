@@ -3917,6 +3917,7 @@ void sub_00132100(void); void contact_glue_simulation_gravity(void); int contact
 void sub_00134A80(void); void contact_glue_sphere_body_shape(void); int contact_writes_sphere_body_shape(GuestRange *, int);
 void sub_0012B2F0(void); void contact_glue_proxy_step(void);
 void sub_0012B4F0(void); void contact_glue_proxies_met(void);
+void sub_0018A4F0(void); void contact_glue_simulated_proxy_shape(void);
 void sub_0012B610(void); void contact_glue_proxy_set_in_world(void);
 void sub_0012B6C0(void); void contact_glue_proxy_construct(void); int contact_writes_proxy_construct(GuestRange *, int);
 void sub_0012B890(void); void contact_glue_proxy_destroy(void);
@@ -7318,6 +7319,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00134A80u, "sphere_body_shape", sub_00134A80, contact_glue_sphere_body_shape, RET_INT, contact_writes_sphere_body_shape },
     { 0x0012B2F0u, "proxy_step", sub_0012B2F0, contact_glue_proxy_step, RET_VOID, contact_writes_decline },
     { 0x0012B4F0u, "proxies_met", sub_0012B4F0, contact_glue_proxies_met, RET_VOID, contact_writes_decline },
+    { 0x0018A4F0u, "simulated_proxy_shape", sub_0018A4F0, contact_glue_simulated_proxy_shape, RET_INT, contact_writes_none },
     { 0x0012B610u, "proxy_set_in_world", sub_0012B610, contact_glue_proxy_set_in_world, RET_VOID, contact_writes_decline },
     { 0x0012B6C0u, "proxy_construct", sub_0012B6C0, contact_glue_proxy_construct, RET_INT, contact_writes_proxy_construct },
     { 0x0012B890u, "proxy_destroy", sub_0012B890, contact_glue_proxy_destroy, RET_VOID, contact_writes_decline },

@@ -11409,6 +11409,25 @@ void contact_glue_proxy_step(void)
     guest_return(4);
 }
 
+/* 0x0018A4F0: the shape phantom a simulation proxy keeps. */
+typedef struct {
+    uint8_t unknown_0x00[0x30];
+    uint32_t shape;                               /* +0x30  CollisionShape * */
+} SimulatedProxy;
+_Static_assert(offsetof(SimulatedProxy, shape) == 0x30, "SimulatedProxy layout");
+
+static uint32_t simulated_proxy_shape(const SimulatedProxy *proxy)
+{
+    return proxy->shape;
+}
+
+/* thiscall; plain ret; eax = the shape phantom. */
+void contact_glue_simulated_proxy_shape(void)
+{
+    g_eax = simulated_proxy_shape(GUEST(const SimulatedProxy, g_ecx));
+    guest_return(0);
+}
+
 /* 0x0012B4F0 (slot +0x24 of 0x002376B8): a proxy ran into another one. Its owner hears of the other's. */
 #define SIMULATED_SHAPE_VA    0x0018A4F0u        /* thiscall () -> the shape phantom of a simulated proxy */
 #define SHAPE_PHANTOM_SIDE    0x0Cu              /* in it: the side the simulation knows a body by */
