@@ -81,6 +81,10 @@ static inline double x87_sub(double a, double b) { return x87_round(a - b); }
 static inline double x87_mul(double a, double b) { return x87_round(a * b); }
 static inline double x87_div(double a, double b) { return x87_round(a / b); }
 
+double x87_frndint(double value);
+double x87_expm1(double value);
+double x87_fscale(double value, double scale);
+
 /* Return a floating-point value the x87 way: pushed onto the FPU stack (ST0). */
 static inline void guest_return_st0(double v)
 {

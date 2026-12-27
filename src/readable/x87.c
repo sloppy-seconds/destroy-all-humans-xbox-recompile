@@ -32,6 +32,21 @@ double x87_fsin(double value)
     return recomp_fp_trig_in_range(value) ? recomp_x87_sin(value) : value;
 }
 
+double x87_frndint(double value)
+{
+    return recomp_frndint(value, g_fp_control_word);
+}
+
+double x87_expm1(double value)
+{
+    return recomp_expm1(value);
+}
+
+double x87_fscale(double value, double scale)
+{
+    return recomp_fscale(value, scale);
+}
+
 /* SSE rsqrtss, the toolkit's model (the host instruction's approximation). */
 float sse_rsqrtss(float x)
 {

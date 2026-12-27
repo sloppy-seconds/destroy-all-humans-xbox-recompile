@@ -742,6 +742,23 @@ int small_writes_find_record_and_increment(GuestRange *out, int max)
                            sizeof(uint32_t));
 }
 
+static double x87_exp2_in_place(double value)
+{
+    const double rounded = x87_frndint(value);
+    double fraction = x87_round(rounded - value);
+    fraction = -fraction;
+    const double exponential = x87_expm1(fraction * 0.69314718055994530942);
+    const double scaled = x87_round(exponential + 1.0);
+    return x87_fscale(scaled, rounded);
+}
+
+void small_glue_x87_exp2_in_place(void)
+{
+    const int top = g_fp_top & 7;
+    g_fp_stack[top] = x87_exp2_in_place(g_fp_stack[top]);
+    guest_return(0);
+}
+
 typedef struct {
     uint8_t unknown_0x00[0x14];
     uint32_t count;
