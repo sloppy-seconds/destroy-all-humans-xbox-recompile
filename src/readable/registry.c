@@ -4446,6 +4446,7 @@ void sub_001A0160(void); void view_glue_window_view_end(void); int view_writes_w
 void sub_00108070(void); void objects_glue_source_element_count(void);
 void sub_001080D0(void); void objects_glue_source_element_at(void);
 void sub_0007D430(void); void small_glue_forward_to_child_24_has_8(void);
+void sub_001913F0(void); void small_glue_append_indexed_value(void); int small_writes_append_indexed_value(GuestRange *, int);
 void sub_00190B00(void); void small_glue_remove_span_entry(void); int small_writes_remove_span_entry(GuestRange *, int);
 void sub_00197670(void); void small_glue_mix_byte_stream(void);
 void sub_00076DA0(void); void small_glue_embedded_child_address(void);
@@ -7800,6 +7801,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00108070u, "source_element_count", sub_00108070, objects_glue_source_element_count, RET_INT, small_writes_none },
     { 0x001080D0u, "source_element_at", sub_001080D0, objects_glue_source_element_at, RET_INT, small_writes_none },
     { 0x0007D430u, "forward_to_child_24_has_8", sub_0007D430, small_glue_forward_to_child_24_has_8, RET_INT, small_writes_none },
+    { 0x001913F0u, "append_indexed_value", sub_001913F0, small_glue_append_indexed_value, RET_INT, small_writes_append_indexed_value },
     { 0x00190B00u, "remove_span_entry", sub_00190B00, small_glue_remove_span_entry, RET_INT, small_writes_remove_span_entry },
     { 0x00197670u, "mix_byte_stream", sub_00197670, small_glue_mix_byte_stream, RET_INT, small_writes_none },
     { 0x00076DA0u, "embedded_child_address", sub_00076DA0, small_glue_embedded_child_address, RET_INT, small_writes_none },

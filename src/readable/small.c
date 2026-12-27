@@ -219,6 +219,54 @@ int small_writes_remove_span_entry(GuestRange *out, int max)
                            sizeof(uint32_t));
 }
 
+typedef struct {
+    uint8_t unknown_0x00[0x50];
+    uint32_t elements;
+    uint32_t unknown_0x54;
+    uint32_t index;
+} AppendRecord;
+typedef struct {
+    uint32_t unknown_0x00[2];
+    uint32_t value;
+} AppendElement;
+_Static_assert(offsetof(AppendRecord, elements) == 0x50, "AppendRecord layout");
+_Static_assert(offsetof(AppendRecord, index) == 0x58, "AppendRecord layout");
+_Static_assert(offsetof(AppendElement, value) == 8, "AppendElement layout");
+
+static uint32_t append_indexed_value(uint32_t self, uint32_t index, uint32_t original_result)
+{
+    if ((int32_t)index < 0)
+        return original_result;
+
+    AppendRecord *record = GUEST(AppendRecord, self);
+    const uint32_t element_size = (uint32_t)sizeof(AppendElement);
+    AppendElement *element = GUEST(AppendElement, record->elements + index * element_size);
+    element->value = record->index;
+    record->index = index;
+    return index + index * 2u;
+}
+
+void small_glue_append_indexed_value(void)
+{
+    g_eax = append_indexed_value(g_ecx, g_edx, g_eax);
+    guest_return(0);
+}
+
+int small_writes_append_indexed_value(GuestRange *out, int max)
+{
+    if ((int32_t)g_edx < 0)
+        return 0;
+
+    const AppendRecord *record = GUEST(const AppendRecord, g_ecx);
+    const uint32_t element_size = (uint32_t)sizeof(AppendElement);
+    const uint32_t element = record->elements + g_edx * element_size;
+    int n = add_write_range(out, max, 0, element + (uint32_t)offsetof(AppendElement, value),
+                            sizeof(uint32_t));
+    if (n < 0) return -1;
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(AppendRecord, index),
+                           sizeof(uint32_t));
+}
+
 #define SPAN_TABLE_VA 0x23F300u
 #define SPAN_TABLE_DEFAULT_VA 0x23E8B8u
 
