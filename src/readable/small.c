@@ -3114,6 +3114,21 @@ void small_glue_always_false(void)
     guest_return(0);
 }
 
+/* 0x00076DA0: the address of the sub-object embedded at +0x64. */
+typedef struct { uint8_t unknown_0x00[0x64]; uint8_t child[1]; } HasEmbeddedChild;
+_Static_assert(offsetof(HasEmbeddedChild, child) == 0x64, "HasEmbeddedChild layout");
+
+static uint32_t embedded_child_address(uint32_t self)
+{
+    return self + (uint32_t)offsetof(HasEmbeddedChild, child);
+}
+
+void small_glue_embedded_child_address(void)
+{
+    g_eax = embedded_child_address(g_ecx);
+    guest_return(0);
+}
+
 /* 0x00076DB0: the address of the sub-object embedded at +0x70. */
 typedef struct { uint8_t unknown_0x00[0x70]; uint8_t sub_object[1]; } HasSubObject70;
 _Static_assert(offsetof(HasSubObject70, sub_object) == 0x70, "HasSubObject70 layout");

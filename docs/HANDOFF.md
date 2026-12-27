@@ -18,7 +18,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 
 ## Readable C
 
-**Totals: 3325 verified, 376 written, 1 claimed** (3702), updated 2026-12-27.
+**Totals: 3325 verified, 377 written, 1 claimed** (3703), updated 2026-12-27.
 
 - **Verified on 2026-12-27:** `0x0018A4F0` (`simulated_proxy_shape`) passed the formal live gate on `farm_zap_cows+extended-fire` at 700 s: shadow 232 calls, 0 mismatches, 0 skipped; break 690/690; on 1790 calls, 0 mismatches. Its extra replay corpus had 7 usable passing cases and 1 unfaithful case excluded.
 - **Verified on 2026-12-27:** `0x0018D910` (`display_rb_transforms_constant`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 3971 calls, 0 mismatches, 0 skipped; break 3971/3971; on 3971 calls, 0 mismatches. Replay passed 12/12 cases; grade R3?.
@@ -35,6 +35,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 - **Verified on 2026-12-27:** `0x00195B90` (`power_of_two_at_least`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 3604 calls, 0 mismatches, 0 skipped; break 3604/3604; on 3604 calls, 0 mismatches. Replay passed 12/12 cases; grade R3? with no findings.
 - **Verified on 2026-12-27:** `0x0013F420` (`zero_float_result`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 9334 calls, 0 mismatches, 0 skipped; break 9334/9334; on 9334 calls, 0 mismatches. Replay passed 14/14 cases; grade R3? with no findings.
 - **Still written but not verified:** `0x000956B0` (`listener_queue_of`) builds at R3?, but no replay cases were captured on `farm_scan_cows`, `farm_from_title`, or `farm_jetpack`, including caller-aware and nested-capture attempts; live verification has not run.
+- **Still written but not verified:** `0x00076DA0` (`embedded_child_address`) builds at R3?, but the `farm_from_title` capture completed all 23 steps with zero target cases; the older coverage count is not verification and no live run was accepted.
 
 - **How they were checked** is in the manifest, routine by routine. `verified` means: the live gate, or a trace with its deliberately
   broken twin caught on every call; 0 mismatches and nothing skipped. A routine with one skipped call stays `written` (the user's

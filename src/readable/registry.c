@@ -4446,6 +4446,7 @@ void sub_001A0160(void); void view_glue_window_view_end(void); int view_writes_w
 void sub_00108070(void); void objects_glue_source_element_count(void);
 void sub_001080D0(void); void objects_glue_source_element_at(void);
 void sub_0007D430(void); void small_glue_forward_to_child_24_has_8(void);
+void sub_00076DA0(void); void small_glue_embedded_child_address(void);
 void sub_00076DB0(void); void small_glue_sub_object_70_address(void);
 void sub_000FD1D0(void); void hash_glue_table_owner_b0_get_value(void);
 void sub_000D7040(void); void geometry_glue_sphere_touches_oriented_box(void);
@@ -7797,6 +7798,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00108070u, "source_element_count", sub_00108070, objects_glue_source_element_count, RET_INT, small_writes_none },
     { 0x001080D0u, "source_element_at", sub_001080D0, objects_glue_source_element_at, RET_INT, small_writes_none },
     { 0x0007D430u, "forward_to_child_24_has_8", sub_0007D430, small_glue_forward_to_child_24_has_8, RET_INT, small_writes_none },
+    { 0x00076DA0u, "embedded_child_address", sub_00076DA0, small_glue_embedded_child_address, RET_INT, small_writes_none },
     { 0x00076DB0u, "sub_object_70_address", sub_00076DB0, small_glue_sub_object_70_address, RET_INT, small_writes_none },
     { 0x000FD1D0u, "table_owner_b0_get_value", sub_000FD1D0, hash_glue_table_owner_b0_get_value, RET_INT, small_writes_none },
     { 0x000D7040u, "sphere_touches_oriented_box", sub_000D7040, geometry_glue_sphere_touches_oriented_box, RET_AL, small_writes_none },
