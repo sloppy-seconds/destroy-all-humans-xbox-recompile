@@ -24,6 +24,108 @@
 #include "types/simulation.h"
 
 
+/* 0x00144810: two forward dword-copy phases over an array owned by ecx.
+ * The owner fields are read again between phases, and +4 is updated before
+ * the second copy. Keep the phases separate rather than collapsing them into
+ * one memmove: the intermediate owner reads and writes are observable. */
+enum { ARRAY_SHIFT_DWORD_BYTES = 4 };
+typedef struct {
+    uint32_t base;
+    uint32_t other;
+} ArrayShiftOwner;
+typedef struct {
+    uint32_t dst;
+    uint32_t src;
+    uint32_t count;
+    int present;
+} ArrayShiftCopy;
+typedef struct {
+    uint32_t result;
+    ArrayShiftCopy first;
+    ArrayShiftCopy second;
+    uint32_t owner_value;
+} ArrayShiftPlan;
+_Static_assert(offsetof(ArrayShiftOwner, other) == 4, "ArrayShiftOwner layout");
+
+static ArrayShiftCopy array_shift_make(uint32_t dst, uint32_t end, uint32_t skip)
+{
+    ArrayShiftCopy copy = { dst, dst + skip, ((end - dst - 1u) >> 2) + 1u, 1 };
+    return copy;
+}
+
+static ArrayShiftPlan array_shift_first(uint32_t owner, uint32_t first, uint32_t second)
+{
+    const ArrayShiftOwner *o = GUEST(const ArrayShiftOwner, owner);
+    const uint32_t start = o->base + first * ARRAY_SHIFT_DWORD_BYTES;
+    const uint32_t end = o->base + second * ARRAY_SHIFT_DWORD_BYTES - ARRAY_SHIFT_DWORD_BYTES;
+    ArrayShiftPlan plan = { 0 };
+    plan.result = start;
+    if (start < end) {
+        plan.first = array_shift_make(start, end, 4u);
+        plan.result = start + plan.first.count * ARRAY_SHIFT_DWORD_BYTES;
+    }
+    return plan;
+}
+
+static void array_shift_second(uint32_t owner, ArrayShiftPlan *plan)
+{
+    const ArrayShiftOwner *o = GUEST(const ArrayShiftOwner, owner);
+    const uint32_t other = o->other;
+    const uint32_t end = o->base + (other - 2u) * ARRAY_SHIFT_DWORD_BYTES;
+    plan->owner_value = other - 2u;
+    if (plan->result < end)
+        plan->second = array_shift_make(plan->result, end, 8u);
+}
+
+static void array_shift_copy(uint32_t dst, uint32_t src, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t value = GUEST_U32(src + i * ARRAY_SHIFT_DWORD_BYTES);
+        GUEST_U32(dst + i * ARRAY_SHIFT_DWORD_BYTES) = value;
+    }
+}
+
+void memory_glue_array_shift_copy_phases(void)
+{
+    ArrayShiftPlan plan = array_shift_first(g_ecx, guest_arg(0), guest_arg(1));
+    if (plan.first.present)
+        array_shift_copy(plan.first.dst, plan.first.src, plan.first.count);
+    array_shift_second(g_ecx, &plan);
+    GUEST_U32(g_ecx + 4u) = plan.owner_value;
+    if (plan.second.present)
+        array_shift_copy(plan.second.dst, plan.second.src, plan.second.count);
+    g_eax = plan.result;
+    guest_return(8);
+}
+
+static int array_shift_add_range(GuestRange *out, int max, int n,
+                                 const ArrayShiftCopy *copy)
+{
+    const uint64_t bytes = (uint64_t)copy->count * ARRAY_SHIFT_DWORD_BYTES;
+    if (bytes > UINT32_MAX)
+        return -1;
+    return add_write_range(out, max, n, copy->dst, (uint32_t)bytes);
+}
+
+int memory_writes_array_shift_copy_phases(GuestRange *out, int max)
+{
+    ArrayShiftPlan plan = array_shift_first(g_ecx, guest_arg(0), guest_arg(1));
+    int n = 0;
+    if (plan.first.present) {
+        n = array_shift_add_range(out, max, n, &plan.first);
+        if (n < 0) return -1;
+    }
+    array_shift_second(g_ecx, &plan);
+    n = add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(ArrayShiftOwner, other),
+                        sizeof(uint32_t));
+    if (n < 0) return -1;
+    if (plan.second.present) {
+        n = array_shift_add_range(out, max, n, &plan.second);
+        if (n < 0) return -1;
+    }
+    return n;
+}
+
 /* The world's two bump arenas (types/globals.h). */
 static uint32_t arena_a_va(void) { return world_va() + (uint32_t)offsetof(World, arena_a); }
 static uint32_t arena_b_va(void) { return world_va() + (uint32_t)offsetof(World, arena_b); }
