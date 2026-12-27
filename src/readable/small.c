@@ -1397,6 +1397,23 @@ uint32_t highest_bit(uint32_t v)
 
 void small_glue_highest_bit(void) { g_eax = highest_bit(g_eax); guest_return(0); }
 
+/* Round up to a power of two, with a minimum of four. */
+static uint32_t power_of_two_at_least(uint32_t value)
+{
+    uint32_t result = 4;
+    if (value < 4) return result;
+    do {
+        result <<= 1;
+    } while (result <= value);
+    return result;
+}
+
+void small_glue_power_of_two_at_least(void)
+{
+    g_eax = power_of_two_at_least(g_ecx);
+    guest_return(0);
+}
+
 /* Find the first set bit from the least significant end. */
 static uint32_t lowest_bit_index(uint32_t value)
 {

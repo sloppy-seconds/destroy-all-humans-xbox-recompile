@@ -18,7 +18,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 
 ## Readable C
 
-**Totals: 3323 verified, 376 written, 1 claimed** (3700), updated 2026-12-27.
+**Totals: 3324 verified, 376 written, 1 claimed** (3701), updated 2026-12-27.
 
 - **Verified on 2026-12-27:** `0x0018A4F0` (`simulated_proxy_shape`) passed the formal live gate on `farm_zap_cows+extended-fire` at 700 s: shadow 232 calls, 0 mismatches, 0 skipped; break 690/690; on 1790 calls, 0 mismatches. Its extra replay corpus had 7 usable passing cases and 1 unfaithful case excluded.
 - **Verified on 2026-12-27:** `0x0018D910` (`display_rb_transforms_constant`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 3971 calls, 0 mismatches, 0 skipped; break 3971/3971; on 3971 calls, 0 mismatches. Replay passed 12/12 cases; grade R3?.
@@ -32,6 +32,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 - **Verified on 2026-12-27:** `0x0013F5C4` (`float_exponent_mask`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 9699 calls, 0 mismatches, 0 skipped; break 9676/9676; on 9396 calls, 0 mismatches. Replay passed 14/14 cases; grade R3? with no findings.
 - **Verified on 2026-12-27:** `0x0013F551` (`set_stack_float_control`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 68949 calls, 0 mismatches, 0 skipped; break 68832/68832; on 68810 calls, 0 mismatches. Replay passed 17/17 cases; grade R3? with no findings.
 - **Verified on 2026-12-27:** `0x000B6B70` (`lowest_bit_index`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 10278 calls, 0 mismatches, 0 skipped; break 10278/10278; on 10273 calls, 0 mismatches. Replay passed 14/14 cases; grade R3? with no findings.
+- **Verified on 2026-12-27:** `0x00195B90` (`power_of_two_at_least`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 3604 calls, 0 mismatches, 0 skipped; break 3604/3604; on 3604 calls, 0 mismatches. Replay passed 12/12 cases; grade R3? with no findings.
 - **Still written but not verified:** `0x000956B0` (`listener_queue_of`) builds at R3?, but no replay cases were captured on `farm_scan_cows`, `farm_from_title`, or `farm_jetpack`, including caller-aware and nested-capture attempts; live verification has not run.
 
 - **How they were checked** is in the manifest, routine by routine. `verified` means: the live gate, or a trace with its deliberately
