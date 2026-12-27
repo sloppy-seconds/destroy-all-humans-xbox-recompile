@@ -149,6 +149,76 @@ void small_glue_span_entry_kind_match(void)
     guest_return(0);
 }
 
+typedef struct { uint32_t words[2]; } SpanCopyEntry;
+typedef struct {
+    uint32_t source;
+    uint32_t destination;
+    uint32_t first;
+} SpanCopyPlan;
+
+static SpanCopyPlan span_copy_plan(uint32_t self, int32_t index)
+{
+    const SpanRecord *record = GUEST(const SpanRecord, self);
+    const uint32_t entry_size = (uint32_t)sizeof(SpanCopyEntry);
+    SpanCopyPlan plan;
+    if (index < 0) {
+        plan.destination = record->first + (uint32_t)index * entry_size;
+    } else {
+        plan.destination = record->second + (uint32_t)index * entry_size - entry_size;
+    }
+    plan.source = plan.destination + entry_size;
+    plan.first = record->first;
+    return plan;
+}
+
+static uint32_t remove_span_entry(uint32_t self, int32_t index)
+{
+    SpanCopyPlan plan = span_copy_plan(self, index);
+    const uint32_t entry_size = (uint32_t)sizeof(SpanCopyEntry);
+    uint32_t source = plan.source;
+    uint32_t destination = plan.destination;
+    uint32_t limit = plan.first;
+
+    while (source < limit) {
+        SpanCopyEntry *to = GUEST(SpanCopyEntry, destination);
+        const SpanCopyEntry *from = GUEST(const SpanCopyEntry, source);
+        to->words[0] = from->words[0];
+        to->words[1] = from->words[1];
+        limit = GUEST_U32(self);
+        source += entry_size;
+        destination += entry_size;
+    }
+    GUEST_U32(self + (uint32_t)offsetof(SpanRecord, first)) -= entry_size;
+    return source;
+}
+
+void small_glue_remove_span_entry(void)
+{
+    g_eax = remove_span_entry(g_ecx, (int32_t)g_edx);
+    guest_return(0);
+}
+
+int small_writes_remove_span_entry(GuestRange *out, int max)
+{
+    SpanCopyPlan plan = span_copy_plan(g_ecx, (int32_t)g_edx);
+    const uint32_t entry_size = (uint32_t)sizeof(SpanCopyEntry);
+    uint32_t count = 0;
+    int n = 0;
+
+    if (plan.source < plan.first) {
+        const uint32_t distance = plan.first - plan.source;
+        count = distance / entry_size + (distance % entry_size != 0);
+    }
+    if ((uint64_t)count * entry_size > READABLE_SNAP_BYTES - sizeof(uint32_t))
+        return -1;
+    if (count != 0) {
+        n = add_write_range(out, max, n, plan.destination, count * entry_size);
+        if (n < 0) return -1;
+    }
+    return add_write_range(out, max, n, g_ecx + (uint32_t)offsetof(SpanRecord, first),
+                           sizeof(uint32_t));
+}
+
 #define SPAN_TABLE_VA 0x23F300u
 #define SPAN_TABLE_DEFAULT_VA 0x23E8B8u
 
