@@ -1303,6 +1303,7 @@ void vecmath_glue_vec3_no_nan(void);
 void small_glue_const_15(void);
 void sub_0018D910(void); void small_glue_display_rb_transforms_constant(void); int small_writes_none(GuestRange *, int);
 void sub_00190AD0(void); void small_glue_record_index_from_span(void);
+void sub_00190E40(void); void small_glue_lookup_span_link(void);
 void small_glue_addr_2fc(void);
 void small_glue_field_c_is(void);
 void small_glue_ratio_d8_dc(void);
@@ -6147,6 +6148,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00165040u, "const_15", sub_00165040, small_glue_const_15, RET_INT, small_writes_none },
     { 0x0018D910u, "display_rb_transforms_constant", sub_0018D910, small_glue_display_rb_transforms_constant, RET_INT, small_writes_none },
     { 0x00190AD0u, "record_index_from_span", sub_00190AD0, small_glue_record_index_from_span, RET_INT, small_writes_none },
+    { 0x00190E40u, "lookup_span_link", sub_00190E40, small_glue_lookup_span_link, RET_INT, small_writes_none },
     { 0x00015440u, "addr_2fc", sub_00015440, small_glue_addr_2fc, RET_INT, small_writes_none },
     { 0x0010D060u, "field_c_is", sub_0010D060, small_glue_field_c_is, RET_INT, small_writes_none },
     { 0x000120E0u, "ratio_d8_dc", sub_000120E0, small_glue_ratio_d8_dc, RET_ST0, small_writes_none },

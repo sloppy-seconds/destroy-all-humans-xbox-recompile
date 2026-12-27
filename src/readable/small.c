@@ -65,6 +65,39 @@ void small_glue_record_index_from_span(void)
     guest_return(0);
 }
 
+typedef struct { uint32_t nonzero, next; } SpanLink;
+typedef struct { uint8_t unknown_0x00[4]; uint32_t value; } SpanValue;
+_Static_assert(offsetof(SpanValue, value) == 4, "SpanValue layout");
+
+static uint32_t span_link_value_at(uint32_t candidate)
+{
+    if (candidate == 0) return 0;
+    const SpanLink *link = GUEST(const SpanLink, candidate);
+    if (link->nonzero != 0) return 0;
+    return GUEST(const SpanValue, link->next)->value;
+}
+
+/* Select an entry in either span direction, then follow its link. The
+ * forward path rejects addresses at or above the span's first word. */
+static uint32_t lookup_span_link(uint32_t self, int32_t index)
+{
+    const SpanRecord *record = GUEST(const SpanRecord, self);
+    uint32_t candidate;
+    if (index < 0) {
+        candidate = record->first + (uint32_t)index * 8u;
+    } else {
+        candidate = record->second + (uint32_t)index * 8u - 8u;
+        if (candidate >= record->first) return 0;
+    }
+    return span_link_value_at(candidate);
+}
+
+void small_glue_lookup_span_link(void)
+{
+    g_eax = lookup_span_link(g_ecx, (int32_t)g_edx);
+    guest_return(0);
+}
+
 /* 0x0004F510: returns this. */
 void small_glue_self(void) { g_eax = g_ecx; guest_return(0); }
 
