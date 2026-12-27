@@ -4446,6 +4446,7 @@ void sub_001A0160(void); void view_glue_window_view_end(void); int view_writes_w
 void sub_00108070(void); void objects_glue_source_element_count(void);
 void sub_001080D0(void); void objects_glue_source_element_at(void);
 void sub_0007D430(void); void small_glue_forward_to_child_24_has_8(void);
+void sub_0019FC90(void); void small_glue_range_value_lookup(void); int small_writes_none(GuestRange *, int);
 void sub_0013F53C(void); void small_glue_x87_exp2_in_place(void); int small_writes_none(GuestRange *, int);
 void sub_0019FC50(void); void small_glue_remove_range_record(void); int small_writes_remove_range_record(GuestRange *, int);
 void sub_0019FC00(void); void small_glue_find_record_and_increment(void); int small_writes_find_record_and_increment(GuestRange *, int);
@@ -7807,6 +7808,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00108070u, "source_element_count", sub_00108070, objects_glue_source_element_count, RET_INT, small_writes_none },
     { 0x001080D0u, "source_element_at", sub_001080D0, objects_glue_source_element_at, RET_INT, small_writes_none },
     { 0x0007D430u, "forward_to_child_24_has_8", sub_0007D430, small_glue_forward_to_child_24_has_8, RET_INT, small_writes_none },
+    { 0x0019FC90u, "range_value_lookup", sub_0019FC90, small_glue_range_value_lookup, RET_INT, small_writes_none },
     { 0x0013F53Cu, "x87_exp2_in_place", sub_0013F53C, small_glue_x87_exp2_in_place, RET_ST0, small_writes_none },
     { 0x0019FC50u, "remove_range_record", sub_0019FC50, small_glue_remove_range_record, RET_INT, small_writes_remove_range_record },
     { 0x0019FC00u, "find_record_and_increment", sub_0019FC00, small_glue_find_record_and_increment, RET_INT, small_writes_find_record_and_increment },

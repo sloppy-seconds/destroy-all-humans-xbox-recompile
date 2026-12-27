@@ -843,6 +843,43 @@ int small_writes_remove_range_record(GuestRange *out, int max)
 }
 
 typedef struct {
+    uint8_t unknown_0x00[0x0C];
+    uint32_t value;
+    uint8_t unknown_0x10[8];
+    uint32_t lower_18;
+    uint32_t upper_1c;
+} ListRangeValueRecord;
+_Static_assert(offsetof(ListRangeValueRecord, value) == 0x0C, "ListRangeValueRecord layout");
+_Static_assert(offsetof(ListRangeValueRecord, lower_18) == 0x18, "ListRangeValueRecord layout");
+_Static_assert(offsetof(ListRangeValueRecord, upper_1c) == 0x1C, "ListRangeValueRecord layout");
+
+static uint32_t range_value_lookup(uint32_t self, uint32_t argument)
+{
+    uint32_t link = GUEST_U32(self + LIST_LINK_SLOT_OFFSET);
+    const uint32_t sentinel = self + LIST_LINK_SLOT_OFFSET;
+    if (link == sentinel)
+        return 0;
+
+    for (;;) {
+        const ListLink *link_record = GUEST(const ListLink, link);
+        const ListRangeValueRecord *record = GUEST(const ListRangeValueRecord, link_record->record);
+        if (argument < record->lower_18 || argument >= record->upper_1c) {
+            link = link_record->next_link;
+            if (link != sentinel)
+                continue;
+            return 0;
+        }
+        return record->value;
+    }
+}
+
+void small_glue_range_value_lookup(void)
+{
+    g_eax = range_value_lookup(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+typedef struct {
     uint32_t head;
     uint32_t unknown_0x04;
     uint32_t initial_index;
