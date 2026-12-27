@@ -13275,6 +13275,34 @@ _Static_assert(offsetof(EventQueue, queues) == 0x24, "EventQueue layout");
 static uint32_t event_listeners(uint32_t queue_va) { return queue_va + (uint32_t)offsetof(EventQueue, listeners); }
 static uint32_t event_queue_table(uint32_t queue_va) { return queue_va + (uint32_t)offsetof(EventQueue, queues); }
 
+/* 0x000956B0: find a listener in the queue table and return its queue, or 0. */
+static uint32_t listener_queue_of(const ListenerQueueTable *table, uint32_t listener_place)
+{
+    const uint32_t listener = GUEST_U32(listener_place);
+    const uint32_t mask = (uint32_t)table->mask;
+    uint32_t slot = (listener >> 4) & mask;
+    if (table->mask < 0)
+        return 0;
+    const uint32_t *states = GUEST(const uint32_t, table->states);
+    const ListenerQueueEntry *entries = GUEST(const ListenerQueueEntry, table->entries);
+    for (int32_t probes = 0; probes <= table->mask; probes++) {
+        if (states[slot] == TABLE_PLACE_IN_USE && entries[slot].listener == listener)
+            return entries[slot].queue;
+        slot = (slot + 1) & mask;
+    }
+    return 0;
+}
+
+/* thiscall (table, listener-place), ret 4; four saved registers; no writes. */
+void memory_glue_listener_queue_of(void)
+{
+    const uint32_t entry = g_esp;
+    g_esp = entry - 16u;
+    g_eax = listener_queue_of(GUEST(const ListenerQueueTable, g_ecx), entry + 4u);
+    g_esp = entry;
+    guest_return(4);
+}
+
 static void owned_events_erase_all(uint32_t events_va, uint32_t erase_va)
 {
     const OwnedBlockArray *events = GUEST(const OwnedBlockArray, events_va);

@@ -1951,6 +1951,7 @@ void sub_000F2990(void); void memory_glue_block_pair_free(void); int memory_writ
 void sub_00095C60(void); void memory_glue_owned_blocks_erase(void); int memory_writes_owned_blocks_erase(GuestRange *, int);
 void sub_00097730(void); void memory_glue_strike_pairs_step(void); int memory_writes_decline(GuestRange *, int);
 void sub_00096700(void); void memory_glue_event_listener_remove(void); int memory_writes_decline(GuestRange *, int);
+void sub_000956B0(void); void memory_glue_listener_queue_of(void);
 void sub_00096570(void); void memory_glue_listener_queues_delete(void); int memory_writes_decline(GuestRange *, int);
 void sub_00096330(void); void memory_glue_event_queue_set_closed(void); int memory_writes_decline(GuestRange *, int);
 void sub_000962D0(void); void memory_glue_event_queue_for_listeners(void); int memory_writes_decline(GuestRange *, int);
@@ -8271,6 +8272,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00095C60u, "owned_blocks_erase", sub_00095C60, memory_glue_owned_blocks_erase, RET_VOID, memory_writes_owned_blocks_erase },
     { 0x00097730u, "strike_pairs_step", sub_00097730, memory_glue_strike_pairs_step, RET_VOID, memory_writes_decline },
     { 0x00096700u, "event_listener_remove", sub_00096700, memory_glue_event_listener_remove, RET_VOID, memory_writes_decline },
+    { 0x000956B0u, "listener_queue_of", sub_000956B0, memory_glue_listener_queue_of, RET_INT, hash_writes_none },
     { 0x00096570u, "listener_queues_delete", sub_00096570, memory_glue_listener_queues_delete, RET_VOID, memory_writes_decline },
     { 0x00096330u, "event_queue_set_closed", sub_00096330, memory_glue_event_queue_set_closed, RET_VOID, memory_writes_decline },
     { 0x000962D0u, "event_queue_for_listeners", sub_000962D0, memory_glue_event_queue_for_listeners, RET_VOID, memory_writes_decline },
