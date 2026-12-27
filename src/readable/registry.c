@@ -549,6 +549,7 @@ void sub_00113FF0(void); void objects_glue_music_mode_set(void);
 void sub_00114160(void); void objects_glue_music_override(void);
 void sub_00013F60(void);
 void sub_000D41B0(void);
+void sub_000FA050(void); void vecmath_glue_positive_angle_remainder(void); int vecmath_writes_positive_angle_remainder(GuestRange *, int);
 void sub_000D4200(void); void vecmath_glue_pow(void);
 void sub_00168600(void); void vecmath_glue_lanes_above_threshold(void); int vecmath_writes_arg2_word(GuestRange *, int);
 void sub_00168640(void); void vecmath_glue_vec4_inverse_sqrt_lanes(void);
@@ -5764,6 +5765,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00055CF0u, "message_55cf0", sub_00055CF0, objects_glue_message_55cf0, RET_INT, objects_writes_message_55cf0 },
     { 0x00013F60u, "angle_difference", sub_00013F60, vecmath_glue_angle_difference, RET_ST0, vecmath_writes_none },
     { 0x000D41B0u, "float_fmod", sub_000D41B0, vecmath_glue_fmod, RET_ST0, vecmath_writes_none },
+    { 0x000FA050u, "positive_angle_remainder", sub_000FA050, vecmath_glue_positive_angle_remainder, RET_VOID, vecmath_writes_positive_angle_remainder },
     { 0x000D4200u, "float_pow", sub_000D4200, vecmath_glue_pow, RET_ST0, vecmath_writes_none },
     { 0x00168600u, "lanes_above_threshold", sub_00168600, vecmath_glue_lanes_above_threshold, RET_INT, vecmath_writes_arg2_word },
     { 0x00168640u, "vec4_inverse_sqrt_lanes", sub_00168640, vecmath_glue_vec4_inverse_sqrt_lanes, RET_INT, vecmath_writes_arg0_vec4 },

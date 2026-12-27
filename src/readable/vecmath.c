@@ -3629,6 +3629,50 @@ int vecmath_writes_heading_store(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx + (uint32_t)offsetof(HeadingFollower, heading), sizeof(float));
 }
 
+#ifndef RECOMP_XMM_DEFINED
+#define RECOMP_XMM_DEFINED
+typedef union RecompXmm { float f[4]; double d[2]; uint32_t u[4]; int32_t i[4]; uint64_t q[2]; } RecompXmm;
+#endif
+extern __thread RecompXmm g_xmm0;
+
+/* 0x000FA050: keep an angle in [0, 2 pi). The fmod result is stored in the
+ * angle's argument slot; the x87 comparison uses the unrounded remainder,
+ * while the returned value is the stored float plus 2 pi when it is negative.
+ * The comparison's unordered case takes the no-add path, as in the original. */
+static float positive_angle_remainder(uint32_t angle_bits, uint32_t ecx, float *argument)
+{
+    const uint32_t args[2] = { angle_bits, TWO_PI_BITS };
+    const double zero = *GUEST(const float, GAME_FLOAT_0_VA);
+    guest_thiscall(FLOAT_FMOD_VA, ecx, 2, args);
+    const double remainder = guest_pop_st0();
+    *argument = (float)remainder;
+
+    /* Keep the same two x87 pops around the comparison as fcompi/fstp. */
+    guest_push_st0(remainder);
+    guest_push_st0(zero);
+    const uint16_t cc = x87_compare(zero, remainder);
+    guest_pop_st0();
+    guest_pop_st0();
+
+    float result = *argument;
+    if (!(cc & (X87_C0 | X87_C3)))
+        result += *GUEST(const float, TWO_PI_VA);
+    return result;
+}
+
+void vecmath_glue_positive_angle_remainder(void)
+{
+    const uint32_t entry = g_esp, ecx = g_ecx, angle = guest_arg(0);
+    const float result = positive_angle_remainder(angle, ecx, GUEST(float, entry + 4u));
+    g_xmm0 = (RecompXmm){ .f = { result } };
+    guest_return(4);
+}
+
+int vecmath_writes_positive_angle_remainder(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u, sizeof(float));
+}
+
 /* 0x00139AF0: the C runtime's float to integer: towards zero, whatever rounding the FPU is
  * set to, 64 bits wide. It stores the value rounded the FPU's way, then steps back by one
  * when that went away from zero, which the sign of the remainder tells (a float, kept). What
