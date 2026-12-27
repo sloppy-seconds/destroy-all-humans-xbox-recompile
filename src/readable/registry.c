@@ -169,6 +169,7 @@ void sub_001AE6E0(void); void small_glue_clear_boot_block(void); int small_write
 void sub_001AE5B0(void); void small_glue_init_cos_84(void); int small_writes_init_cos_84(GuestRange *, int);
 void sub_001AE630(void); void small_glue_init_table(void); int small_writes_init_table(GuestRange *, int);
 void sub_000DDCE0(void); void small_glue_bitmap_clear_fwd(void); int small_writes_bitmap_clear_fwd(GuestRange *, int);
+void sub_0019F2B0(void); void small_glue_bitmap_clear_span(void); int small_writes_bitmap_clear_span(GuestRange *, int);
 void sub_000BB5E0(void); void small_glue_set_class_231630(void);
 void sub_000BB690(void); void small_glue_get_field_38(void);
 void sub_000D3230(void); void small_glue_get_static_24bae8(void);
@@ -5966,6 +5967,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x001AE5B0u, "init_cos_84", sub_001AE5B0, small_glue_init_cos_84, RET_VOID, small_writes_init_cos_84 },
     { 0x001AE630u, "init_table", sub_001AE630, small_glue_init_table, RET_INT, small_writes_init_table },
     { 0x000DDCE0u, "bitmap_clear_fwd", sub_000DDCE0, small_glue_bitmap_clear_fwd, RET_INT, small_writes_bitmap_clear_fwd },
+    { 0x0019F2B0u, "bitmap_clear_span", sub_0019F2B0, small_glue_bitmap_clear_span, RET_INT, small_writes_bitmap_clear_span },
     { 0x000BB5E0u, "set_class_231630", sub_000BB5E0, small_glue_set_class_231630, RET_VOID, small_writes_class_word },
     { 0x000BB690u, "get_field_38", sub_000BB690, small_glue_get_field_38, RET_INT, small_writes_none },
     { 0x000D3230u, "get_static_24bae8", sub_000D3230, small_glue_get_static_24bae8, RET_INT, small_writes_none },

@@ -6229,6 +6229,87 @@ int small_writes_init_table(GuestRange *out, int max)
     return add_write_range(out, max, 0, TABLE_VA_1AE630, 0x40u);
 }
 
+/* The bitmap range used by the clearing operation. The array pointer is a
+ * guest address; the other fields describe the range and its shift. */
+enum { BITMAP_CLEAR_BIT_MASK = 31u, BITMAP_CLEAR_WORD_BITS = 5u };
+typedef struct {
+    uint8_t unknown_0x00[8];
+    uint32_t range_base;
+    uint32_t shift;
+    uint32_t end_mask;
+    uint32_t words_va;
+} BitmapClearState;
+_Static_assert(offsetof(BitmapClearState, range_base) == 8, "BitmapClearState");
+_Static_assert(offsetof(BitmapClearState, shift) == 0xC, "BitmapClearState");
+_Static_assert(offsetof(BitmapClearState, end_mask) == 0x10, "BitmapClearState");
+_Static_assert(offsetof(BitmapClearState, words_va) == 0x14, "BitmapClearState");
+_Static_assert(sizeof(BitmapClearState) == 0x18, "BitmapClearState size");
+
+typedef struct { uint32_t bit; int32_t count; } BitmapClearRange;
+
+static BitmapClearRange bitmap_clear_range(const BitmapClearState *state,
+                                           uint32_t first, uint32_t second)
+{
+    const uint32_t shift = state->shift & BITMAP_CLEAR_BIT_MASK;
+    BitmapClearRange range;
+    range.bit = (uint32_t)((int32_t)(first - state->range_base) >> shift);
+    range.count = (int32_t)((second + state->end_mask) & ~state->end_mask) >> shift;
+    return range;
+}
+
+static uint32_t bitmap_clear_word(uint32_t words_va, uint32_t bit)
+{
+    const uint32_t bias = (int32_t)bit < 0 ? BITMAP_CLEAR_BIT_MASK : 0u;
+    const int32_t word = (int32_t)(bit + bias) >> BITMAP_CLEAR_WORD_BITS;
+    return words_va + (uint32_t)word * (uint32_t)sizeof(uint32_t);
+}
+
+/* Clear each selected bit in the bitmap word array. Negative bit indices use
+ * the original's signed adjustment; the last touched word is the result. */
+static uint32_t bitmap_clear_span(BitmapClearState *state, uint32_t first, uint32_t second)
+{
+    BitmapClearRange range = bitmap_clear_range(state, first, second);
+    if (range.count <= 0)
+        return (uint32_t)range.count;
+
+    uint32_t last_word = 0;
+    do {
+        const uint32_t word = bitmap_clear_word(state->words_va, range.bit);
+        uint32_t *cell = GUEST(uint32_t, word);
+        *cell &= ~(1u << (range.bit & BITMAP_CLEAR_BIT_MASK));
+        last_word = word;
+        range.bit++;
+    } while (--range.count != 0);
+    return last_word;
+}
+
+void small_glue_bitmap_clear_span(void)
+{
+    const uint32_t state = g_ecx;
+    const uint32_t first = guest_arg(0);
+    const uint32_t second = guest_arg(1);
+    g_eax = bitmap_clear_span(GUEST(BitmapClearState, state), first, second);
+    guest_return(8); /* cdecl, two stack arguments; return the word or count */
+}
+
+int small_writes_bitmap_clear_span(GuestRange *out, int max)
+{
+    BitmapClearState *state = GUEST(BitmapClearState, g_ecx);
+    const BitmapClearRange range = bitmap_clear_range(state, guest_arg(0), guest_arg(1));
+    if (range.count <= 0)
+        return 0;
+
+    const uint32_t first_bit = range.bit;
+    const uint32_t last_bit = first_bit + (uint32_t)(range.count - 1);
+    const uint32_t first_word = bitmap_clear_word(state->words_va, first_bit);
+    const uint32_t last_word = bitmap_clear_word(state->words_va, last_bit);
+    const uint32_t bytes = last_word - first_word + (uint32_t)sizeof(uint32_t);
+    if (last_bit < first_bit || last_word < first_word ||
+        bytes < (uint32_t)sizeof(uint32_t) || bytes > READABLE_SNAP_BYTES)
+        return -1;
+    return add_write_range(out, max, 0, first_word, bytes);
+}
+
 /* 0x000DDCE0: forward to the bitmap-clearing routine 0x19F2B0 with the
  * slot pointer advanced by four and the object's two range fields as
  * arguments. cdecl, 1 stack arg (object); ret 4; eax = callee result. */
