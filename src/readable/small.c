@@ -220,6 +220,63 @@ int small_writes_remove_span_entry(GuestRange *out, int max)
 }
 
 typedef struct {
+    uint32_t unknown_0x00;
+    uint32_t weight_04;
+    uint32_t unknown_0x08;
+    uint32_t weight_0c;
+    uint32_t unknown_0x10;
+    uint32_t weight_14;
+    uint32_t unknown_0x18;
+    uint32_t stored_argument;
+    uint8_t unknown_0x20[0x10];
+    uint32_t base_30;
+    uint32_t scale_34;
+} WeightedAccumulator;
+typedef struct {
+    uint8_t unknown_0x00[0x68];
+    uint32_t result;
+} AccumulatorOutput;
+_Static_assert(offsetof(WeightedAccumulator, stored_argument) == 0x1C, "WeightedAccumulator layout");
+_Static_assert(offsetof(WeightedAccumulator, base_30) == 0x30, "WeightedAccumulator layout");
+_Static_assert(offsetof(WeightedAccumulator, scale_34) == 0x34, "WeightedAccumulator layout");
+_Static_assert(offsetof(AccumulatorOutput, result) == 0x68, "AccumulatorOutput layout");
+
+static uint32_t accumulate_weighted_value(uint32_t state, uint32_t output)
+{
+    WeightedAccumulator *record = GUEST(WeightedAccumulator, state);
+    AccumulatorOutput *result = GUEST(AccumulatorOutput, output);
+    uint32_t sum = record->scale_34;
+    const uint32_t argument = guest_arg(0);
+    sum = sum + sum * 2u;
+    sum += record->base_30;
+    sum += record->weight_14;
+    sum += record->weight_0c;
+    sum += record->weight_04;
+    sum += argument;
+    record->stored_argument = argument;
+    const uint32_t result_value = result->result + sum * 4u + 0x44u;
+    result->result = result_value;
+    return result_value;
+}
+
+void small_glue_accumulate_weighted_value(void)
+{
+    g_eax = accumulate_weighted_value(g_edx, g_ecx);
+    guest_return(4);
+}
+
+int small_writes_accumulate_weighted_value(GuestRange *out, int max)
+{
+    int n = add_write_range(out, max, 0,
+                            g_edx + (uint32_t)offsetof(WeightedAccumulator, stored_argument),
+                            sizeof(uint32_t));
+    if (n < 0) return -1;
+    return add_write_range(out, max, n,
+                           g_ecx + (uint32_t)offsetof(AccumulatorOutput, result),
+                           sizeof(uint32_t));
+}
+
+typedef struct {
     uint8_t unknown_0x00[0x50];
     uint32_t elements;
     uint32_t unknown_0x54;
