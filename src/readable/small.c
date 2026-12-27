@@ -620,6 +620,48 @@ void small_glue_float_to_i32(void)
     guest_return(4);
 }
 
+typedef struct {
+    uint32_t head;
+    uint32_t unknown_0x04;
+    uint32_t initial_index;
+} LinkedLookupTable;
+typedef struct {
+    uint32_t kind;
+    float value;
+    uint8_t unknown_0x08[8];
+    uint32_t next;
+} LinkedLookupEntry;
+_Static_assert(offsetof(LinkedLookupEntry, value) == 4, "LinkedLookupEntry layout");
+_Static_assert(offsetof(LinkedLookupEntry, next) == 0x10, "LinkedLookupEntry layout");
+_Static_assert(sizeof(LinkedLookupEntry) == 20, "LinkedLookupEntry stride");
+
+static uint32_t linked_float_lookup(uint32_t self, uint32_t argument_bits)
+{
+    const LinkedLookupTable *table = GUEST(const LinkedLookupTable, self);
+    const uint32_t initial_index = table->initial_index;
+    const uint32_t head = table->head;
+    const uint32_t selector = small_cvtt_f32(argument_bits);
+    uint32_t index = (initial_index - 1u) & selector;
+    uint32_t node = head + (index + index * 4u) * 4u;
+    float argument;
+    memcpy(&argument, &argument_bits, sizeof argument);
+
+    for (;;) {
+        const LinkedLookupEntry *entry = GUEST(const LinkedLookupEntry, node);
+        if (entry->kind == 2u && entry->value == argument)
+            return node + 8u;
+        node = entry->next;
+        if (node == 0)
+            return 0x23F2F8u;
+    }
+}
+
+void small_glue_linked_float_lookup(void)
+{
+    g_eax = linked_float_lookup(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
 /* 0x001DD430: map a resource's type and auxiliary flags to its status.
  * The type is the masked value at the start of the resource; the auxiliary
  * dword is used only for the two more specific type cases. Writes nothing. */
