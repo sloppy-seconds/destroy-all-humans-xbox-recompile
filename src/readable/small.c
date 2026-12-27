@@ -65,6 +65,29 @@ void small_glue_record_index_from_span(void)
     guest_return(0);
 }
 
+/* A separate compact span layout: the second word is eight bytes after
+ * the first, and the subtraction order is second - first. */
+typedef struct {
+    uint32_t first;
+    uint8_t unknown_0x04[4];
+    uint32_t second;
+} ShortSpanRecord;
+_Static_assert(offsetof(ShortSpanRecord, second) == 8, "ShortSpanRecord layout");
+_Static_assert(sizeof(ShortSpanRecord) == 12, "ShortSpanRecord size");
+
+static int32_t short_span_index(uint32_t self)
+{
+    const ShortSpanRecord *record = GUEST(const ShortSpanRecord, self);
+    int32_t difference = (int32_t)(record->second - record->first);
+    return difference >> 3;
+}
+
+void small_glue_short_span_index(void)
+{
+    g_eax = (uint32_t)short_span_index(g_ecx);
+    guest_return(0);
+}
+
 typedef struct { uint32_t nonzero, next; } SpanLink;
 typedef struct { uint8_t unknown_0x00[4]; uint32_t value; } SpanValue;
 _Static_assert(offsetof(SpanValue, value) == 4, "SpanValue layout");

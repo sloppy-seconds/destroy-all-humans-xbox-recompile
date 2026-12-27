@@ -1302,6 +1302,7 @@ void objects_glue_clock_seconds(void);
 void vecmath_glue_vec3_no_nan(void);
 void small_glue_const_15(void);
 void sub_0018D910(void); void small_glue_display_rb_transforms_constant(void); int small_writes_none(GuestRange *, int);
+void sub_00190AC0(void); void small_glue_short_span_index(void); int small_writes_none(GuestRange *, int);
 void sub_00190AD0(void); void small_glue_record_index_from_span(void);
 void sub_00190E40(void); void small_glue_lookup_span_link(void);
 void sub_00195BB0(void); void small_glue_compare_record_kind(void);
@@ -6171,6 +6172,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000B8B00u, "vec3_no_nan", sub_000B8B00, vecmath_glue_vec3_no_nan, RET_INT, vecmath_writes_arg0_byte },
     { 0x00165040u, "const_15", sub_00165040, small_glue_const_15, RET_INT, small_writes_none },
     { 0x0018D910u, "display_rb_transforms_constant", sub_0018D910, small_glue_display_rb_transforms_constant, RET_INT, small_writes_none },
+    { 0x00190AC0u, "short_span_index", sub_00190AC0, small_glue_short_span_index, RET_INT, small_writes_none },
     { 0x00190AD0u, "record_index_from_span", sub_00190AD0, small_glue_record_index_from_span, RET_INT, small_writes_none },
     { 0x00190E40u, "lookup_span_link", sub_00190E40, small_glue_lookup_span_link, RET_INT, small_writes_none },
     { 0x00195BB0u, "compare_record_kind", sub_00195BB0, small_glue_compare_record_kind, RET_INT, small_writes_none },
