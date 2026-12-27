@@ -1193,6 +1193,7 @@ void widgets_glue_script_controllers_register(void)
 /* What a module of widgets keeps: the widget it shows now, and a flag. */
 typedef struct { uint32_t current; uint8_t flag; } ModuleState;
 #define GUI_MODULE_PLACE_VA    0x00258470u   /* -> ModuleState */
+#define FRONT_END_PART_AT_PATH_VA 0x000FBD90u
 #define MENU_MODULE_PLACE_VA   0x00258548u
 #define CURVES_REGISTER_VA     0x000FD050u   /* (): the curves of the tweens, by name */
 #define SCREEN_LISTS_MAKE_VA   0x000F8D40u   /* (): the widgets' list by name; the size of a pixel */
@@ -1209,6 +1210,62 @@ typedef struct { uint32_t current; uint8_t flag; } ModuleState;
 enum { WIDGET_DELETE_SLOT = 2 };             /* vtable +0x08: (1) */
 
 static void call_plain(uint32_t va, uint32_t ecx) { guest_thiscall(va, ecx, 0, NULL); }
+
+extern __thread uint32_t g_fs_base;
+
+/* The CRT's strtok state is reached through the thread's TLS slot (0x0013F049).
+ * The normal slot is used when the TLS state flag is nonzero; otherwise the
+ * runtime uses its static slot.  The state is allocated if its slot is zero,
+ * so that path has no write range known before the call. */
+#define GUI_CRT_TLS_INDEX_VA          0x00270948u
+#define GUI_CRT_TLS_FALLBACK_SLOT_VA  0x00287D24u
+#define GUI_CRT_TLS_BASE_OFF          0x04u
+#define GUI_CRT_TLS_STATE_OFF         0x28u
+#define GUI_CRT_TLS_ENTRY_OFF         0x0Cu
+#define GUI_CRT_STRTOK_NEXT_OFF       0x18u
+
+static uint32_t gui_part_at_path_part(uint32_t part)
+{
+    if (!part) {
+        const ModuleState *module = GUEST(const ModuleState, GUEST_U32(GUI_MODULE_PLACE_VA));
+        part = module->current;
+    }
+    return part;
+}
+
+/* Find a front-end part by path, using the module's current widget when no part is supplied. */
+static uint32_t gui_part_at_path(uint32_t part, uint32_t path)
+{
+    part = gui_part_at_path_part(part);
+    if (!part)
+        return 0;
+    return guest_thiscall(FRONT_END_PART_AT_PATH_VA, part, 1, &path);
+}
+
+void widgets_glue_gui_part_at_path(void)
+{
+    const uint32_t part = g_edx, path = g_ecx;
+    g_eax = gui_part_at_path(part, path);
+    guest_return(0);
+}
+
+int widgets_writes_gui_part_at_path(GuestRange *out, int max)
+{
+    if (!gui_part_at_path_part(g_edx))
+        return 0;
+
+    const uint32_t tls = GUEST_U32(g_fs_base + GUI_CRT_TLS_STATE_OFF);
+    uint32_t slot = GUI_CRT_TLS_FALLBACK_SLOT_VA;
+    if (GUEST_U32(tls + GUI_CRT_TLS_STATE_OFF)) {
+        const uint32_t index = GUEST_U32(GUI_CRT_TLS_INDEX_VA);
+        const uint32_t base = GUEST_U32(g_fs_base + GUI_CRT_TLS_BASE_OFF);
+        slot = GUEST_U32(base + index * 4u) + GUI_CRT_TLS_ENTRY_OFF;
+    }
+    const uint32_t state = GUEST_U32(slot);
+    if (!state)
+        return -1; /* the CRT would allocate its state and heap metadata */
+    return add_write_range(out, max, 0, state + GUI_CRT_STRTOK_NEXT_OFF, sizeof(uint32_t));
+}
 
 /* 0x000FEDC0: start the GUI's module. */
 static void gui_module_start(void)

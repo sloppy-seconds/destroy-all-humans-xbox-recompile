@@ -2891,6 +2891,7 @@ void sub_000F86E0(void); void classes_glue_class_2350a4_destroy(void); int class
 void sub_000F8970(void); void widgets_glue_scripted_delete(void); int widgets_writes_decline(GuestRange *, int);
 void sub_000FEDC0(void); void widgets_glue_gui_module_start(void);
 void sub_000FEE00(void); void widgets_glue_gui_module_end(void);
+void sub_000FE710(void); void widgets_glue_gui_part_at_path(void); int widgets_writes_gui_part_at_path(GuestRange *, int);
 void sub_000FFD70(void); void widgets_glue_menu_module_start(void);
 void sub_00100C70(void); void widgets_glue_script_controllers_register(void);
 void sub_00101970(void); void widgets_glue_typeface_by_name(void);
@@ -6621,6 +6622,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000F8970u, "scripted_delete", sub_000F8970, widgets_glue_scripted_delete, RET_INT, widgets_writes_decline },
     { 0x000FEDC0u, "gui_module_start", sub_000FEDC0, widgets_glue_gui_module_start, RET_VOID, widgets_writes_decline },
     { 0x000FEE00u, "gui_module_end", sub_000FEE00, widgets_glue_gui_module_end, RET_VOID, widgets_writes_decline },
+    { 0x000FE710u, "gui_part_at_path", sub_000FE710, widgets_glue_gui_part_at_path, RET_INT, widgets_writes_gui_part_at_path },
     { 0x000FFD70u, "menu_module_start", sub_000FFD70, widgets_glue_menu_module_start, RET_VOID, widgets_writes_decline },
     { 0x00100C70u, "script_controllers_register", sub_00100C70, widgets_glue_script_controllers_register, RET_VOID, widgets_writes_decline },
     { 0x00101970u, "typeface_by_name", sub_00101970, widgets_glue_typeface_by_name, RET_INT, widgets_writes_decline },
