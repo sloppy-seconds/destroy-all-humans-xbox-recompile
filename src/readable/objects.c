@@ -14095,6 +14095,28 @@ void objects_glue_behaviour_abilities_update(void)
     guest_return(0);
 }
 
+/* A script value is a type word followed by its value. Type 8 is the
+ * inline-value case; every other type produces the all-ones result. */
+typedef struct {
+    uint32_t type;
+    uint32_t value;
+} ScriptValue;
+_Static_assert(sizeof(ScriptValue) == 2 * sizeof(uint32_t), "ScriptValue size");
+_Static_assert(offsetof(ScriptValue, value) == sizeof(uint32_t), "ScriptValue layout");
+
+enum { SCRIPT_VALUE_INLINE_TYPE = 8 };
+
+static uint32_t script_value_read(const ScriptValue *value)
+{
+    return value->type == SCRIPT_VALUE_INLINE_TYPE ? value->value : UINT32_MAX;
+}
+
+void objects_glue_script_value_read(void)
+{
+    g_eax = script_value_read(GUEST(const ScriptValue, g_ecx));
+    guest_return(0);
+}
+
 /* 0x0001B300: something happened to a character (the name of it is the argument): do what the description of his
  * behaviour has for it, or for "Default" when it has nothing for that. First the ability on offer is forgotten.
  * With an entry the character's interests are offered the description's two lists, one with the value -1 and one

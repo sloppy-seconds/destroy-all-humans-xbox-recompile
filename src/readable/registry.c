@@ -1180,6 +1180,7 @@ void sub_000266F0(void); void objects_glue_behaviour_end_and_resume(void);
 void sub_00058ED0(void); void objects_glue_side_model_bring_out(void);
 void sub_0005AAC0(void); void objects_glue_watching_table_message(void);
 void sub_0001B300(void); void objects_glue_behaviour_event(void);
+void sub_000417C0(void); void objects_glue_script_value_read(void);
 void sub_0006C870(void); void memory_glue_object_holder_ring_clear(void);
 void sub_00035170(void); void objects_glue_carried_step(void);
 void sub_00067040(void); void objects_glue_nearest_keep(void);
@@ -5726,6 +5727,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0001BFE0u, "timed_behaviour_step", sub_0001BFE0, objects_glue_timed_behaviour_step, RET_VOID, objects_writes_timed_behaviour_step },
     { 0x0001AF90u, "behaviour_abilities_update", sub_0001AF90, objects_glue_behaviour_abilities_update, RET_VOID, objects_writes_decline },
     { 0x0001B300u, "behaviour_event", sub_0001B300, objects_glue_behaviour_event, RET_VOID, objects_writes_decline },
+    { 0x000417C0u, "script_value_read", sub_000417C0, objects_glue_script_value_read, RET_INT, objects_writes_none },
     { 0x0001B0E0u, "behaviour_take_switches", sub_0001B0E0, objects_glue_behaviour_take_switches, RET_VOID, objects_writes_behaviour_take_switches },
     { 0x0001C030u, "wander_parts_hear", sub_0001C030, objects_glue_wander_parts_hear, RET_AL, objects_writes_decline },
     { 0x0001F330u, "state_keeper_first_states", sub_0001F330, objects_glue_state_keeper_first_states, RET_VOID, objects_writes_state_keeper_first_states },
