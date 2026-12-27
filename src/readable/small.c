@@ -98,6 +98,34 @@ void small_glue_lookup_span_link(void)
     guest_return(0);
 }
 
+typedef struct { uint32_t kind, value; } ComparisonRecord;
+
+static uint32_t compare_record_kind(uint32_t self, uint32_t other)
+{
+    const ComparisonRecord *left = GUEST(const ComparisonRecord, self);
+    const ComparisonRecord *right = GUEST(const ComparisonRecord, other);
+    if (left->kind != right->kind) return 0;
+    if (left->kind > 5) return 1;
+    switch (left->kind) {
+    case 1:
+        return 1;
+    case 2: {
+        float a, b;
+        memcpy(&a, &left->value, sizeof a);
+        memcpy(&b, &right->value, sizeof b);
+        return a == b;
+    }
+    default:
+        return left->value == right->value;
+    }
+}
+
+void small_glue_compare_record_kind(void)
+{
+    g_eax = compare_record_kind(g_ecx, g_edx);
+    guest_return(0);
+}
+
 /* 0x0004F510: returns this. */
 void small_glue_self(void) { g_eax = g_ecx; guest_return(0); }
 
