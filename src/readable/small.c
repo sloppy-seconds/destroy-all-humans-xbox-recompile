@@ -842,6 +842,19 @@ int small_writes_remove_range_record(GuestRange *out, int max)
                            sizeof(uint32_t));
 }
 
+static uint32_t signed_index_bias(uint32_t index)
+{
+    const uint32_t bias = (int32_t)index > 9 ? 0x37u : 0x30u;
+    return index + bias;
+}
+
+void small_glue_signed_index_bias(void)
+{
+    g_eax = signed_index_bias(guest_arg(0));
+    g_eflags = (g_eflags & ~0x40u) | (g_eax == 0 ? 0x40u : 0u);
+    guest_return(4);
+}
+
 static double x87_fprem_reduce(double value, double divisor)
 {
     for (;;) {
