@@ -23,6 +23,7 @@ extern __thread uint32_t g_ebx, g_esi, g_edi, g_ebp, g_seh_ebp;
 extern __thread uint32_t g_eflags;
 extern __thread double g_fp_stack[8];
 extern __thread int g_fp_top;
+extern __thread uint16_t g_fp_cc;
 extern __thread uint16_t g_fp_control_word;
 extern ptrdiff_t g_xbox_mem_offset;
 
@@ -84,6 +85,9 @@ static inline double x87_div(double a, double b) { return x87_round(a / b); }
 double x87_frndint(double value);
 double x87_expm1(double value);
 double x87_fscale(double value, double scale);
+double x87_fprem(double a, double b, int nearest);
+int x87_fprem_pending(void);
+uint16_t x87_fpu_condition_codes(void);
 
 /* Return a floating-point value the x87 way: pushed onto the FPU stack (ST0). */
 static inline void guest_return_st0(double v)

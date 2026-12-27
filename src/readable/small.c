@@ -842,6 +842,40 @@ int small_writes_remove_range_record(GuestRange *out, int max)
                            sizeof(uint32_t));
 }
 
+static double x87_fprem_reduce(double value, double divisor)
+{
+    for (;;) {
+        value = x87_fprem(value, divisor, 0);
+        if (!x87_fprem_pending())
+            return value;
+    }
+}
+
+void small_glue_x87_fprem_reduce(void)
+{
+    const int top = g_fp_top & 7;
+    const double dividend = g_fp_stack[(top + 1) & 7];
+    const double divisor = g_fp_stack[top];
+    const double result = x87_fprem_reduce(dividend, divisor);
+
+    const uint32_t status = (g_eax & 0xFFFF0000u) |
+                            ((uint32_t)(g_fp_top & 7u) << 11) |
+                            x87_fpu_condition_codes();
+    g_eax = status;
+    const uint32_t flags = (status >> 8) & 0xD5u;
+    g_eflags = (g_eflags & ~0x8C5u) |
+               ((flags & 1u) ? 0x1u : 0u) |
+               ((flags & 4u) ? 0x4u : 0u) |
+               ((flags & 0x40u) ? 0x40u : 0u) |
+               (((flags >> 7) & 1u) ? 0x80u : 0u) |
+               (((flags >> 11) & 1u) ? 0x800u : 0u);
+
+    /* fstp st(1); pop: the remainder becomes the new ST0. */
+    g_fp_top = (g_fp_top + 1u) & 7u;
+    g_fp_stack[g_fp_top & 7] = result;
+    guest_return(0);
+}
+
 typedef struct {
     uint8_t unknown_0x00[0x0C];
     uint32_t value;

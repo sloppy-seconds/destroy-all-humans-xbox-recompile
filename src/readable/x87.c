@@ -47,6 +47,21 @@ double x87_fscale(double value, double scale)
     return recomp_fscale(value, scale);
 }
 
+double x87_fprem(double a, double b, int nearest)
+{
+    return recomp_fprem(a, b, nearest);
+}
+
+int x87_fprem_pending(void)
+{
+    return (g_fp_cc & 0x0400u) != 0;
+}
+
+uint16_t x87_fpu_condition_codes(void)
+{
+    return g_fp_cc;
+}
+
 /* SSE rsqrtss, the toolkit's model (the host instruction's approximation). */
 float sse_rsqrtss(float x)
 {
