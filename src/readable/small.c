@@ -622,6 +622,13 @@ void small_glue_indirect_get(void)
     guest_return(0);
 }
 
+#define SMALL_INDIRECT_POINTER_VA 0x225B68u
+void small_glue_indirect_pointer_get(void)
+{
+    g_eax = small_indirect_global(SMALL_INDIRECT_POINTER_VA);
+    guest_return(0);
+}
+
 /* 0x001E0180 (9 bytes): cvttss2si of the float argument -- truncate toward
  * zero to int32; NaN, infinities and out-of-range give the integer indefinite
  * 0x80000000 (the same semantics as recomp_cvt_si32 with truncate=1). cdecl,
