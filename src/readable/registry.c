@@ -4159,6 +4159,7 @@ void sub_000AADB0(void); void lod_glue_measure_squared(void); int lod_writes_mea
 void sub_000AB360(void); void lod_glue_placed_wanted(void); int lod_writes_placed_wanted(GuestRange *, int);
 void sub_000AB240(void); void lod_glue_placed_put_away(void);
 void sub_00032B90(void); void classes_glue_timed_state_advance(void); int classes_writes_timed_state_advance(GuestRange *, int);
+void sub_000329C0(void); void classes_glue_timed_state_float_store(void); int classes_writes_timed_state_float_store(GuestRange *, int);
 void sub_00035380(void); void classes_glue_steering_take_stock(void);
 void sub_000329F0(void); void classes_glue_timed_state_update(void); int classes_writes_decline(GuestRange *, int);
 void sub_001363C0(void); void classes_glue_construct_2380c0(void); int classes_writes_construct_2380c0(GuestRange *, int);
@@ -7589,6 +7590,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000AB9C0u, "swarm_draw", sub_000AB9C0, draw_glue_swarm_draw, RET_VOID, draw_writes_decline },
     { 0x000EF3B0u, "facing_matrix", sub_000EF3B0, view_glue_facing_matrix, RET_VOID, view_writes_facing_matrix },
     { 0x00032B90u, "timed_state_advance", sub_00032B90, classes_glue_timed_state_advance, RET_VOID, classes_writes_timed_state_advance },
+    { 0x000329C0u, "timed_state_float_store", sub_000329C0, classes_glue_timed_state_float_store, RET_INT, classes_writes_timed_state_float_store },
     { 0x00035380u, "steering_take_stock", sub_00035380, classes_glue_steering_take_stock, RET_VOID, classes_writes_decline },
     { 0x000329F0u, "timed_state_update", sub_000329F0, classes_glue_timed_state_update, RET_VOID, classes_writes_decline },
     { 0x001363C0u, "construct_2380c0", sub_001363C0, classes_glue_construct_2380c0, RET_INT, classes_writes_construct_2380c0 },

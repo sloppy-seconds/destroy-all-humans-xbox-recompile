@@ -1511,6 +1511,65 @@ int classes_writes_timed_state_advance(GuestRange *out, int max)
     return add_write_range(out, max, 0, g_ecx, sizeof(TimedStateObject));
 }
 
+/* 0x000329C0: when the timed object's active bit is set, store a float at
+ * +0x30 unless it is the image's -1 sentinel. The result also carries the
+ * comparison status for the glue's register residue. */
+typedef struct {
+    uint8_t unknown_0x00[0x14];
+    uint32_t flags;             /* +0x14 */
+    uint8_t unknown_0x18[0x18];
+    float value_0x30;           /* +0x30 */
+    uint8_t unknown_0x34[0xCC];
+} TimedStateFloatObject;
+_Static_assert(offsetof(TimedStateFloatObject, flags) == 0x14, "TimedStateFloatObject flags");
+_Static_assert(offsetof(TimedStateFloatObject, value_0x30) == 0x30, "TimedStateFloatObject value");
+_Static_assert(sizeof(TimedStateFloatObject) == 0x100, "TimedStateFloatObject size");
+
+typedef struct {
+    uint32_t bits;
+    uint16_t status;
+    bool compared;
+    bool stored;
+} TimedStateFloatStoreResult;
+
+static TimedStateFloatStoreResult timed_state_float_store(TimedStateFloatObject *o, float value)
+{
+    TimedStateFloatStoreResult result = { 0 };
+    memcpy(&result.bits, &value, sizeof result.bits);
+    result.compared = (o->flags & TIMED_STATE_ACTIVE) != 0;
+    if (!result.compared)
+        return result;
+
+    const uint16_t cc = x87_compare((double)value,
+                                    *GUEST(const float, GAME_FLOAT_MINUS_1_VA));
+    result.status = x87_status_word();
+    if ((cc & (X87_C0 | X87_C2 | X87_C3)) == X87_C3)
+        return result;          /* the sentinel itself is left alone; NaN is stored */
+
+    memcpy(&o->value_0x30, &result.bits, sizeof result.bits);
+    result.stored = true;
+    return result;
+}
+
+void classes_glue_timed_state_float_store(void)
+{
+    const uint32_t bits = guest_arg(0);
+    float value;
+    memcpy(&value, &bits, sizeof value);
+    const TimedStateFloatStoreResult result =
+        timed_state_float_store(GUEST(TimedStateFloatObject, g_ecx), value);
+    if (result.stored)
+        g_eax = result.bits;
+    else if (result.compared)
+        g_eax = (g_eax & 0xFFFF0000u) | result.status;
+    guest_return(4);
+}
+
+int classes_writes_timed_state_float_store(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, sizeof(TimedStateFloatObject));
+}
+
 /* 0x001363C0: construct the class with the vtable at 0x002380C0, a derived class whose
  * base (0x00132350, not readable yet, given the number 5) fills the first part. The seven
  * arguments are stored into the derived part, beside some constants (12 and 6 and a
