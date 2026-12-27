@@ -815,6 +815,40 @@ void small_glue_x87_exp2_in_place(void)
     guest_return(0);
 }
 
+typedef struct { double value; } FrndValue;
+_Static_assert(sizeof(FrndValue) == 8, "FrndValue layout");
+#define FRND_ARGUMENT_OFFSET 4u
+#define FRND_SCRATCH_OFFSET  8u
+
+static double frnd_round(uint32_t argument, uint32_t scratch)
+{
+    FrndValue input;
+    memcpy(&input, GUEST(const FrndValue, argument), sizeof input);
+    const double rounded = x87_frndint(input.value);
+    const FrndValue output = { rounded };
+    memcpy(GUEST(FrndValue, scratch), &output, sizeof output);
+    return rounded;
+}
+
+void small_glue_frnd(void)
+{
+    const uint32_t entry = g_esp;
+    const double rounded = frnd_round(entry + FRND_ARGUMENT_OFFSET,
+                                      entry - FRND_SCRATCH_OFFSET);
+    g_esp = entry;
+    guest_return(0);
+    guest_return_st0(rounded);
+}
+
+/* The scratch double is this routine's own frame, below entry esp; the
+ * harness excludes those dead locals from its persistent-write declaration. */
+int small_writes_frnd(GuestRange *out, int max)
+{
+    (void)out;
+    (void)max;
+    return 0;
+}
+
 typedef struct {
     uint8_t unknown_0x00[0x14];
     uint32_t count;
