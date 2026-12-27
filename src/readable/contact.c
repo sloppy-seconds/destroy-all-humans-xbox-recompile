@@ -11340,7 +11340,36 @@ void contact_glue_limb_drive_to_turn(void)
 #define LISTENERS_ADD_VA          0x00134450u    /* thiscall (listener) */
 #define LISTENERS_REMOVE_VA       0x001344C0u    /* thiscall (listener) */
 #define STAND_IN_BASE_CONSTRUCT_VA 0x00137640u   /* thiscall (kind) -> itself */
+#define STAND_IN_BASE_VTABLE       0x00238238u
 #define PROXY_SETTINGS_CONSTRUCT_VA 0x0018CB80u  /* thiscall () -> itself */
+
+typedef struct {
+    uint32_t vtable, kind, is_in_world, active_body;
+} StandInBase;
+_Static_assert(sizeof(StandInBase) == 16, "StandInBase layout");
+
+static uint32_t stand_in_base_construct(uint32_t owner, uint32_t kind)
+{
+    StandInBase *base = GUEST(StandInBase, owner);
+    base->kind = kind;
+    base->vtable = STAND_IN_BASE_VTABLE;
+    base->is_in_world = 0;
+    base->active_body = 0;
+    return owner;
+}
+
+void contact_glue_stand_in_base_construct(void)
+{
+    const uint32_t entry = g_esp, kind = guest_arg(0);
+    g_eax = stand_in_base_construct(g_ecx, kind);
+    g_esp = entry;
+    guest_return(4);
+}
+
+int contact_writes_stand_in_base_construct(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx, (uint32_t)sizeof(StandInBase));
+}
 #define CAPSULE_BODY_CONSTRUCT_VA 0x001314C0u    /* thiscall (radius, height, second word, axis) -> itself */
 #define VECTOR_LENGTH_SQUARED_VA  0x000D4EA0u    /* thiscall (); on the x87 */
 #define LEAST_SPEED_SQUARED_VA    0x002376A0u    /* 1e-6f */
