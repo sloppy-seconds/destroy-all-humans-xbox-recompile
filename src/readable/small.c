@@ -743,6 +743,89 @@ int small_writes_find_record_and_increment(GuestRange *out, int max)
 }
 
 typedef struct {
+    uint8_t unknown_0x00[0x14];
+    uint32_t count;
+    uint32_t lower_18;
+    uint32_t upper_1c;
+    uint32_t next;
+} ListRangeRecord;
+typedef struct {
+    uint32_t result;
+    uint32_t node;
+    int write;
+} ListRangeSearch;
+_Static_assert(offsetof(ListRangeRecord, count) == 0x14, "ListRangeRecord layout");
+_Static_assert(offsetof(ListRangeRecord, lower_18) == 0x18, "ListRangeRecord layout");
+_Static_assert(offsetof(ListRangeRecord, upper_1c) == 0x1C, "ListRangeRecord layout");
+_Static_assert(offsetof(ListRangeRecord, next) == 0x20, "ListRangeRecord layout");
+
+static ListRangeSearch find_range_record(uint32_t self, uint32_t argument,
+                                         uint32_t original_result)
+{
+    ListRangeSearch search = { original_result, 0, 0 };
+    uint32_t link = GUEST_U32(self + LIST_LINK_SLOT_OFFSET);
+    const uint32_t sentinel = self + LIST_LINK_SLOT_OFFSET;
+    if (link == sentinel)
+        return search;
+
+    for (;;) {
+        const ListLink *link_record = GUEST(const ListLink, link);
+        const uint32_t node = link_record->record;
+        const ListRangeRecord *record = GUEST(const ListRangeRecord, node);
+        search.node = node;
+        search.result = node;
+        if (argument < record->lower_18 || argument >= record->upper_1c) {
+            link = link_record->next_link;
+            if (link != sentinel)
+                continue;
+            return search;
+        }
+        if (argument == 0)
+            return search;
+        search.write = 1;
+        return search;
+    }
+}
+
+static uint32_t remove_range_record(uint32_t self, uint32_t argument,
+                                    uint32_t original_result)
+{
+    ListRangeSearch search = find_range_record(self, argument, original_result);
+    if (!search.write)
+        return search.result;
+
+    const uint32_t next = GUEST_U32(search.node + (uint32_t)offsetof(ListRangeRecord, next));
+    GUEST_U32(argument) = next;
+    const uint32_t count = GUEST_U32(search.node + (uint32_t)offsetof(ListRangeRecord, count)) - 1u;
+    GUEST_U32(search.node + (uint32_t)offsetof(ListRangeRecord, next)) = argument;
+    GUEST_U32(search.node + (uint32_t)offsetof(ListRangeRecord, count)) = count;
+    return search.result;
+}
+
+void small_glue_remove_range_record(void)
+{
+    g_eax = remove_range_record(g_ecx, guest_arg(0), g_eax);
+    guest_return(4);
+}
+
+int small_writes_remove_range_record(GuestRange *out, int max)
+{
+    ListRangeSearch search = find_range_record(g_ecx, guest_arg(0), g_eax);
+    if (!search.write)
+        return 0;
+
+    int n = add_write_range(out, max, 0, guest_arg(0), sizeof(uint32_t));
+    if (n < 0) return -1;
+    n = add_write_range(out, max, n,
+                        search.node + (uint32_t)offsetof(ListRangeRecord, next),
+                        sizeof(uint32_t));
+    if (n < 0) return -1;
+    return add_write_range(out, max, n,
+                           search.node + (uint32_t)offsetof(ListRangeRecord, count),
+                           sizeof(uint32_t));
+}
+
+typedef struct {
     uint32_t head;
     uint32_t unknown_0x04;
     uint32_t initial_index;
