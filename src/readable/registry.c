@@ -3948,6 +3948,7 @@ void sub_00136600(void); void contact_glue_thing_body_delete(void);
 void sub_00136D40(void); void contact_glue_character_body_delete(void);
 void sub_00136F10(void); void contact_glue_compound_body_add_shape(void);
 void sub_00136DF0(void); void contact_glue_compound_body_shape(void);
+void sub_00138B80(void); void contact_glue_shape_list_word_store(void); int contact_writes_shape_list_word_store(GuestRange *, int);
 void sub_00136470(void); void contact_glue_mesh_body_shape(void);
 void sub_0012AFE0(void); void contact_glue_compound_add_box(void);
 void sub_001319A0(void); void contact_glue_compound_add_sphere(void);
@@ -7381,6 +7382,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00136D40u, "character_body_delete", sub_00136D40, contact_glue_character_body_delete, RET_INT, contact_writes_decline },
     { 0x00136F10u, "compound_body_add_shape", sub_00136F10, contact_glue_compound_body_add_shape, RET_INT, contact_writes_decline },
     { 0x00136DF0u, "compound_body_shape", sub_00136DF0, contact_glue_compound_body_shape, RET_INT, contact_writes_decline },
+    { 0x00138B80u, "shape_list_word_store", sub_00138B80, contact_glue_shape_list_word_store, RET_INT, contact_writes_shape_list_word_store },
     { 0x00136470u, "mesh_body_shape", sub_00136470, contact_glue_mesh_body_shape, RET_INT, contact_writes_decline },
     { 0x0012AFE0u, "compound_add_box", sub_0012AFE0, contact_glue_compound_add_box, RET_INT, contact_writes_decline },
     { 0x001319A0u, "compound_add_sphere", sub_001319A0, contact_glue_compound_add_sphere, RET_INT, contact_writes_decline },

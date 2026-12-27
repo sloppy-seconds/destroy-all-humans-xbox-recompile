@@ -11828,6 +11828,38 @@ void contact_glue_mover_find_hit(void)
     guest_return(4);
 }
 
+typedef struct {
+    uint8_t unknown_0x00[0x38];
+    uint32_t words;
+} ShapeListWords;
+_Static_assert(offsetof(ShapeListWords, words) == 0x38, "ShapeListWords layout");
+enum { SHAPE_LIST_WORD_BYTES = 4 };
+
+static uint32_t shape_list_word_store(uint32_t owner, uint32_t index, uint32_t word)
+{
+    const ShapeListWords *list = GUEST(const ShapeListWords, owner);
+    const uint32_t table = list->words;
+    GUEST_U32(table + index * (uint32_t)SHAPE_LIST_WORD_BYTES) = word;
+    return table;
+}
+
+void contact_glue_shape_list_word_store(void)
+{
+    const uint32_t entry = g_esp;
+    const uint32_t index = guest_arg(0), word = guest_arg(1);
+    const uint32_t table = shape_list_word_store(g_ecx, index, word);
+    g_esp = entry;
+    g_eax = table;
+    guest_return(8);
+}
+
+int contact_writes_shape_list_word_store(GuestRange *out, int max)
+{
+    const ShapeListWords *list = GUEST(const ShapeListWords, g_ecx);
+    const uint32_t address = list->words + guest_arg(0) * (uint32_t)SHAPE_LIST_WORD_BYTES;
+    return add_write_range(out, max, 0, address, (uint32_t)SHAPE_LIST_WORD_BYTES);
+}
+
 /* 0x00136DF0 (slot +0xA0 of 0x00238180): the shape of a compound body: a list of the shapes it was given, each with its
  * word. The list takes over the references. */
 #define SHAPE_LIST_CONSTRUCT_VA 0x00138BD0u      /* thiscall (shapes, count) -> itself */
