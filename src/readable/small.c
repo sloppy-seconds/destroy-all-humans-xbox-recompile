@@ -621,6 +621,40 @@ void small_glue_float_to_i32(void)
 }
 
 typedef struct {
+    uint8_t unknown_0x00[0x12C];
+    uint32_t link_slot;
+} SpecialLookupOwner;
+typedef struct {
+    uint32_t value;
+    uint8_t unknown_0x04[0x18];
+    uint32_t next_link;
+} SpecialLookupLink;
+_Static_assert(offsetof(SpecialLookupOwner, link_slot) == 0x12C, "SpecialLookupOwner layout");
+_Static_assert(offsetof(SpecialLookupLink, next_link) == 0x1C, "SpecialLookupLink layout");
+
+#define SPECIAL_VALUE_FIRST 0xCCDE9C0Eu
+#define SPECIAL_VALUE_SECOND 0x2C3E8801u
+
+static uint32_t special_value_lookup(uint32_t self, uint32_t *link_out)
+{
+    const SpecialLookupOwner *owner = GUEST(const SpecialLookupOwner, self);
+    const SpecialLookupLink *slot = GUEST(const SpecialLookupLink, owner->link_slot);
+    const uint32_t link = slot->next_link;
+    const SpecialLookupLink *record = GUEST(const SpecialLookupLink, link);
+    *link_out = link;
+    return record->value == SPECIAL_VALUE_FIRST || record->value == SPECIAL_VALUE_SECOND;
+}
+
+void small_glue_special_value_lookup(void)
+{
+    uint32_t link = 0;
+    g_eax = special_value_lookup(g_ecx, &link);
+    g_ecx = link;
+    g_edx = g_eax;
+    guest_return(0);
+}
+
+typedef struct {
     uint32_t head;
     uint32_t unknown_0x04;
     uint32_t initial_index;
