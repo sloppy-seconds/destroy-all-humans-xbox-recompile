@@ -1,6 +1,6 @@
 # Current state (2026-12-25)
 
-Branch `feat/vr`, local, not pushed. What is needed: `issues/`.
+Branch `main`, local, not pushed. What is needed: `issues/`.
 
 ## VR on the Quest
 
@@ -18,9 +18,10 @@ Branch `feat/vr`, local, not pushed. What is needed: `issues/`.
 
 ## Readable C
 
-**Totals: 3311 verified, 377 written, 1 claimed** (3689), updated 2026-12-27.
+**Totals: 3312 verified, 376 written, 1 claimed** (3689), updated 2026-12-27.
 
-- **Written but not verified on 2026-12-27:** `0x0018A4F0` (`simulated_proxy_shape`) had an extended-route shadow run of 646 calls with 0 mismatches and a break run of 32/32, but its on route exceeded 300 s and original-route attempts had zero calls. Its extra replay corpus had 7 usable passing cases and 1 unfaithful case excluded. `0x000956B0` (`listener_queue_of`) builds at R3?, but no replay cases were captured on `farm_scan_cows`, `farm_from_title`, or `farm_jetpack`, including caller-aware and nested-capture attempts; live verification has not run. Neither routine has a formal `[PASS]`.
+- **Verified on 2026-12-27:** `0x0018A4F0` (`simulated_proxy_shape`) passed the formal live gate on `farm_zap_cows+extended-fire` at 700 s: shadow 232 calls, 0 mismatches, 0 skipped; break 690/690; on 1790 calls, 0 mismatches. Its extra replay corpus had 7 usable passing cases and 1 unfaithful case excluded.
+- **Still written but not verified:** `0x000956B0` (`listener_queue_of`) builds at R3?, but no replay cases were captured on `farm_scan_cows`, `farm_from_title`, or `farm_jetpack`, including caller-aware and nested-capture attempts; live verification has not run.
 
 - **How they were checked** is in the manifest, routine by routine. `verified` means: the live gate, or a trace with its deliberately
   broken twin caught on every call; 0 mismatches and nothing skipped. A routine with one skipped call stays `written` (the user's
