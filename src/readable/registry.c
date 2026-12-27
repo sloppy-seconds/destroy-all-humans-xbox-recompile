@@ -1207,6 +1207,7 @@ void sub_001DF9B0(void); void matrix_glue_multiply_full(void); int matrix_writes
 void matrix_glue_quat_to_mat3x4(void);
 void matrix_glue_quat_multiply_sse(void);
 void matrix_glue_rotate_by_quat_sse(void);
+void sub_00189A10(void); void matrix_glue_indexed_shape_transform(void); int matrix_writes_indexed_shape_transform(GuestRange *, int);
 void vecmath_glue_mat3_to_quat(void);
 void containers_glue_make_room(void);
 void objects_glue_kind_is_3(void);
@@ -5979,6 +5980,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000B8690u, "quat_to_mat3x4", sub_000B8690, matrix_glue_quat_to_mat3x4, RET_INT, matrix_writes_mat3x4 },
     { 0x000C0BF0u, "quat_multiply_sse", sub_000C0BF0, matrix_glue_quat_multiply_sse, RET_INT, matrix_writes_vec4 },
     { 0x000C0DB0u, "vec3_rotate_by_quat_sse", sub_000C0DB0, matrix_glue_rotate_by_quat_sse, RET_INT, matrix_writes_vec4 },
+    { 0x00189A10u, "indexed_shape_transform", sub_00189A10, matrix_glue_indexed_shape_transform, RET_INT, matrix_writes_indexed_shape_transform },
     { 0x000D5710u, "mat3_to_quat", sub_000D5710, vecmath_glue_mat3_to_quat, RET_INT, vecmath_writes_ecx_vec4 },
     { 0x000D5EC0u, "quat_rebuild_from_direction", sub_000D5EC0, vecmath_glue_quat_rebuild, RET_INT, vecmath_writes_ecx_vec4 },
     { 0x00104820u, "directed_object_point", sub_00104820, vecmath_glue_directed_object_point, RET_VOID, vecmath_writes_directed_object_point },

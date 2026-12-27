@@ -573,6 +573,108 @@ void matrix_glue_rotate_by_quat_sse(void)
     guest_return(8);
 }
 
+/* Transform an indexed array of elements.  A selector of -1 copies an element;
+ * any other signed selector chooses a second element for the difference and
+ * quaternion transform. */
+#define INDEXED_SHAPE_XOR_VA 0x00230E30u
+
+typedef struct { Quat first, second; } IndexedShapeElement;
+typedef struct {
+    uint8_t header[8];
+    uint32_t table_owner;
+    uint32_t destination;
+    int32_t count;
+} IndexedShapeDescriptor;
+typedef struct { uint32_t elements; } IndexedShapeSource;
+typedef struct { uint8_t header[8]; uint32_t table; } IndexedShapeTableOwner;
+typedef struct { int16_t selectors[]; } IndexedShapeSelectorTable;
+
+static void shape_xor_quat(Quat *out, const Quat *a, const Quat *mask)
+{
+    uint32_t av[4], mv[4], ov[4];
+    memcpy(av, a, sizeof av);
+    memcpy(mv, mask, sizeof mv);
+    for (int i = 0; i < 4; i++) ov[i] = av[i] ^ mv[i];
+    memcpy(out, ov, sizeof ov);
+}
+
+static void shape_copy_element(IndexedShapeElement *out, const IndexedShapeElement *in)
+{
+    Quat tmp;
+    memcpy(&tmp, &in->first, sizeof tmp);
+    memcpy(&out->first, &tmp, sizeof tmp);
+    memcpy(&tmp, &in->second, sizeof tmp);
+    memcpy(&out->second, &tmp, sizeof tmp);
+}
+
+static IndexedShapeElement *shape_element_at(uint32_t source, int32_t index)
+{
+    return GUEST(IndexedShapeElement,
+                 source + (uint32_t)(index * (int32_t)sizeof(IndexedShapeElement)));
+}
+
+static void shape_transform_element(IndexedShapeElement *out,
+                                    const IndexedShapeElement *in,
+                                    const IndexedShapeElement *ref)
+{
+    Quat current = in->first, indexed = ref->first;
+    float difference[4] = {
+        current.x - indexed.x, current.y - indexed.y,
+        current.z - indexed.z, current.w - indexed.w
+    };
+    store4(&out->first, difference);
+
+    /* The temporary is made after the difference store.  Its xyz lanes are
+     * XORed with the game constant; its w lane keeps the referenced value. */
+    Quat q;
+    shape_xor_quat(&q, &ref->second, GUEST(Quat, INDEXED_SHAPE_XOR_VA));
+    memcpy(&q.w, &ref->second.w, sizeof q.w);
+    vec3_rotate_by_quat_sse(&out->first, &q, &out->first);
+    quat_multiply_sse(&out->second, &q, &in->second);
+}
+
+static uint32_t indexed_shape_transform(uint32_t self, uint32_t arg_slot)
+{
+    IndexedShapeDescriptor *desc = GUEST(IndexedShapeDescriptor, self);
+    int32_t count = desc->count;
+    if (count <= 0) return (uint32_t)count;
+
+    uint32_t index = 0;
+    do {
+        /* Reload the descriptor inputs on every pass, as the original does. */
+        IndexedShapeSource *source = GUEST(IndexedShapeSource, GUEST_U32(arg_slot));
+        uint32_t source_va = source->elements;
+        IndexedShapeElement *elements = GUEST(IndexedShapeElement, source_va);
+        IndexedShapeTableOwner *owner = GUEST(IndexedShapeTableOwner, desc->table_owner);
+        IndexedShapeSelectorTable *table = GUEST(IndexedShapeSelectorTable, owner->table);
+        int16_t selector = table->selectors[index];
+        IndexedShapeElement *out = GUEST(IndexedShapeElement, desc->destination);
+        out = &out[index];
+        if (selector == -1)
+            shape_copy_element(out, &elements[index]);
+        else
+            shape_transform_element(out, &elements[index], shape_element_at(source_va, selector));
+        index++;
+        count = desc->count;
+    } while ((int32_t)index < count);
+    return (uint32_t)count;
+}
+
+void matrix_glue_indexed_shape_transform(void)
+{
+    uint32_t result = indexed_shape_transform(g_ecx, g_esp + 4u);
+    g_eax = result;
+    guest_return(4);
+}
+
+int matrix_writes_indexed_shape_transform(GuestRange *out, int max)
+{
+    IndexedShapeDescriptor *desc = GUEST(IndexedShapeDescriptor, g_ecx);
+    if (desc->count <= 0) return 0;
+    return add_write_range(out, max, 0, desc->destination,
+                           (uint32_t)desc->count * sizeof(IndexedShapeElement));
+}
+
 /* 0x000C7FF0: out = b * inverse(a) for a rigid a (orthonormal 3x3 plus a
  * translation row), aligned SSE. The 3x3 part of a is transposed into
  * registers first, as columns C0..C2 whose fourth lane repeats row 2
