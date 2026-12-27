@@ -33,6 +33,37 @@ typedef struct {
     uint32_t live_nodes;         /* +0x24: moves with count here */
 } ValueList;
 
+typedef struct {
+    ListNode node;
+    uint32_t following;
+} ListNodeWithFollowing;
+_Static_assert(sizeof(ListNode) == 12, "ListNode size");
+_Static_assert(offsetof(ListNodeWithFollowing, following) == 12, "ListNodeWithFollowing layout");
+
+/* Initialize a node and return the word immediately following it. Keep the
+ * original value/next/prev write order. */
+static uint32_t list_node_init(uint32_t node_address, uint32_t value)
+{
+    ListNodeWithFollowing *node = GUEST(ListNodeWithFollowing, node_address);
+    const uint32_t following = node_address +
+        (uint32_t)offsetof(ListNodeWithFollowing, following);
+    node->node.value = value;
+    node->node.next = following;
+    node->node.prev = 0;
+    return following;
+}
+
+void containers_glue_list_node_init(void)
+{
+    g_eax = list_node_init(g_edx, g_ecx);
+    guest_return(0);
+}
+
+int containers_writes_list_node_init(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_edx, (uint32_t)sizeof(ListNode));
+}
+
 #define LIST_OFFSET 0x10u        /* where both owning classes keep the list */
 
 static uint32_t list_find(uint32_t head, uint32_t value)

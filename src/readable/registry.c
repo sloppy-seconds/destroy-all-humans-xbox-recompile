@@ -2187,6 +2187,7 @@ int objects_writes_lua_unref(GuestRange *, int);
 void vecmath_glue_angle_difference(void);
 void vecmath_glue_fmod(void);
 void vecmath_glue_quat_multiply(void);
+void sub_001917E0(void); void containers_glue_list_node_init(void); int containers_writes_list_node_init(GuestRange *, int);
 void containers_glue_list_add_unique(void);
 void containers_glue_list_remove(void);
 void sub_00065F80(void); void containers_glue_listed_object_delete(void); int containers_writes_listed_object_delete(GuestRange *, int);
@@ -5759,6 +5760,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00050EA0u, "heading_set", sub_00050EA0, vecmath_glue_heading_set, RET_INT, vecmath_writes_heading_set },
     { 0x00050800u, "heading_store", sub_00050800, vecmath_glue_heading_store, RET_VOID, vecmath_writes_heading_store },
     { 0x000D5A00u, "quat_multiply", sub_000D5A00, vecmath_glue_quat_multiply, RET_VOID, vecmath_writes_ecx_vec4 },
+    { 0x001917E0u, "list_node_init", sub_001917E0, containers_glue_list_node_init, RET_INT, containers_writes_list_node_init },
     { 0x0009E310u, "list_add_unique", sub_0009E310, containers_glue_list_add_unique, RET_INT, containers_writes_list_add },
     { 0x00104E90u, "world_doom_object", sub_00104E90, lists_glue_world_doom_object, RET_VOID, lists_writes_decline },
     { 0x0002FB70u, "list_remove", sub_0002FB70, containers_glue_list_remove, RET_INT, containers_writes_list_remove },
