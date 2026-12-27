@@ -166,6 +166,19 @@ void small_glue_span_table_value(void)
     guest_return(0);
 }
 
+static double zero_float_result(void)
+{
+    return 0.0;
+}
+
+void small_glue_zero_float_result(void)
+{
+    (void)guest_pop_st0();
+    (void)guest_pop_st0();
+    guest_return_st0(zero_float_result());
+    guest_return(0);
+}
+
 typedef struct {
     uint16_t saved_control;
     uint16_t scratch;
