@@ -434,6 +434,22 @@ int matrix_writes_multiply_full(GuestRange *out, int max)
     return add_write_range(out, max, 0, guest_arg(0), sizeof(Mat4));
 }
 
+/* 0x0014358B: cdecl (out, a, b), with the same four SSE addition passes
+ * and row-major stores as the full matrix product. All inputs are read
+ * before the first output store, so overlapping matrices keep that order. */
+void matrix_glue_multiply_sse_entry(void)
+{
+    const uint32_t out = guest_arg(0), a = guest_arg(1), b = guest_arg(2);
+    mat4_multiply_full(GUEST(Mat4, out), GUEST(const Mat4, a), GUEST(const Mat4, b));
+    g_eax = out;
+    guest_return(12);
+}
+
+int matrix_writes_multiply_sse_entry(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), sizeof(Mat4));
+}
+
 /* 0x000B8690: the 3x4 rotation part of unit quaternion q (x87). The same
  * terms as quat_to_mat4 but computed on the x87: doubled components first,
  * the nine products stored as floats, w products kept on the FPU stack; the
@@ -2213,8 +2229,8 @@ void matrix_glue_body_step_wide(void)
     guest_return(12);
 }
 
-/* 0x0014358B (not readable yet): out = a x b for 4x4 matrices, three arguments, which
- * writes all 64 bytes at out. */
+/* 0x0014358B: out = a x b for 4x4 matrices, three arguments, which
+ * writes all 64 bytes at out. Its readable entry is below. */
 #define MAT4_MULTIPLY_SSE_VA 0x0014358Bu
 
 static uint32_t mat4_multiply_sse(uint32_t out, uint32_t a, uint32_t b)
