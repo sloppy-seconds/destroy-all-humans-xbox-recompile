@@ -1397,6 +1397,21 @@ uint32_t highest_bit(uint32_t v)
 
 void small_glue_highest_bit(void) { g_eax = highest_bit(g_eax); guest_return(0); }
 
+/* Find the first set bit from the least significant end. */
+static uint32_t lowest_bit_index(uint32_t value)
+{
+    for (uint32_t index = 0; index < 32; ++index)
+        if (value & (1u << index)) return index;
+    return 0;
+}
+
+void small_glue_lowest_bit_index(void)
+{
+    if (g_ecx != 0) g_eax = lowest_bit_index(g_ecx);
+    g_eflags = (g_eflags & ~0x40u) | ((g_ecx == 0) ? 0x40u : 0u);
+    guest_return(0);
+}
+
 /* 0x0009D490: set a 16-byte value at +0x40 from {word, float, float}: the
  * floats go through the x87 (load, store), the last word is cleared. */
 typedef struct { uint32_t word; float a, b; } WordFloat2;
