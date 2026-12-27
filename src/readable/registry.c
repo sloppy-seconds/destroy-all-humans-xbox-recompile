@@ -4455,6 +4455,7 @@ void sub_0013F53C(void); void small_glue_x87_exp2_in_place(void); int small_writ
 void sub_0019FC50(void); void small_glue_remove_range_record(void); int small_writes_remove_range_record(GuestRange *, int);
 void sub_0019FC00(void); void small_glue_find_record_and_increment(void); int small_writes_find_record_and_increment(GuestRange *, int);
 void sub_00081C80(void); void small_glue_special_value_lookup(void); int small_writes_none(GuestRange *, int);
+void sub_0019F410(void); void small_glue_weighted_table_value(void); int small_writes_none(GuestRange *, int);
 void sub_00197A50(void); void small_glue_linked_float_lookup(void); int small_writes_none(GuestRange *, int);
 void sub_00198910(void); void small_glue_accumulate_weighted_value(void); int small_writes_accumulate_weighted_value(GuestRange *, int);
 void sub_001913F0(void); void small_glue_append_indexed_value(void); int small_writes_append_indexed_value(GuestRange *, int);
@@ -7821,6 +7822,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0019FC50u, "remove_range_record", sub_0019FC50, small_glue_remove_range_record, RET_INT, small_writes_remove_range_record },
     { 0x0019FC00u, "find_record_and_increment", sub_0019FC00, small_glue_find_record_and_increment, RET_INT, small_writes_find_record_and_increment },
     { 0x00081C80u, "special_value_lookup", sub_00081C80, small_glue_special_value_lookup, RET_INT, small_writes_none },
+    { 0x0019F410u, "weighted_table_value", sub_0019F410, small_glue_weighted_table_value, RET_INT, small_writes_none },
     { 0x00197A50u, "linked_float_lookup", sub_00197A50, small_glue_linked_float_lookup, RET_INT, small_writes_none },
     { 0x00198910u, "accumulate_weighted_value", sub_00198910, small_glue_accumulate_weighted_value, RET_INT, small_writes_accumulate_weighted_value },
     { 0x001913F0u, "append_indexed_value", sub_001913F0, small_glue_append_indexed_value, RET_INT, small_writes_append_indexed_value },

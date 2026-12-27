@@ -927,6 +927,35 @@ void small_glue_range_value_lookup(void)
 }
 
 typedef struct {
+    uint32_t base_value;
+    uint8_t unknown_0x04[4];
+    uint32_t entries;
+} WeightedLookupTable;
+typedef struct {
+    uint8_t unknown_0x00[0x10];
+    uint32_t value;
+    uint8_t unknown_0x14[0x14];
+} WeightedLookupEntry;
+_Static_assert(offsetof(WeightedLookupTable, entries) == 8, "WeightedLookupTable layout");
+_Static_assert(offsetof(WeightedLookupEntry, value) == 0x10, "WeightedLookupEntry layout");
+_Static_assert(sizeof(WeightedLookupEntry) == 40, "WeightedLookupEntry stride");
+
+static uint32_t weighted_table_value(uint32_t self, uint32_t index)
+{
+    const WeightedLookupTable *table = GUEST(const WeightedLookupTable, self);
+    const uint32_t entry_address = table->entries +
+        index * (uint32_t)sizeof(WeightedLookupEntry);
+    const WeightedLookupEntry *entry = GUEST(const WeightedLookupEntry, entry_address);
+    return entry->value + table->base_value;
+}
+
+void small_glue_weighted_table_value(void)
+{
+    g_eax = weighted_table_value(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+typedef struct {
     uint32_t head;
     uint32_t unknown_0x04;
     uint32_t initial_index;
