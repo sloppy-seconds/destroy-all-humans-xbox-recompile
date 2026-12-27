@@ -675,6 +675,58 @@ int matrix_writes_indexed_shape_transform(GuestRange *out, int max)
                            (uint32_t)desc->count * sizeof(IndexedShapeElement));
 }
 
+/* Copy the fields of a shape record into the destination's permuted layout.
+ * The field meanings are not yet known; the layout is kept exactly as the game
+ * uses it. */
+typedef struct {
+    uint8_t unknown_0x00[0x10];
+    Quat first, second, third, fourth, fifth, sixth;
+    uint32_t tail[6];
+} ShapeCopySource;
+typedef struct {
+    uint8_t unknown_0x00[0x20];
+    Quat first, second, third, fourth, fifth, sixth;
+    uint32_t tail[6];
+} ShapeCopyDestination;
+
+static void shape_copy_vector(Quat *dst, const Quat *src)
+{
+    uint32_t lanes[4];
+    memcpy(lanes, src, sizeof lanes);
+    memcpy(dst, lanes, sizeof lanes);
+}
+
+static uint32_t copy_shape_fields(uint32_t self, uint32_t source_va)
+{
+    ShapeCopyDestination *dst = GUEST(ShapeCopyDestination, self);
+    const ShapeCopySource *src = GUEST(const ShapeCopySource, source_va);
+    shape_copy_vector(&dst->first, &src->first);
+    shape_copy_vector(&dst->fourth, &src->second);
+    shape_copy_vector(&dst->third, &src->fifth);
+    shape_copy_vector(&dst->sixth, &src->sixth);
+    shape_copy_vector(&dst->second, &src->third);
+    shape_copy_vector(&dst->fifth, &src->fourth);
+    volatile uint32_t *dst_tail = dst->tail;
+    const volatile uint32_t *src_tail = src->tail;
+    for (int i = 0; i < 5; i++) dst_tail[i] = src_tail[i];
+    uint32_t result = src_tail[5];
+    dst_tail[5] = result;
+    return result;
+}
+
+void matrix_glue_copy_shape_fields(void)
+{
+    uint32_t result = copy_shape_fields(g_ecx, guest_arg(0));
+    g_eax = result;
+    guest_return(4);
+}
+
+int matrix_writes_copy_shape_fields(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_ecx + offsetof(ShapeCopyDestination, first),
+                           sizeof(ShapeCopyDestination) - offsetof(ShapeCopyDestination, first));
+}
+
 /* 0x000C7FF0: out = b * inverse(a) for a rigid a (orthonormal 3x3 plus a
  * translation row), aligned SSE. The 3x3 part of a is transposed into
  * registers first, as columns C0..C2 whose fourth lane repeats row 2
