@@ -149,6 +149,23 @@ void small_glue_span_entry_kind_match(void)
     guest_return(0);
 }
 
+#define SPAN_TABLE_VA 0x23F300u
+#define SPAN_TABLE_DEFAULT_VA 0x23E8B8u
+
+/* The index is wrapped at 32 bits before the table load. */
+static uint32_t span_table_value(uint32_t index)
+{
+    if (index == UINT32_MAX) return SPAN_TABLE_DEFAULT_VA;
+    uint32_t address = SPAN_TABLE_VA + index * 4u;
+    return GUEST_U32(address);
+}
+
+void small_glue_span_table_value(void)
+{
+    g_eax = span_table_value(g_edx);
+    guest_return(0);
+}
+
 /* 0x0004F510: returns this. */
 void small_glue_self(void) { g_eax = g_ecx; guest_return(0); }
 
