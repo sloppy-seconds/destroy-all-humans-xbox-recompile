@@ -68,6 +68,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 - **Still written but not verified:** `0x000417C0` (`script_value_read`) builds at R3? with no findings, but the default replay corpus and a fresh 300 s `farm_from_title` capture recorded zero target cases; the capture finished all 23 route steps and produced no replay store, so no replay or live verification was accepted.
 - **Still written but not verified:** `0x00143034` (`indirect_get`) builds at R3? with no findings, but replay is NOT-REPLAYABLE (21/21 unfaithful in `farm_from_title`; 24/24 in `farm_pk_cows_shape_extra`). The 300 s `farm_from_title` live shadow run failed with 9,593,622 calls, 11,682 mismatches, and 0 skipped; no break, on, reference, or final checker PASS was accepted.
 - **Still written but not verified:** `0x000FE780` (`screen_call`) and `0x000FF090` (`control_pressed_or_repeats`) replay 13/13 and 12/12, but `writes()` overflowed on 13/13 and 12/12 cases; live checks would skip them and fail past 1 in 10.
+- **Still written but not verified:** `0x000E5FF0` (`handle_owner_set_handle`) replays 16/16 with 0 too-big, but its 300 s `farm_from_title` shadow run had 45,789 calls, 0 mismatches, and 3 skipped calls; the shared release write set declines the unissued-owner teardown.
 
 - **How they were checked** is in the manifest, routine by routine. `verified` means: the live gate, or a trace with its deliberately
   broken twin caught on every call; 0 mismatches and nothing skipped. A routine with one skipped call stays `written` (the user's
