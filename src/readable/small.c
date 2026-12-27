@@ -126,6 +126,29 @@ void small_glue_compare_record_kind(void)
     guest_return(0);
 }
 
+typedef struct { uint32_t kind; } SpanEntry;
+
+static uint32_t span_entry_kind_match(uint32_t self, int32_t index)
+{
+    const SpanRecord *record = GUEST(const SpanRecord, self);
+    uint32_t candidate;
+    if (index < 0) {
+        candidate = record->first + (uint32_t)index * 8u;
+    } else {
+        candidate = record->second + (uint32_t)index * 8u - 8u;
+        if (candidate >= record->first) return 0;
+    }
+    if (candidate == 0) return 0;
+    uint32_t kind = GUEST(const SpanEntry, candidate)->kind;
+    return kind == 2 || kind == 3;
+}
+
+void small_glue_span_entry_kind_match(void)
+{
+    g_eax = span_entry_kind_match(g_ecx, (int32_t)g_edx);
+    guest_return(0);
+}
+
 /* 0x0004F510: returns this. */
 void small_glue_self(void) { g_eax = g_ecx; guest_return(0); }
 
