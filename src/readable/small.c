@@ -166,6 +166,18 @@ void small_glue_span_table_value(void)
     guest_return(0);
 }
 
+static uint32_t float_exponent_mask(uint32_t bits)
+{
+    uint32_t masked = bits & 0x7FF00000u;
+    return masked == 0x7FF00000u ? bits : masked;
+}
+
+void small_glue_float_exponent_mask(void)
+{
+    g_eax = float_exponent_mask(guest_arg(1));
+    guest_return(0);
+}
+
 /* 0x0004F510: returns this. */
 void small_glue_self(void) { g_eax = g_ecx; guest_return(0); }
 
