@@ -4446,6 +4446,7 @@ void sub_001A0160(void); void view_glue_window_view_end(void); int view_writes_w
 void sub_00108070(void); void objects_glue_source_element_count(void);
 void sub_001080D0(void); void objects_glue_source_element_at(void);
 void sub_0007D430(void); void small_glue_forward_to_child_24_has_8(void);
+void sub_0019FC00(void); void small_glue_find_record_and_increment(void); int small_writes_find_record_and_increment(GuestRange *, int);
 void sub_00081C80(void); void small_glue_special_value_lookup(void); int small_writes_none(GuestRange *, int);
 void sub_00197A50(void); void small_glue_linked_float_lookup(void); int small_writes_none(GuestRange *, int);
 void sub_00198910(void); void small_glue_accumulate_weighted_value(void); int small_writes_accumulate_weighted_value(GuestRange *, int);
@@ -7804,6 +7805,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00108070u, "source_element_count", sub_00108070, objects_glue_source_element_count, RET_INT, small_writes_none },
     { 0x001080D0u, "source_element_at", sub_001080D0, objects_glue_source_element_at, RET_INT, small_writes_none },
     { 0x0007D430u, "forward_to_child_24_has_8", sub_0007D430, small_glue_forward_to_child_24_has_8, RET_INT, small_writes_none },
+    { 0x0019FC00u, "find_record_and_increment", sub_0019FC00, small_glue_find_record_and_increment, RET_INT, small_writes_find_record_and_increment },
     { 0x00081C80u, "special_value_lookup", sub_00081C80, small_glue_special_value_lookup, RET_INT, small_writes_none },
     { 0x00197A50u, "linked_float_lookup", sub_00197A50, small_glue_linked_float_lookup, RET_INT, small_writes_none },
     { 0x00198910u, "accumulate_weighted_value", sub_00198910, small_glue_accumulate_weighted_value, RET_INT, small_writes_accumulate_weighted_value },

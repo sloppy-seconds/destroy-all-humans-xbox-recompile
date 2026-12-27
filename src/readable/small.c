@@ -654,6 +654,94 @@ void small_glue_special_value_lookup(void)
     guest_return(0);
 }
 
+#define LIST_LINK_SLOT_OFFSET 0x180u
+
+typedef struct {
+    uint32_t next_link;
+    uint32_t unknown_0x04;
+    uint32_t record;
+} ListLink;
+typedef struct {
+    uint8_t unknown_0x00[0x0C];
+    uint32_t key;
+    uint32_t left;
+    uint32_t count;
+    uint8_t unknown_0x18[8];
+    uint32_t next;
+} ListLinkRecord;
+_Static_assert(offsetof(ListLink, record) == 8, "ListLink layout");
+_Static_assert(offsetof(ListLinkRecord, key) == 0x0C, "ListLinkRecord layout");
+_Static_assert(offsetof(ListLinkRecord, count) == 0x14, "ListLinkRecord layout");
+_Static_assert(offsetof(ListLinkRecord, next) == 0x20, "ListLinkRecord layout");
+
+static int find_record_write(uint32_t self, uint32_t argument,
+                             uint32_t *node_out, uint32_t *next_out)
+{
+    uint32_t link = GUEST_U32(self + LIST_LINK_SLOT_OFFSET);
+    const uint32_t sentinel = self + LIST_LINK_SLOT_OFFSET;
+    if (link == sentinel)
+        return 0;
+
+    for (;;) {
+        const ListLink *link_record = GUEST(const ListLink, link);
+        const uint32_t node = link_record->record;
+        const ListLinkRecord *record = GUEST(const ListLinkRecord, node);
+        if ((int32_t)argument > (int32_t)record->key) {
+            link = link_record->next_link;
+            if (link != sentinel)
+                continue;
+            return 0;
+        }
+        if (record->left != record->count) {
+            const uint32_t next = record->next;
+            if (next != 0) {
+                *node_out = node;
+                *next_out = next;
+                return 1;
+            }
+            return 0;
+        }
+        link = link_record->next_link;
+        if (link != sentinel)
+            continue;
+        return 0;
+    }
+}
+
+static uint32_t find_record_and_increment(uint32_t self, uint32_t argument)
+{
+    uint32_t node = 0, next = 0;
+    if (!find_record_write(self, argument, &node, &next))
+        return 0;
+
+    ListLinkRecord *record = GUEST(ListLinkRecord, node);
+    const uint32_t next_value = GUEST_U32(next);
+    record->next = next_value;
+    record->count = record->count + 1u;
+    return next;
+}
+
+void small_glue_find_record_and_increment(void)
+{
+    g_eax = find_record_and_increment(g_ecx, guest_arg(0));
+    guest_return(4);
+}
+
+int small_writes_find_record_and_increment(GuestRange *out, int max)
+{
+    uint32_t node = 0, next = 0;
+    if (!find_record_write(g_ecx, guest_arg(0), &node, &next))
+        return 0;
+
+    int n = add_write_range(out, max, 0,
+                            node + (uint32_t)offsetof(ListLinkRecord, next),
+                            sizeof(uint32_t));
+    if (n < 0) return -1;
+    return add_write_range(out, max, n,
+                           node + (uint32_t)offsetof(ListLinkRecord, count),
+                           sizeof(uint32_t));
+}
+
 typedef struct {
     uint32_t head;
     uint32_t unknown_0x04;
