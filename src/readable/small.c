@@ -629,6 +629,32 @@ void small_glue_indirect_pointer_get(void)
     guest_return(0);
 }
 
+typedef struct {
+    uint32_t low, high;
+} QueryPerformanceCount;
+_Static_assert(sizeof(QueryPerformanceCount) == 8, "QueryPerformanceCount layout");
+#define QUERY_PERFORMANCE_FREQUENCY_HZ 0x2BB5C755u
+
+static uint32_t query_performance_frequency(uint32_t output)
+{
+    QueryPerformanceCount *count = GUEST(QueryPerformanceCount, output);
+    count->high &= 0;
+    count->low = QUERY_PERFORMANCE_FREQUENCY_HZ;
+    return 1;
+}
+
+void small_glue_query_performance_frequency(void)
+{
+    const uint32_t output = guest_arg(0);
+    g_eax = query_performance_frequency(output);
+    guest_return(4);
+}
+
+int small_writes_query_performance_frequency(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, guest_arg(0), (uint32_t)sizeof(QueryPerformanceCount));
+}
+
 /* 0x001E0180 (9 bytes): cvttss2si of the float argument -- truncate toward
  * zero to int32; NaN, infinities and out-of-range give the integer indefinite
  * 0x80000000 (the same semantics as recomp_cvt_si32 with truncate=1). cdecl,

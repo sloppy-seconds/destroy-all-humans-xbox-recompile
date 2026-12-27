@@ -1264,6 +1264,7 @@ void sub_0014A1D0(void); void small_glue_update_pair_if_less(void); int small_wr
 void sub_000B40B4(void); void vecmath_glue_neg_scaled_i64(void); int vecmath_writes_neg_scaled_i64(GuestRange *, int);
 void sub_00143034(void); void small_glue_indirect_get(void);
 void sub_00143583(void); void small_glue_indirect_pointer_get(void);
+void sub_0014356F(void); void small_glue_query_performance_frequency(void); int small_writes_query_performance_frequency(GuestRange *, int);
 void sub_001E0180(void); void small_glue_float_to_i32(void);
 #define sub_001DD430 D3DResource_GetType
 void sub_001DD430(void); void small_glue_resource_type_status(void); int small_writes_none(GuestRange *, int);
@@ -6085,6 +6086,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x000B40B4u, "neg_scaled_i64", sub_000B40B4, vecmath_glue_neg_scaled_i64, RET_INT, vecmath_writes_neg_scaled_i64 },
     { 0x00143034u, "indirect_get", sub_00143034, small_glue_indirect_get, RET_INT, small_writes_none },
     { 0x00143583u, "indirect_pointer_get", sub_00143583, small_glue_indirect_pointer_get, RET_INT, small_writes_none },
+    { 0x0014356Fu, "query_performance_frequency", sub_0014356F, small_glue_query_performance_frequency, RET_INT, small_writes_query_performance_frequency },
     { 0x001E0180u, "float_to_i32", sub_001E0180, small_glue_float_to_i32, RET_INT, small_writes_none },
     { 0x001DD430u, "resource_type_status", sub_001DD430, small_glue_resource_type_status, RET_INT, small_writes_none },
     { 0x00197160u, "lua_token_index", sub_00197160, strcrc_glue_lua_token_index, RET_INT, strcrc_writes_lua_token_index },
