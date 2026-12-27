@@ -1299,6 +1299,7 @@ void containers_glue_heap_pop(void);
 void objects_glue_clock_seconds(void);
 void vecmath_glue_vec3_no_nan(void);
 void small_glue_const_15(void);
+void sub_0018D910(void); void small_glue_display_rb_transforms_constant(void); int small_writes_none(GuestRange *, int);
 void small_glue_addr_2fc(void);
 void small_glue_field_c_is(void);
 void small_glue_ratio_d8_dc(void);
@@ -6139,6 +6140,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x0005A280u, "clock_seconds", sub_0005A280, objects_glue_clock_seconds, RET_ST0, small_writes_none },
     { 0x000B8B00u, "vec3_no_nan", sub_000B8B00, vecmath_glue_vec3_no_nan, RET_INT, vecmath_writes_arg0_byte },
     { 0x00165040u, "const_15", sub_00165040, small_glue_const_15, RET_INT, small_writes_none },
+    { 0x0018D910u, "display_rb_transforms_constant", sub_0018D910, small_glue_display_rb_transforms_constant, RET_INT, small_writes_none },
     { 0x00015440u, "addr_2fc", sub_00015440, small_glue_addr_2fc, RET_INT, small_writes_none },
     { 0x0010D060u, "field_c_is", sub_0010D060, small_glue_field_c_is, RET_INT, small_writes_none },
     { 0x000120E0u, "ratio_d8_dc", sub_000120E0, small_glue_ratio_d8_dc, RET_ST0, small_writes_none },

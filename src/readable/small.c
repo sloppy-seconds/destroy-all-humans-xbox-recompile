@@ -34,6 +34,15 @@ void small_glue_const_7(void)  { g_eax = 7;    guest_return(0); }   /* 0x000C227
 void small_glue_const_13(void) { g_eax = 0x13; guest_return(0); }   /* 0x00163E20 */
 void small_glue_const_15(void) { g_eax = 0x15; guest_return(0); }   /* 0x00165040 */
 
+/* 0x0018D910: slot +0x14 of the DisplayRbTransforms vtable. The result is
+ * the constant 23; the retail class string supplies the name, not a gameplay guess. */
+static uint32_t display_rb_transforms_constant(void) { return 0x17; }
+void small_glue_display_rb_transforms_constant(void)
+{
+    g_eax = display_rb_transforms_constant();
+    guest_return(0);
+}
+
 /* 0x0004F510: returns this. */
 void small_glue_self(void) { g_eax = g_ecx; guest_return(0); }
 
