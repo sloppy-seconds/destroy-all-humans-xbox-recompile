@@ -1308,6 +1308,7 @@ void sub_00195BB0(void); void small_glue_compare_record_kind(void);
 void sub_00190C70(void); void small_glue_span_entry_kind_match(void);
 void sub_00190C00(void); void small_glue_span_table_value(void);
 void sub_0013F5C4(void); void small_glue_float_exponent_mask(void);
+void sub_0013F551(void); void small_glue_set_stack_float_control(void); int small_writes_stack_float_control(GuestRange *, int);
 void small_glue_addr_2fc(void);
 void small_glue_field_c_is(void);
 void small_glue_ratio_d8_dc(void);
@@ -6157,6 +6158,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00190C70u, "span_entry_kind_match", sub_00190C70, small_glue_span_entry_kind_match, RET_INT, small_writes_none },
     { 0x00190C00u, "span_table_value", sub_00190C00, small_glue_span_table_value, RET_INT, small_writes_none },
     { 0x0013F5C4u, "float_exponent_mask", sub_0013F5C4, small_glue_float_exponent_mask, RET_INT, small_writes_none },
+    { 0x0013F551u, "set_stack_float_control", sub_0013F551, small_glue_set_stack_float_control, RET_INT, small_writes_stack_float_control },
     { 0x00015440u, "addr_2fc", sub_00015440, small_glue_addr_2fc, RET_INT, small_writes_none },
     { 0x0010D060u, "field_c_is", sub_0010D060, small_glue_field_c_is, RET_INT, small_writes_none },
     { 0x000120E0u, "ratio_d8_dc", sub_000120E0, small_glue_ratio_d8_dc, RET_ST0, small_writes_none },

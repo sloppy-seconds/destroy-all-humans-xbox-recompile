@@ -166,6 +166,35 @@ void small_glue_span_table_value(void)
     guest_return(0);
 }
 
+typedef struct {
+    uint16_t saved_control;
+    uint16_t scratch;
+} StackControl;
+_Static_assert(offsetof(StackControl, scratch) == 2, "StackControl layout");
+
+static uint32_t set_stack_float_control(StackControl *arg)
+{
+    uint32_t bits = (uint32_t)arg->saved_control | ((uint32_t)arg->scratch << 16);
+    uint32_t control = (bits & 0x300u) | 0x7Fu;
+    arg->scratch = (uint16_t)control;
+    return control;
+}
+
+void small_glue_set_stack_float_control(void)
+{
+    StackControl *arg = GUEST(StackControl, g_esp + 4u);
+    uint32_t control = set_stack_float_control(arg);
+    g_edx = control; /* the original leaves the new control value in edx */
+    g_fp_control_word = (uint16_t)control;
+    guest_return(0);
+}
+
+int small_writes_stack_float_control(GuestRange *out, int max)
+{
+    return add_write_range(out, max, 0, g_esp + 4u + (uint32_t)offsetof(StackControl, scratch),
+                           sizeof(uint16_t));
+}
+
 static uint32_t float_exponent_mask(uint32_t bits)
 {
     uint32_t masked = bits & 0x7FF00000u;
