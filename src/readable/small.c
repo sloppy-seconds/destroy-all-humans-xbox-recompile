@@ -43,6 +43,28 @@ void small_glue_display_rb_transforms_constant(void)
     guest_return(0);
 }
 
+/* The two words delimit a span of eight-byte records. Keep the signed
+ * difference and its arithmetic shift: negative spans are meaningful. */
+typedef struct {
+    uint32_t first;
+    uint8_t unknown_0x04[0x0C];
+    uint32_t second;
+} SpanRecord;
+_Static_assert(offsetof(SpanRecord, second) == 0x10, "SpanRecord layout");
+
+static int32_t record_index_from_span(uint32_t self)
+{
+    const SpanRecord *record = GUEST(const SpanRecord, self);
+    int32_t difference = (int32_t)(record->first - record->second);
+    return difference >> 3;
+}
+
+void small_glue_record_index_from_span(void)
+{
+    g_eax = (uint32_t)record_index_from_span(g_ecx);
+    guest_return(0);
+}
+
 /* 0x0004F510: returns this. */
 void small_glue_self(void) { g_eax = g_ecx; guest_return(0); }
 
