@@ -3114,6 +3114,35 @@ void small_glue_always_false(void)
     guest_return(0);
 }
 
+enum { MIX_WORD_SHIFT = 5, MIX_BYTE_SHIFT = 2, MIX_WORD_BIAS = 0x20 };
+
+static uint32_t mix_byte_stream(uint32_t value, uint32_t source_va)
+{
+    const uint8_t *source = GUEST(const uint8_t, source_va);
+    const uint32_t step = (value | MIX_WORD_BIAS) >> MIX_WORD_SHIFT;
+    uint32_t remaining = value;
+    uint32_t result = value;
+
+    if (value < step)
+        return result;
+
+    for (uint32_t index = 0;;) {
+        uint32_t next = (result << MIX_WORD_SHIFT) + (result >> MIX_BYTE_SHIFT);
+        next += source[index++];
+        result ^= next;
+        remaining -= step;
+        if (remaining < step)
+            break;
+    }
+    return result;
+}
+
+void small_glue_mix_byte_stream(void)
+{
+    g_eax = mix_byte_stream(g_edx, g_eax);
+    guest_return(0);
+}
+
 /* 0x00076DA0: the address of the sub-object embedded at +0x64. */
 typedef struct { uint8_t unknown_0x00[0x64]; uint8_t child[1]; } HasEmbeddedChild;
 _Static_assert(offsetof(HasEmbeddedChild, child) == 0x64, "HasEmbeddedChild layout");
