@@ -7420,7 +7420,7 @@ static uint32_t class_235ca8_delete(uint32_t self, uint32_t flags)
     return destroy_and_free(STAND_IN_DESTROY_VA, self, flags);
 }
 
-static uint32_t class_236ab8_delete(uint32_t self, uint32_t flags)
+static uint32_t prop_base_delete(uint32_t self, uint32_t flags)
 {
     GUEST_U32(self) = VTABLE_236AB8;
     return destroy_and_free(CLASS_235D8C_DESTROY_VA, self, flags);
@@ -7437,17 +7437,17 @@ void classes_glue_class_235ca8_delete(void)
     guest_return(4);
 }
 
-void classes_glue_class_236ab8_delete(void)
+void classes_glue_prop_base_delete(void)
 {
     const uint32_t entry = g_esp, self = g_ecx, flags = guest_arg(0);
     g_esp = entry - 4u;
-    g_eax = class_236ab8_delete(self, flags);
+    g_eax = prop_base_delete(self, flags);
     g_esp = entry;
     guest_return(4);
 }
 
 /* the vtable, and the free when it is asked for */
-int classes_writes_class_236ab8_delete(GuestRange *out, int max)
+int classes_writes_prop_base_delete(GuestRange *out, int max)
 {
     const int n = add_write_range(out, max, 0, g_ecx, sizeof(uint32_t));
     return guest_arg(0) & 1u ? memory_free_writes(out, max, n, g_ecx) : n;

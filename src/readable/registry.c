@@ -2957,7 +2957,7 @@ void sub_000764C0(void); void classes_glue_polled_set_delete(void);
 void sub_00081490(void); void classes_glue_listener_with_list_delete(void);
 void sub_0007BF60(void); void classes_glue_class_22c738_delete(void);
 void sub_0010D4A0(void); void classes_glue_class_235ca8_delete(void);
-void sub_0011C820(void); void classes_glue_class_236ab8_delete(void); int classes_writes_class_236ab8_delete(GuestRange *, int);
+void sub_0011C820(void); void classes_glue_prop_base_delete(void); int classes_writes_prop_base_delete(GuestRange *, int);
 void sub_0011C6F0(void); void classes_glue_class_236ab8_construct(void);
 void sub_00068B50(void); void classes_glue_class_22afa4_delete(void);
 void sub_000665F0(void); void classes_glue_object_pair_table_delete(void);
@@ -6689,7 +6689,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00081490u, "listener_with_list_delete", sub_00081490, classes_glue_listener_with_list_delete, RET_INT, classes_writes_decline },
     { 0x0007BF60u, "class_22c738_delete", sub_0007BF60, classes_glue_class_22c738_delete, RET_INT, classes_writes_decline },
     { 0x0010D4A0u, "class_235ca8_delete", sub_0010D4A0, classes_glue_class_235ca8_delete, RET_INT, classes_writes_decline },
-    { 0x0011C820u, "class_236ab8_delete", sub_0011C820, classes_glue_class_236ab8_delete, RET_INT, classes_writes_class_236ab8_delete },
+    { 0x0011C820u, "prop_base_delete", sub_0011C820, classes_glue_prop_base_delete, RET_INT, classes_writes_prop_base_delete },
     { 0x0011C6F0u, "class_236ab8_construct", sub_0011C6F0, classes_glue_class_236ab8_construct, RET_INT, classes_writes_decline },
     { 0x00068B50u, "class_22afa4_delete", sub_00068B50, classes_glue_class_22afa4_delete, RET_INT, classes_writes_decline },
     { 0x000665F0u, "object_pair_table_delete", sub_000665F0, classes_glue_object_pair_table_delete, RET_INT, classes_writes_decline },

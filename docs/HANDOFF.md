@@ -1,4 +1,4 @@
-# Current state (2026-12-28)
+# Current state (2026-12-29)
 
 Branch `main`, local, not pushed. What is needed: `issues/`.
 
@@ -18,9 +18,10 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 
 ## Readable C
 
-**Totals: 3394 verified, 335 written, 1 claimed** (3730), updated 2026-12-28.
+**Totals: 3395 verified, 334 written, 1 claimed** (3730), updated 2026-12-29.
 
 - Finished verification snapshots are archived in `docs/HANDOFF-done.md`.
+- **Verified on 2026-12-29:** `0x0011C820` (`prop_base_delete`, renamed from the numeric-suffix name) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 2 calls, 0 mismatches, 0 skipped; break 2/2; on 2 calls, 0 mismatches. Replay passed 1/1 case in `farm_pk_cows_nh`; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x000FE860` (`script_safe_area_x`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 3 calls, 0 mismatches, 0 skipped; break 3/3; on 3 calls, 0 mismatches. Replay passed 2/2 cases in `farm_jetpack_ng`; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x000FE810` (`script_screen_height`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 4 calls, 0 mismatches, 0 skipped; break 4/4; on 4 calls, 0 mismatches. Replay passed 3/3 cases in `farm_jetpack_ng`; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x00100A60` (`script_controller_button`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 7398 calls, 0 mismatches, 0 skipped; break 7397/7397; on 7397 calls, 0 mismatches. Replay passed 12/12 cases; grade R3? with no findings.
