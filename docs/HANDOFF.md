@@ -21,11 +21,6 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 **Totals: 3383 verified, 346 written, 1 claimed** (3730), updated 2026-12-28.
 
 - Finished verification snapshots are archived in `docs/HANDOFF-done.md`.
-- **Verified on 2026-12-28:** `0x0013F84B` (`frnd`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 1,887,102 calls, 0 mismatches, 0 skipped; break 1,907,068/1,907,068; on 1,906,369 calls, 0 mismatches. Replay passed 20/21 cases with ST0 and stack depth compared; one unfaithful case was excluded. Grade R3? with no findings.
-- **Verified on 2026-12-28:** `0x0019F2B0` (`bitmap_clear_span`) passed the formal live gate on `farm_from_title` at 300 s: shadow 1 call, 0 mismatches, 0 skipped; break 1/1; on 1 call, 0 mismatches. Replay passed 1/1 cases; grade R3? with no findings.
-- **Verified on 2026-12-28:** `0x000FE710` (`gui_part_at_path`) passed the formal live gate on `farm_from_title` at 300 s: shadow 7537 calls, 0 mismatches, 0 skipped; break 7539/7539; on 7537 calls, 0 mismatches. Replay passed 13/13 cases; grade R3? with no findings. The CRT `strtok` state write is declared from the entry TLS slot, not a hard-coded address.
-- **Verified on 2026-12-28:** `0x000FA050` (`positive_angle_remainder`) passed the formal live gate on `farm_from_title` at 300 s: shadow 35 calls, 0 mismatches, 0 skipped; break 35/35; on 35 calls, 0 mismatches. Replay passed 6/6 cases; grade R3? with no findings.
-- **Verified on 2026-12-28:** `0x000F8750` (`gui_position`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 622 calls, 0 mismatches, 0 skipped; break 622/622; on 622 calls, 0 mismatches. Replay passed 9/9 cases with negative controls; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x000F8710` (`gui_number_or`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 455 calls, 0 mismatches, 0 skipped; break 455/455; on 455 calls, 0 mismatches. Replay passed 8/8 cases with negative controls; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x000F8800` (`gui_colour`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 20 calls, 0 mismatches, 0 skipped; break 20/20; on 20 calls, 0 mismatches. Replay passed 3/3 cases with negative controls; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x000FBCC0` (`widget_handler_push`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 116160 calls, 0 mismatches, 0 skipped; break 116137/116137; on 116182 calls, 0 mismatches. Replay passed 7/7 cases with negative controls; grade R3? with no findings.
@@ -68,6 +63,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 - **Still written but not verified:** `0x000FE780` (`screen_call`) and `0x000FF090` (`control_pressed_or_repeats`) replay 13/13 and 12/12, but `writes()` overflowed on 13/13 and 12/12 cases; live checks would skip them and fail past 1 in 10.
 - **Still written but not verified:** `0x000E5FF0` (`handle_owner_set_handle`) replays 16/16 with 0 too-big, but its 300 s `farm_from_title` shadow run had 45,789 calls, 0 mismatches, and 3 skipped calls; the shared release write set declines the unissued-owner teardown.
 - **Still written but not verified:** `0x000E3650` (`shared_object_copy`) replays 5/5 with 0 too-big, but its 300 s `farm_pk_cows` shadow run had 186 calls, 0 mismatches, and 7 skipped calls; stopped before break/on/reference/final PASS.
+- **Still written but not verified:** `0x0008C0D0` (`buffer_grow`) replayed 4/4 with 0 too-big, but a fresh 300 s `farm_from_title` shadow run recorded zero target calls; stopped before break/on/reference/final PASS.
 
 - **How they were checked** is in the manifest, routine by routine. `verified` means: the live gate, or a trace with its deliberately
   broken twin caught on every call; 0 mismatches and nothing skipped. A routine with one skipped call stays `written` (the user's

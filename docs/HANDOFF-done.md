@@ -1329,3 +1329,11 @@ there is nothing to pattern-match — read the addressing mode.
 - **HUD (040, taken over):** the blips use the script's `SetColourBlips*` colours (read
   from `0x5FF90`/`0xF8800`); the parked invented colours are dropped. The blip value is
   the energy meter, producer unported (row 5). Next: the right-hand green bar.
+
+# Finished readable-C verification snapshot (2026-12-28, initial)
+
+- **Verified on 2026-12-28:** `0x0013F84B` (`frnd`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 1,887,102 calls, 0 mismatches, 0 skipped; break 1,907,068/1,907,068; on 1,906,369 calls, 0 mismatches. Replay passed 20/21 cases with ST0 and stack depth compared; one unfaithful case was excluded. Grade R3? with no findings.
+- **Verified on 2026-12-28:** `0x0019F2B0` (`bitmap_clear_span`) passed the formal live gate on `farm_from_title` at 300 s: shadow 1 call, 0 mismatches, 0 skipped; break 1/1; on 1 call, 0 mismatches. Replay passed 1/1 cases; grade R3? with no findings.
+- **Verified on 2026-12-28:** `0x000FE710` (`gui_part_at_path`) passed the formal live gate on `farm_from_title` at 300 s: shadow 7537 calls, 0 mismatches, 0 skipped; break 7539/7539; on 7537 calls, 0 mismatches. Replay passed 13/13 cases; grade R3? with no findings. The CRT `strtok` state write is declared from the entry TLS slot, not a hard-coded address.
+- **Verified on 2026-12-28:** `0x000FA050` (`positive_angle_remainder`) passed the formal live gate on `farm_from_title` at 300 s: shadow 35 calls, 0 mismatches, 0 skipped; break 35/35; on 35 calls, 0 mismatches. Replay passed 6/6 cases; grade R3? with no findings.
+- **Verified on 2026-12-28:** `0x000F8750` (`gui_position`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 622 calls, 0 mismatches, 0 skipped; break 622/622; on 622 calls, 0 mismatches. Replay passed 9/9 cases with negative controls; grade R3? with no findings.
