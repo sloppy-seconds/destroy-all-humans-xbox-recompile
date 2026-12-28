@@ -2670,15 +2670,15 @@ _Static_assert(offsetof(HasTypeRecord1C, type_record) == 0x1C, "HasTypeRecord1C 
 _Static_assert(offsetof(TypeFlags198, flags) == 0x198, "TypeFlags198 layout");
 enum { TYPE_FLAG_BIT_3 = 1u << 3 };
 
-static bool type_flag_3_clear(const HasTypeRecord1C *o)
+static bool type_flag_bit_clear(const HasTypeRecord1C *o)
 {
     return !(GUEST(const TypeFlags198, o->type_record)->flags & TYPE_FLAG_BIT_3);
 }
 
 /* the whole of eax is the answer, 0 or 1 */
-void small_glue_type_flag_3_clear(void)
+void small_glue_type_flag_bit_clear(void)
 {
-    g_eax = type_flag_3_clear(GUEST(const HasTypeRecord1C, g_ecx));
+    g_eax = type_flag_bit_clear(GUEST(const HasTypeRecord1C, g_ecx));
     guest_return(0);
 }
 

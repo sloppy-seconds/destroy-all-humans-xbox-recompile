@@ -1870,7 +1870,7 @@ void hash_glue_target_in_sight(void)
 #define AIM_PITCH_VA           0x00081820u
 #define AIM_AS_IT_FACES_VA     0x00081A50u   /* thiscall () -> al: is_of_kind_00679937 */
 #define AIM_ON_FOOT_VA         0x00082550u   /* thiscall () -> al: fields_30_34_equal */
-#define AIM_NOT_FLAGGED_VA     0x0008C190u   /* thiscall () -> al: type_flag_3_clear */
+#define AIM_NOT_FLAGGED_VA     0x0008C190u   /* thiscall () -> al: type_flag_bit_clear */
 #define AIM_HOLDER_REF_VA      0x000A7490u   /* thiscall (out) -> out: target_holder_ref */
 #define AIM_HOLDER_POINT_VA    0x000A7460u   /* thiscall (out) -> al: whether it has one */
 #define AIM_REF_COPY_VA        0x000A7050u   /* thiscall (from): all 20 bytes */

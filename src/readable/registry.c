@@ -1335,7 +1335,7 @@ void small_glue_is_message_136380(void);
 void sub_00136C90(void); void small_glue_is_message_136c90(void);
 void sub_00133B20(void); void small_glue_is_message_133b20(void);
 void sub_00135970(void); void small_glue_is_message_135970(void);
-void sub_0008C190(void); void small_glue_type_flag_3_clear(void);
+void sub_0008C190(void); void small_glue_type_flag_bit_clear(void);
 void matrix_glue_box_support_vertex(void);
 void objects_glue_quad_buffer_add(void);
 void objects_glue_quad_buffer_add_1colour(void);
@@ -6218,7 +6218,7 @@ static const ReadableRoutine k_routines[] = {
     { 0x00136C90u, "is_message_136c90", sub_00136C90, small_glue_is_message_136c90, RET_INT, small_writes_none },
     { 0x00133B20u, "is_message_133b20", sub_00133B20, small_glue_is_message_133b20, RET_INT, small_writes_none },
     { 0x00135970u, "is_message_135970", sub_00135970, small_glue_is_message_135970, RET_INT, small_writes_none },
-    { 0x0008C190u, "type_flag_3_clear", sub_0008C190, small_glue_type_flag_3_clear, RET_INT, small_writes_none },
+    { 0x0008C190u, "type_flag_bit_clear", sub_0008C190, small_glue_type_flag_bit_clear, RET_INT, small_writes_none },
     { 0x000B6FF0u, "box_bounds_vectors", sub_000B6FF0, matrix_glue_box_bounds_vectors, RET_INT, matrix_writes_box_bounds_vectors },
     { 0x000B70B0u, "box_world_bounds", sub_000B70B0, matrix_glue_box_world_bounds, RET_INT, matrix_writes_arg2_box },
     { 0x000B70E0u, "box_support_vertex", sub_000B70E0, matrix_glue_box_support_vertex, RET_INT, matrix_writes_arg1_vec4 },
