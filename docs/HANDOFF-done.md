@@ -6,6 +6,11 @@ when they stop being current (AGENTS.md rule 14). Read the live file first; come
 here only for how something was decided or what was already ruled out.
 -->
 
+# Finished readable-C verification snapshot (2026-12-29, look routines)
+
+- **Verified on 2026-12-29:** `0x0010F6D0` (`look_tracks_step`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 25,134 calls, 0 mismatches, 0 skipped; break 26,210/26,210; on 18,292 calls, 0 mismatches. No stored replay cases were available; grade R3? with no findings.
+- **Verified on 2026-12-29:** `0x0010F880` (`look_sets_sample`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 12,893 calls, 0 mismatches, 0 skipped; break 13,320/13,320; on 9,421 calls, 0 mismatches. No stored replay cases were available; grade R3? with no findings.
+
 # Finished readable-C verification snapshot (2026-12-27, further)
 
 - **Verified on 2026-12-27:** `0x00197A50` (`linked_float_lookup`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 2525 calls, 0 mismatches, 0 skipped; break 2525/2525; on 2525 calls, 0 mismatches. Replay passed 12/12 cases; grade R3? with no findings.
