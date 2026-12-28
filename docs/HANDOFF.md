@@ -21,7 +21,6 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 **Totals: 3385 verified, 344 written, 1 claimed** (3730), updated 2026-12-28.
 
 - Finished verification snapshots are archived in `docs/HANDOFF-done.md`.
-- **Verified on 2026-12-28:** `0x000F8710` (`gui_number_or`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 455 calls, 0 mismatches, 0 skipped; break 455/455; on 455 calls, 0 mismatches. Replay passed 8/8 cases with negative controls; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x000F8800` (`gui_colour`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 20 calls, 0 mismatches, 0 skipped; break 20/20; on 20 calls, 0 mismatches. Replay passed 3/3 cases with negative controls; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x000FBCC0` (`widget_handler_push`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 116160 calls, 0 mismatches, 0 skipped; break 116137/116137; on 116182 calls, 0 mismatches. Replay passed 7/7 cases with negative controls; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x000D22D0` (`volume_from_millibels`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 48114 calls, 0 mismatches, 0 skipped; break 48046/48046; on 47982 calls, 0 mismatches. Replay passed 8/8 cases with ST0 and negative controls; grade R3? with no findings.
@@ -68,6 +67,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 - **Still written but not verified:** `0x0008C0D0` (`buffer_grow`) replayed 4/4 with 0 too-big, but a fresh 300 s `farm_from_title` shadow run recorded zero target calls; stopped before break/on/reference/final PASS.
 - **Still written but not verified:** `0x0008C0B0` (`block_zero_init`) replayed 1/1 with 0 too-big, but a fresh 300 s `farm_from_title` shadow run recorded zero target calls; stopped before break/on/reference/final PASS.
 - **Still written but not verified:** `0x000D5200` (`mem_copy`) replayed 15/15 with 0 too-big, but its 300 s `farm_pk_cows` shadow run had 3,985,818 calls, 0 mismatches, and 6 skipped calls; stopped before break/on/reference/final PASS.
+- **Still written but not verified:** `0x000F8CF0` (`list_erase_range`) replayed 4/4, but `writes()` overflowed on 1 of 4 cases (25%, above the 10% live skip allowance); no live gate was launched.
 
 - **How they were checked** is in the manifest, routine by routine. `verified` means: the live gate, or a trace with its deliberately
   broken twin caught on every call; 0 mismatches and nothing skipped. A routine with one skipped call stays `written` (the user's
