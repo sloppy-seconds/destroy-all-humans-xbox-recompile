@@ -2861,7 +2861,36 @@
     {"va": "0x000FF220", "state": "verified", "owner": "claude", "claimed": "2026-12-24", "name": "record_248_set_row_third", "file": "src/readable/records.c", "convention": "thiscall (row, float); ret 8", "summary": "set the third word of a row of a 248-byte record", "verified": {"calls": 2, "mismatches": 0, "skipped": 0, "route": "farm_pk_cows", "window_s": 420, "date": "2026-12-25"}},
     {"va": "0x0010DC10", "state": "verified", "owner": "claude", "claimed": "2026-12-24", "name": "vertex_part_end3", "file": "src/readable/vertex.c", "convention": "thiscall; plain ret", "summary": "the end of the first seven parts of a vertex, or 0 without part 7", "verified": {"calls": 2, "mismatches": 0, "skipped": 0, "route": "farm_pk_cows", "window_s": 420, "date": "2026-12-25"}},
     {"va": "0x0010DD70", "state": "verified", "owner": "claude", "claimed": "2026-12-24", "name": "vertex_part6_store", "file": "src/readable/vertex.c", "convention": "thiscall (value by address); ret 4", "summary": "store a 20-byte value as part 6 of a vertex", "verified": {"calls": 2, "mismatches": 0, "skipped": 0, "route": "farm_pk_cows", "window_s": 420, "date": "2026-12-25"}},
-    {"va": "0x0010ECE0", "state": "written", "owner": "claude", "claimed": "2026-12-24", "name": "angle_turn_towards", "file": "src/readable/vecmath.c", "convention": "(from, to, step) floats; ret 0xC; ST0", "summary": "turn an angle towards another by at most a step, the shorter way"},
+    {
+      "va": "0x0010ECE0",
+      "state": "verified",
+      "owner": "pi",
+      "claimed": "2026-12-29",
+      "name": "angle_turn_towards",
+      "file": "src/readable/vecmath.c",
+      "convention": "(from, to, step) floats; ret 0xC; ST0",
+      "summary": "turn an angle towards another by at most a step, the shorter way",
+      "grade": "R3?",
+      "replay": {
+        "cases": 1,
+        "mismatches": 0,
+        "route": "farm_pk_cows_angle_turn",
+        "date": "2026-12-29"
+      },
+      "verified": {
+        "calls": 1,
+        "mismatches": 0,
+        "skipped": 0,
+        "route": "farm_pk_cows",
+        "window_s": 300,
+        "date": "2026-12-29",
+        "method": "live shadow/break/on",
+        "break_calls": 1,
+        "break_mismatches": 1,
+        "on_calls": 1,
+        "on_mismatches": 0
+      }
+    },
     {"va": "0x00109FA0", "state": "verified", "owner": "claude", "claimed": "2026-12-24", "name": "list_ac_remove", "file": "src/readable/containers.c", "convention": "thiscall (value); ret 4", "summary": "take the first match of a dword out of the list at +0xAC", "verified": {"calls": 2362, "mismatches": 0, "skipped": 0, "route": "farm_zap_cows", "window_s": 420, "date": "2026-12-25"}},
     {"va": "0x0010A260", "state": "verified", "owner": "claude", "claimed": "2026-12-24", "name": "list_ac_append", "file": "src/readable/containers.c", "convention": "thiscall (value); ret 4", "summary": "put a dword at the end of the list at +0xAC", "verified": {"calls": 2362, "mismatches": 0, "skipped": 0, "route": "farm_zap_cows", "window_s": 420, "date": "2026-12-25"}},
     {"va": "0x0010C650", "state": "verified", "owner": "claude", "claimed": "2026-12-24", "name": "array28_insert", "file": "src/readable/containers.c", "convention": "thiscall (place out, place, value by address); ret 0xC", "summary": "insert a 28-byte element in an array", "verified": {"calls": 1, "mismatches": 0, "skipped": 0, "route": "farm_jetpack", "window_s": 300, "date": "2026-12-25"}},

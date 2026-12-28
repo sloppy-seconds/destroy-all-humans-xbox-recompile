@@ -1372,3 +1372,11 @@ there is nothing to pattern-match — read the addressing mode.
 # Finished readable-C verification snapshot (2026-12-28, fourth)
 
 - **Verified on 2026-12-28:** `0x000FE860` (`script_safe_area_x`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 3 calls, 0 mismatches, 0 skipped; break 3/3; on 3 calls, 0 mismatches. Replay passed 2/2 cases in `farm_jetpack_ng`; grade R3? with no findings.
+
+# Finished readable-C verification snapshot (2026-12-29, angle and vecmath)
+
+- **Verified on 2026-12-29:** `0x0010ECE0` (`angle_turn_towards`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 1 call, 0 mismatches, 0 skipped; break 1/1; on 1 call, 0 mismatches. Fresh replay capture passed 1/1 case; grade R3? with no findings.
+- **Verified on 2026-12-28:** `0x00168690` (`vec4_replace_below`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 792 calls, 0 mismatches, 0 skipped; break 792/792; on 726 calls, 0 mismatches. Fresh replay capture passed 10/10 cases; grade R3? with no findings.
+- **Verified on 2026-12-28:** `0x00168640` (`vec4_inverse_sqrt_lanes`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 792 calls, 0 mismatches, 0 skipped; break 726/726; on 726 calls, 0 mismatches. Fresh replay capture passed 10/10 cases; grade R3? with no findings.
+- **Verified on 2026-12-28:** `0x00095700` (`sorted_words_find`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 10 calls, 0 mismatches, 0 skipped; break 8/8; on 9 calls, 0 mismatches. Fresh replay capture passed 3 usable cases with 1 unfaithful snapshot excluded; grade R3? with no findings.
+- **Verified on 2026-12-28:** `0x00095640` (`hash_find_address`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 7 calls, 0 mismatches, 0 skipped; break 13/13; on 8 calls, 0 mismatches. Fresh replay capture passed 4/4 cases; grade R3? with no findings.

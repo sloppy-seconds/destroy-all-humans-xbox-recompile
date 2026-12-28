@@ -18,7 +18,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 
 ## Readable C
 
-**Totals: 3399 verified, 330 written, 1 claimed** (3730), updated 2026-12-29.
+**Totals: 3400 verified, 329 written, 1 claimed** (3730), updated 2026-12-29.
 
 - Finished verification snapshots are archived in `docs/HANDOFF-done.md`.
 - **Verified on 2026-12-28:** `0x000FE810` (`script_screen_height`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 4 calls, 0 mismatches, 0 skipped; break 4/4; on 4 calls, 0 mismatches. Replay passed 3/3 cases in `farm_jetpack_ng`; grade R3? with no findings.
@@ -65,10 +65,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 - **Still written but not verified:** `0x0002FAF0` (`value_list_remove`) builds at R3? with no findings, but its fresh 300 s `farm_scan_cows` capture recorded zero target cases and no replay store; no replay or live verification was accepted.
 - **Still written but not verified:** `0x000E3080` (`object_sets_keep`) replayed 10/10 on `farm_jetpack_nf`, but its 300 s `farm_pk_cows` shadow had 758 calls, 0 mismatches, and 1 skipped call; stopped before break/on/reference/final PASS.
 - **Still written but not verified:** `0x000FBC30` (`part_wait_over`) replayed 12/12 and 18/18 on two stored corpora, but its direct callee `0x000D83E0` executes `rdtsc` before `allmul`/`alldiv`; no clean live-gate candidate.
-- **Verified on 2026-12-28:** `0x00168690` (`vec4_replace_below`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 792 calls, 0 mismatches, 0 skipped; break 792/792; on 726 calls, 0 mismatches. Fresh replay capture passed 10/10 cases; grade R3? with no findings.
-- **Verified on 2026-12-28:** `0x00168640` (`vec4_inverse_sqrt_lanes`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 792 calls, 0 mismatches, 0 skipped; break 726/726; on 726 calls, 0 mismatches. Fresh replay capture passed 10/10 cases; grade R3? with no findings.
-- **Verified on 2026-12-28:** `0x00095700` (`sorted_words_find`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 10 calls, 0 mismatches, 0 skipped; break 8/8; on 9 calls, 0 mismatches. Fresh replay capture passed 3 usable cases with 1 unfaithful snapshot excluded; grade R3? with no findings.
-- **Verified on 2026-12-28:** `0x00095640` (`hash_find_address`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 7 calls, 0 mismatches, 0 skipped; break 13/13; on 8 calls, 0 mismatches. Fresh replay capture passed 4/4 cases; grade R3? with no findings.
+- **Verified on 2026-12-29:** `0x0010ECE0` (`angle_turn_towards`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 1 call, 0 mismatches, 0 skipped; break 1/1; on 1 call, 0 mismatches. Fresh replay capture passed 1/1 case; grade R3? with no findings.
 
 - **How they were checked** is in the manifest, routine by routine. `verified` means: the live gate, or a trace with its deliberately
   broken twin caught on every call; 0 mismatches and nothing skipped. A routine with one skipped call stays `written` (the user's
