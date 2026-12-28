@@ -18,7 +18,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 
 ## Readable C
 
-**Totals: 3370 verified, 359 written, 1 claimed** (3730), updated 2026-12-28.
+**Totals: 3371 verified, 358 written, 1 claimed** (3730), updated 2026-12-28.
 
 - Finished verification snapshots are archived in `docs/HANDOFF-done.md`.
 - **Verified on 2026-12-28:** `0x0013F84B` (`frnd`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 1,887,102 calls, 0 mismatches, 0 skipped; break 1,907,068/1,907,068; on 1,906,369 calls, 0 mismatches. Replay passed 20/21 cases with ST0 and stack depth compared; one unfaithful case was excluded. Grade R3? with no findings.
@@ -46,6 +46,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 - **Verified on 2026-12-28:** `0x0010C6D0` (`track_player_list_start`) passed the formal live gate on `farm_jetpack` at 300 s: shadow 15 calls, 0 mismatches, 0 skipped; break 15/15; on 15 calls, 0 mismatches. Replay passed 4/4 cases; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x0012F770` (`ragdoll_velocity`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 1265 calls, 0 mismatches, 0 skipped; break 1304/1304; on 1305 calls, 0 mismatches. Replay passed 11/11 cases; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x0012F830` (`ragdoll_spin`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 834 calls, 0 mismatches, 0 skipped; break 834/834; on 834 calls, 0 mismatches. Replay passed 10/10 cases; grade R3? with no findings.
+- **Verified on 2026-12-28:** `0x001064E0` (`prop_spots_place`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 179 calls, 0 mismatches, 0 skipped; break 178/178; on 177 calls, 0 mismatches. Replay passed 8/8 cases; grade R3? with no findings.
 - **Still written but not verified:** `0x000956B0` (`listener_queue_of`) builds at R3?, but no replay cases were captured on `farm_scan_cows`, `farm_from_title`, or `farm_jetpack`, including caller-aware and nested-capture attempts; live verification has not run.
 - **Still written but not verified:** `0x00076DA0` (`embedded_child_address`) builds at R3?, but the `farm_from_title` capture completed all 23 steps with zero target cases; the older coverage count is not verification and no live run was accepted.
 - **Still written but not verified:** `0x00081C80` (`special_value_lookup`) builds at R3?, but its `farm_pk_cows` capture recorded zero target cases; the combined coverage ranking was from another route, so no live run was accepted.
