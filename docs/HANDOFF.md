@@ -18,7 +18,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 
 ## Readable C
 
-**Totals: 3397 verified, 332 written, 1 claimed** (3730), updated 2026-12-29.
+**Totals: 3399 verified, 330 written, 1 claimed** (3730), updated 2026-12-29.
 
 - Finished verification snapshots are archived in `docs/HANDOFF-done.md`.
 - **Verified on 2026-12-28:** `0x000FE810` (`script_screen_height`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 4 calls, 0 mismatches, 0 skipped; break 4/4; on 4 calls, 0 mismatches. Replay passed 3/3 cases in `farm_jetpack_ng`; grade R3? with no findings.
