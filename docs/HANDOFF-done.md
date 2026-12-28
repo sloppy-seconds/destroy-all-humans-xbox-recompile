@@ -1360,3 +1360,8 @@ there is nothing to pattern-match — read the addressing mode.
 - **Verified on 2026-12-28:** `0x0009C330` (`current_state_id`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 33,964 calls, 0 mismatches, 0 skipped; break 33,976/33,976; on 33,964 calls, 0 mismatches. Fresh replay capture passed 16/16 cases; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x0008C190` (`type_flag_bit_clear`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 11,922 calls, 0 mismatches, 0 skipped; break 11,922/11,922; on 11,918 calls, 0 mismatches. Fresh replay capture passed 14/14 cases; grade R3? with no findings after renaming to avoid the numeric-suffix finding.
 - **Verified on 2026-12-28:** `0x000D4960` (`vec4_multiply_lanes`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 15,660 calls, 0 mismatches, 0 skipped; break 24,442/24,442; on 15,430 calls, 0 mismatches. Fresh replay capture passed 15/15 cases; grade R3? with no findings.
+
+# Finished readable-C verification snapshot (2026-12-29)
+
+- **Verified on 2026-12-29:** `0x0011C820` (`prop_base_delete`, renamed from the numeric-suffix name) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 2 calls, 0 mismatches, 0 skipped; break 2/2; on 2 calls, 0 mismatches. Replay passed 1/1 case in `farm_pk_cows_nh`; grade R3? with no findings.
+- **Verified on 2026-12-29:** `0x000DDE30` (`resource_cache_construct`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 5 calls, 0 mismatches, 0 skipped; break 5/5; on 5 calls, 0 mismatches. Replay passed 3/3 in `farm_jetpack_nf` and 2/2 in `farm_pk_cows_shape_extra`, with 0 undeclared and 0 too-big; grade R3? with no findings.
