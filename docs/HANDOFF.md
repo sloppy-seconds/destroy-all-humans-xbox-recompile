@@ -67,6 +67,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 - **Still written but not verified:** `0x000E3650` (`shared_object_copy`) replays 5/5 with 0 too-big, but its 300 s `farm_pk_cows` shadow run had 186 calls, 0 mismatches, and 7 skipped calls; stopped before break/on/reference/final PASS.
 - **Still written but not verified:** `0x0008C0D0` (`buffer_grow`) replayed 4/4 with 0 too-big, but a fresh 300 s `farm_from_title` shadow run recorded zero target calls; stopped before break/on/reference/final PASS.
 - **Still written but not verified:** `0x0008C0B0` (`block_zero_init`) replayed 1/1 with 0 too-big, but a fresh 300 s `farm_from_title` shadow run recorded zero target calls; stopped before break/on/reference/final PASS.
+- **Still written but not verified:** `0x000D5200` (`mem_copy`) replayed 15/15 with 0 too-big, but its 300 s `farm_pk_cows` shadow run had 3,985,818 calls, 0 mismatches, and 6 skipped calls; stopped before break/on/reference/final PASS.
 
 - **How they were checked** is in the manifest, routine by routine. `verified` means: the live gate, or a trace with its deliberately
   broken twin caught on every call; 0 mismatches and nothing skipped. A routine with one skipped call stays `written` (the user's
