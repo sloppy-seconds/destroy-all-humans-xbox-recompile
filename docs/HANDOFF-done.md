@@ -6,6 +6,18 @@ when they stop being current (AGENTS.md rule 14). Read the live file first; come
 here only for how something was decided or what was already ruled out.
 -->
 
+# Finished readable-C verification snapshot (2026-12-27, continued)
+
+- **Verified on 2026-12-27:** `0x0013F5C4` (`float_exponent_mask`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 9699 calls, 0 mismatches, 0 skipped; break 9676/9676; on 9396 calls, 0 mismatches. Replay passed 14/14 cases; grade R3? with no findings.
+- **Verified on 2026-12-27:** `0x0013F551` (`set_stack_float_control`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 68949 calls, 0 mismatches, 0 skipped; break 68832/68832; on 68810 calls, 0 mismatches. Replay passed 17/17 cases; grade R3? with no findings.
+- **Verified on 2026-12-27:** `0x000B6B70` (`lowest_bit_index`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 10278 calls, 0 mismatches, 0 skipped; break 10278/10278; on 10273 calls, 0 mismatches. Replay passed 14/14 cases; grade R3? with no findings.
+- **Verified on 2026-12-27:** `0x00195B90` (`power_of_two_at_least`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 3604 calls, 0 mismatches, 0 skipped; break 3604/3604; on 3604 calls, 0 mismatches. Replay passed 12/12 cases; grade R3? with no findings.
+- **Verified on 2026-12-27:** `0x0013F420` (`zero_float_result`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 9334 calls, 0 mismatches, 0 skipped; break 9334/9334; on 9334 calls, 0 mismatches. Replay passed 14/14 cases; grade R3? with no findings.
+- **Verified on 2026-12-27:** `0x00197670` (`mix_byte_stream`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 166977 calls, 0 mismatches, 0 skipped; break 166977/166977; on 166985 calls, 0 mismatches. Replay passed 18/18 cases; grade R3? with no findings.
+- **Verified on 2026-12-27:** `0x00190B00` (`remove_span_entry`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 48080 calls, 0 mismatches, 0 skipped; break 48082/48082; on 48082 calls, 0 mismatches. Replay passed 16/16 cases; grade R3? with no findings.
+- **Verified on 2026-12-27:** `0x001913F0` (`append_indexed_value`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 803 calls, 0 mismatches, 0 skipped; break 803/803; on 803 calls, 0 mismatches. Replay passed 10/10 cases; grade R3? with no findings.
+- **Verified on 2026-12-27:** `0x00198910` (`accumulate_weighted_value`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 2563 calls, 0 mismatches, 0 skipped; break 2563/2563; on 2563 calls, 0 mismatches. Replay passed 12/12 cases; grade R3? with no findings.
+
 # Finished readable-C verification snapshot (2026-12-27)
 
 - **Verified on 2026-12-27:** `0x0018A4F0` (`simulated_proxy_shape`) passed the formal live gate on `farm_zap_cows+extended-fire` at 700 s: shadow 232 calls, 0 mismatches, 0 skipped; break 690/690; on 1790 calls, 0 mismatches. Its extra replay corpus had 7 usable passing cases and 1 unfaithful case excluded.
