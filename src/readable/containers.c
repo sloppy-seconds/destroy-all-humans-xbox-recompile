@@ -3203,16 +3203,16 @@ int containers_writes_destroy_226e60(GuestRange *out, int max)
 #define VTABLE_22803C     0x0022803Cu
 #define DESTROY_226E60_VA 0x0001AF40u
 
-static uint32_t destroy_22803c(uint32_t self)
+static uint32_t array_owner_derived_delete(uint32_t self)
 {
     GUEST(ArrayOwner226E60, self)->vtable = VTABLE_22803C;
     return guest_thiscall(DESTROY_226E60_VA, self, 0, NULL);
 }
 
 /* thiscall, no arguments; the base's destructor is a tail jump */
-void containers_glue_destroy_22803c(void)
+void containers_glue_array_owner_derived_delete(void)
 {
-    g_eax = destroy_22803c(g_ecx);
+    g_eax = array_owner_derived_delete(g_ecx);
     guest_return(0);
 }
 
@@ -3251,7 +3251,7 @@ static uint32_t state_with_part_delete(uint32_t self, uint32_t flags)
     return state_delete(self, flags);
 }
 
-static uint32_t state_227fe8_delete(uint32_t self, uint32_t flags)
+static uint32_t state_with_part_vtables_delete(uint32_t self, uint32_t flags)
 {
     StateWithPart *state = GUEST(StateWithPart, self);
     state->vtable = VTABLE_227FE8;
@@ -3263,7 +3263,7 @@ static uint32_t state_227fe8_delete(uint32_t self, uint32_t flags)
 /* All three: thiscall, one stack argument (the delete flags); ret 4; the object. */
 void containers_glue_state_delete(void)           { g_eax = state_delete(g_ecx, guest_arg(0)); guest_return(4); }
 void containers_glue_state_with_part_delete(void) { g_eax = state_with_part_delete(g_ecx, guest_arg(0)); guest_return(4); }
-void containers_glue_state_227fe8_delete(void)    { g_eax = state_227fe8_delete(g_ecx, guest_arg(0)); guest_return(4); }
+void containers_glue_state_with_part_vtables_delete(void)    { g_eax = state_with_part_vtables_delete(g_ecx, guest_arg(0)); guest_return(4); }
 
 /* What the base's destructor writes (its object is this one, still in ecx), then the one
  * free: the destructor itself frees nothing. */
@@ -5654,7 +5654,7 @@ void containers_glue_character_owned_objects_clear(void)
 }
 
 /* 0x00028560: the deleting destructor of the classes that add nothing to the 0x0022803C one
- * (destroy_22803c, above); four vtables hold it. */
+ * (array_owner_derived_delete, above); four vtables hold it. */
 #define DESTROY_22803C_VA 0x000299B0u
 
 static uint32_t state_22803c_delete(uint32_t self, uint32_t flags)

@@ -4145,11 +4145,11 @@ void sub_000CFB60(void); void objects_glue_destroy_232a14(void); int objects_wri
 void sub_0008AD10(void); void containers_glue_sorted_pair_table_find(void); int containers_writes_sorted_pair_table_find(GuestRange *, int);
 void sub_00094D00(void); void containers_glue_inline_array24_clear(void); int containers_writes_inline_array24_clear(GuestRange *, int);
 void sub_0001AF40(void); void containers_glue_destroy_226e60(void); int containers_writes_destroy_226e60(GuestRange *, int);
-void sub_000299B0(void); void containers_glue_destroy_22803c(void);
+void sub_000299B0(void); void containers_glue_array_owner_derived_delete(void);
 void sub_00028560(void); void containers_glue_state_22803c_delete(void);
 void sub_0001C630(void); void containers_glue_state_delete(void); int containers_writes_state_delete(GuestRange *, int);
 void sub_0001C260(void); void containers_glue_state_with_part_delete(void); int containers_writes_state_with_part_delete(GuestRange *, int);
-void sub_00029480(void); void containers_glue_state_227fe8_delete(void);
+void sub_00029480(void); void containers_glue_state_with_part_vtables_delete(void);
 void sub_00139470(void); void objects_glue_lua_is_userdata(void); int objects_writes_none(GuestRange *, int);
 void sub_001393F0(void); void objects_glue_lua_is_function(void); int objects_writes_none(GuestRange *, int);
 void sub_000D7430(void); void geometry_glue_oriented_box_set(void); int geometry_writes_oriented_box_set(GuestRange *, int);
@@ -7486,11 +7486,11 @@ static const ReadableRoutine k_routines[] = {
     { 0x0008AD10u, "sorted_pair_table_find", sub_0008AD10, containers_glue_sorted_pair_table_find, RET_INT, containers_writes_sorted_pair_table_find },
     { 0x00094D00u, "inline_array24_clear", sub_00094D00, containers_glue_inline_array24_clear, RET_INT, containers_writes_inline_array24_clear },
     { 0x0001AF40u, "destroy_226e60", sub_0001AF40, containers_glue_destroy_226e60, RET_INT, containers_writes_destroy_226e60 },
-    { 0x000299B0u, "destroy_22803c", sub_000299B0, containers_glue_destroy_22803c, RET_INT, containers_writes_destroy_226e60 },
+    { 0x000299B0u, "array_owner_derived_delete", sub_000299B0, containers_glue_array_owner_derived_delete, RET_INT, containers_writes_destroy_226e60 },
     { 0x00028560u, "state_22803c_delete", sub_00028560, containers_glue_state_22803c_delete, RET_INT, containers_writes_state_delete },
     { 0x0001C630u, "state_delete", sub_0001C630, containers_glue_state_delete, RET_INT, containers_writes_state_delete },
     { 0x0001C260u, "state_with_part_delete", sub_0001C260, containers_glue_state_with_part_delete, RET_INT, containers_writes_state_with_part_delete },
-    { 0x00029480u, "state_227fe8_delete", sub_00029480, containers_glue_state_227fe8_delete, RET_INT, containers_writes_state_with_part_delete },
+    { 0x00029480u, "state_with_part_vtables_delete", sub_00029480, containers_glue_state_with_part_vtables_delete, RET_INT, containers_writes_state_with_part_delete },
     { 0x00139470u, "lua_is_userdata", sub_00139470, objects_glue_lua_is_userdata, RET_INT, objects_writes_none },
     { 0x001393F0u, "lua_is_function", sub_001393F0, objects_glue_lua_is_function, RET_INT, objects_writes_none },
     { 0x000D7430u, "oriented_box_set", sub_000D7430, geometry_glue_oriented_box_set, RET_INT, geometry_writes_oriented_box_set },
