@@ -18,7 +18,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 
 ## Readable C
 
-**Totals: 3390 verified, 339 written, 1 claimed** (3730), updated 2026-12-28.
+**Totals: 3391 verified, 338 written, 1 claimed** (3730), updated 2026-12-28.
 
 - Finished verification snapshots are archived in `docs/HANDOFF-done.md`.
 - **Verified on 2026-12-28:** `0x000FE860` (`script_safe_area_x`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 3 calls, 0 mismatches, 0 skipped; break 3/3; on 3 calls, 0 mismatches. Replay passed 2/2 cases in `farm_jetpack_ng`; grade R3? with no findings.
@@ -58,6 +58,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 - **Still written but not verified:** `0x000D5200` (`mem_copy`) replayed 15/15 with 0 too-big, but its 300 s `farm_pk_cows` shadow run had 3,985,818 calls, 0 mismatches, and 6 skipped calls; stopped before break/on/reference/final PASS.
 - **Still written but not verified:** `0x000F8CF0` (`list_erase_range`) replayed 4/4, but `writes()` overflowed on 1 of 4 cases (25%, above the 10% live skip allowance); no live gate was launched.
 - **Still written but not verified:** `0x00168600` (`lanes_above_threshold`) builds at R3? with no findings, but the 300 s `farm_from_title` capture completed the route with zero target cases and no replay store; no live gate was launched.
+- **Verified on 2026-12-28:** `0x00168690` (`vec4_replace_below`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 792 calls, 0 mismatches, 0 skipped; break 792/792; on 726 calls, 0 mismatches. Fresh replay capture passed 10/10 cases; grade R3? with no findings.
 
 - **How they were checked** is in the manifest, routine by routine. `verified` means: the live gate, or a trace with its deliberately
   broken twin caught on every call; 0 mismatches and nothing skipped. A routine with one skipped call stays `written` (the user's
