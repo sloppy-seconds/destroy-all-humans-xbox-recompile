@@ -18,7 +18,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 
 ## Readable C
 
-**Totals: 3389 verified, 340 written, 1 claimed** (3730), updated 2026-12-28.
+**Totals: 3390 verified, 339 written, 1 claimed** (3730), updated 2026-12-28.
 
 - Finished verification snapshots are archived in `docs/HANDOFF-done.md`.
 - **Verified on 2026-12-28:** `0x000FE860` (`script_safe_area_x`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 3 calls, 0 mismatches, 0 skipped; break 3/3; on 3 calls, 0 mismatches. Replay passed 2/2 cases in `farm_jetpack_ng`; grade R3? with no findings.
@@ -54,6 +54,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 - **Verified on 2026-12-28:** `0x000C4600` (`island_pair_wait`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 2 calls, 0 mismatches, 0 skipped; break 2/2; on 2 calls, 0 mismatches. Replay passed 1/1 case; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x0009C330` (`current_state_id`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 33,964 calls, 0 mismatches, 0 skipped; break 33,976/33,976; on 33,964 calls, 0 mismatches. Fresh replay capture passed 16/16 cases; grade R3? with no findings.
 - **Verified on 2026-12-28:** `0x0008C190` (`type_flag_bit_clear`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 11,922 calls, 0 mismatches, 0 skipped; break 11,922/11,922; on 11,918 calls, 0 mismatches. Fresh replay capture passed 14/14 cases; grade R3? with no findings after renaming to avoid the numeric-suffix finding.
+- **Verified on 2026-12-28:** `0x000D4960` (`vec4_multiply_lanes`) passed the formal live gate on `farm_pk_cows` at 300 s: shadow 15,660 calls, 0 mismatches, 0 skipped; break 24,442/24,442; on 15,430 calls, 0 mismatches. Fresh replay capture passed 15/15 cases; grade R3? with no findings.
 - **Still written but not verified:** `0x000956B0` (`listener_queue_of`) builds at R3?, but no replay cases were captured on `farm_scan_cows`, `farm_from_title`, or `farm_jetpack`, including caller-aware and nested-capture attempts; live verification has not run.
 - **Still written but not verified:** `0x00076DA0` (`embedded_child_address`) builds at R3?, but the `farm_from_title` capture completed all 23 steps with zero target cases; the older coverage count is not verification and no live run was accepted.
 - **Still written but not verified:** `0x00081C80` (`special_value_lookup`) builds at R3?, but its `farm_pk_cows` capture recorded zero target cases; the combined coverage ranking was from another route, so no live run was accepted.
