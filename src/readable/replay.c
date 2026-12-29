@@ -42,6 +42,32 @@
  * and needs the live shadow run instead. A rare path the sample never took is
  * not checked: the live batch run (tools/readable_check.py) stays the gate.
  */
+#ifdef _WIN32
+/* Replay needs fork, mmap and shared mappings, none of which are available in
+ * the MinGW build.  Keep the entry points so the registry and main still link;
+ * capture executes the lifted routine and replay reports an explicit error. */
+#include "readable.h"
+#include <stdio.h>
+
+extern const ReadableRoutine *dah_readable_routine_at(int i);
+
+void dah_readable_capture_call(int i)
+{
+    dah_readable_routine_at(i)->lifted();
+}
+
+guest_fn dah_replay_capture_lookup(uint32_t va)
+{
+    (void)va;
+    return 0;
+}
+
+int dah_readable_replay_main(void)
+{
+    fprintf(stderr, "Warning: [REPLAY] capture/replay requires POSIX mmap and fork; not available on Windows\n");
+    return 2;
+}
+#else
 #define _GNU_SOURCE
 #include "readable.h"
 
@@ -744,3 +770,4 @@ int dah_readable_replay_main(void)
     }
     return all_pass ? 0 : 1;
 }
+#endif

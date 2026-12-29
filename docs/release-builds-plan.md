@@ -1,4 +1,4 @@
-# Release builds: Linux, Windows, macOS with nothing to install
+# Release builds: Linux, Windows, macOS and Android VR with nothing to install
 
 Goal: one download per platform that runs on a clean machine. The player needs
 only:
@@ -245,6 +245,16 @@ would mean reworking those guards.
 - [ ] **Package**: a `.zip` with the stripped `.exe`, the licences and a README.
       Unsigned `.exe`s trip SmartScreen ("unknown publisher"); code signing is
       optional and costs money.
+
+## Android VR
+
+The release workflow builds the arm64 VR app in `tools/android/Containerfile`,
+signs it with the repository's release key, and attaches `app-vr-release.apk`
+to the GitHub release. The keystore and passwords are GitHub Actions secrets;
+the workflow decodes the keystore only in a temporary directory. The local
+`tools/android/apk.sh --vr --release` command still produces an unsigned APK
+for you to sign yourself. The debug APK remains available from the `android-vr`
+workflow. APKs are checked for game/disc data by `tools/android/check_apk.py`.
 
 ## Browser (static site; issues 028, 056)
 

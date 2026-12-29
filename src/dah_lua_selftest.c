@@ -24,6 +24,15 @@
  * Calling conventions are the executable's (MSVC LTCG): L in ecx, the next
  * argument in edx, the rest on the stack.
  */
+#ifdef _WIN32
+/* Directory enumeration with scandir/alphasort is POSIX-only.  This is a
+ * debug hook; leave it disarmed and preserve the original lua_open if called. */
+#include <stdio.h>
+
+void sub_00192480(void);
+int dah_lua_selftest_armed(void) { return 0; }
+void dah_lua_selftest_open(void) { sub_00192480(); }
+#else
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -194,3 +203,4 @@ void dah_lua_selftest_open(void)
     g_ebx = ebx; g_esi = esi; g_edi = edi; g_ebp = ebp; g_seh_ebp = seh;
     g_eax = game_L;
 }
+#endif

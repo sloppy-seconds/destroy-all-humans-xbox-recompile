@@ -39,8 +39,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 #include <time.h>
 
 /* The lifted reference versions. */
@@ -8685,6 +8687,18 @@ static __thread int s_full_busy;
 
 static int full_snap_open(void)
 {
+#ifdef _WIN32
+    /* The whole-memory snapshot needs POSIX mmap/mprotect.  Do not pretend a
+     * comparison happened: run the lifted routine, as an exhausted snapshot
+     * budget does, and say why this debug mode is unavailable. */
+    static int said;
+    if (!said) {
+        said = 1;
+        fprintf(stderr, "[READABLE] shadow-all requires POSIX mmap; using the lifted routine on Windows\n");
+    }
+    s_full_budget = 0;
+    return 0;
+#else
     if (s_full_scratch)
         return s_full_budget > 0 && !s_full_busy;
     {
@@ -8723,6 +8737,7 @@ static int full_snap_open(void)
                 "first %d calls per routine\n", s_full_size >> 20, s_full_budget);
     }
     return s_full_budget > 0 && !s_full_busy;
+#endif
 }
 
 static void shadow_call_all(int i)

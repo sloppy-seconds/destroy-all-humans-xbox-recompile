@@ -25,6 +25,7 @@ ALLOWED = [  # pattern, size limit
     (r"lib/arm64-v8a/libmain\.so", 60 * MB),
     (r"lib/arm64-v8a/libopenxr_loader\.so", 20 * MB),      # Khronos's, vr flavour only
     (r"META-INF/[\w./-]+\.(SF|RSA|MF|version|properties)", MB),
+    (r"META-INF/version-control-info\.textproto", MB),
     (r"DebugProbesKt\.bin|kotlin/[\w./-]+\.kotlin_builtins", MB),
 ]
 MAGIC = {

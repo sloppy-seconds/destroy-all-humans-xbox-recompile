@@ -21,6 +21,10 @@ Needs podman, and `src/recomp/gen` like every build. Output, each checked by
 
     android/apk/app-flat-debug.apk
     android/apk/app-vr-debug.apk
+    android/apk/app-vr-release-unsigned.apk  # tools/android/apk.sh --vr --release
+
+GitHub Actions release builds sign the APK as `android/apk/app-vr-release.apk`;
+the local `--release` command above leaves it unsigned.
 
 **Terms.** The first run builds the image, and that accepts Google's *Android Software
 Development Kit License Agreement* (https://developer.android.com/studio/terms), which covers

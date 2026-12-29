@@ -1,6 +1,6 @@
-# Release builds for Linux, Windows and macOS.
+# Release builds for Linux, Windows, macOS and Android VR.
 #
-# Publishing a GitHub release builds all three and attaches them to it. Run it
+# Publishing a GitHub release builds all four and attaches them to it. Run it
 # by hand (Actions -> release -> Run workflow) to get the same archives as
 # workflow artifacts without a release.
 #
@@ -134,3 +134,74 @@ jobs:
         if: github.event_name == 'release'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: gh release upload "$VERSION" "$PKG" --clobber
+
+  android-vr:
+    # Build and sign the headset app using the repository's release key.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out source and pinned toolkit
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Build Android builder image
+        run: docker build --tag dah-android-builder --file tools/android/Containerfile tools/android
+      - name: Build VR release APK
+        run: |
+          mkdir -p "$RUNNER_TEMP/dah-android-cache"
+          docker run --rm \
+            --volume "$PWD:/src" \
+            --volume "$RUNNER_TEMP/dah-android-cache:/cache" \
+            --workdir /src \
+            --env HOME=/cache \
+            --env GRADLE_USER_HOME=/cache/gradle \
+            --env ANDROID_USER_HOME=/cache/android \
+            --env VARIANT=Release \
+            --env JOBS="$(nproc)" \
+            dah-android-builder bash tools/android/ci.sh
+      - name: Sign VR release APK
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          : "${ANDROID_KEYSTORE:?missing ANDROID_KEYSTORE secret}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?missing ANDROID_KEYSTORE_PASSWORD secret}"
+          : "${ANDROID_KEY_PASSWORD:?missing ANDROID_KEY_PASSWORD secret}"
+          : "${ANDROID_KEY_ALIAS:?missing ANDROID_KEY_ALIAS secret}"
+          key_dir="$RUNNER_TEMP/dah-release-key"
+          mkdir -p "$key_dir"
+          chmod 700 "$key_dir"
+          trap 'rm -f "$key_dir/dah-release.jks"; rmdir "$key_dir" 2>/dev/null || true' EXIT
+          printf '%s' "$ANDROID_KEYSTORE" | base64 --decode > "$key_dir/dah-release.jks"
+          chmod 600 "$key_dir/dah-release.jks"
+          docker run --rm \
+            --volume "$PWD:/src" \
+            --volume "$key_dir:/signing-key:ro" \
+            --workdir /src \
+            --env ANDROID_KEYSTORE_PASSWORD \
+            --env ANDROID_KEY_PASSWORD \
+            --env ANDROID_KEY_ALIAS \
+            dah-android-builder bash -c '
+              set -euo pipefail
+              apksigner sign \
+                --ks /signing-key/dah-release.jks \
+                --ks-key-alias "$ANDROID_KEY_ALIAS" \
+                --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+                --key-pass env:ANDROID_KEY_PASSWORD \
+                --out android/apk/app-vr-release.apk \
+                android/apk/app-vr-release-unsigned.apk
+              apksigner verify --print-certs android/apk/app-vr-release.apk
+              python3 tools/android/check_apk.py android/apk/app-vr-release.apk
+            '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-vr
+          path: android/apk/app-vr-release.apk
+          if-no-files-found: error
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release upload "$VERSION" android/apk/app-vr-release.apk --clobber

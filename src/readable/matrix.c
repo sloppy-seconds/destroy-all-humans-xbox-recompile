@@ -603,7 +603,6 @@ typedef struct {
 } IndexedShapeDescriptor;
 typedef struct { uint32_t elements; } IndexedShapeSource;
 typedef struct { uint8_t header[8]; uint32_t table; } IndexedShapeTableOwner;
-typedef struct { int16_t selectors[]; } IndexedShapeSelectorTable;
 
 static void shape_xor_quat(Quat *out, const Quat *a, const Quat *mask)
 {
@@ -662,8 +661,10 @@ static uint32_t indexed_shape_transform(uint32_t self, uint32_t arg_slot)
         uint32_t source_va = source->elements;
         IndexedShapeElement *elements = GUEST(IndexedShapeElement, source_va);
         IndexedShapeTableOwner *owner = GUEST(IndexedShapeTableOwner, desc->table_owner);
-        IndexedShapeSelectorTable *table = GUEST(IndexedShapeSelectorTable, owner->table);
-        int16_t selector = table->selectors[index];
+        /* The selector table is guest memory, not a C object with a flexible
+         * array (which Clang rejects when the struct has no named member). */
+        int16_t selector = *GUEST(int16_t,
+                                  owner->table + index * (uint32_t)sizeof(int16_t));
         IndexedShapeElement *out = GUEST(IndexedShapeElement, desc->destination);
         out = &out[index];
         if (selector == -1)
