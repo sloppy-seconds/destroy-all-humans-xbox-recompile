@@ -1,6 +1,6 @@
 # Current state (2026-12-29)
 
-Branch `main`, local, not pushed. What is needed: `issues/`.
+Branch `main`. What is needed: `issues/`.
 
 ## VR on the Quest
 
@@ -12,8 +12,7 @@ Branch `main`, local, not pushed. What is needed: `issues/`.
 - **The PC with the headset's shared changes**: `farm_from_title`, 110 s, no window, 2x and MSAA 4, one run each: 61.3 s of processor time
   before, 56.2 after, 54.3 the second time, when 85 pipelines were made ahead in 0.1 s and none inside a frame (8 the first time).
   The picture has not been compared again. What is left to check: issue 066.
-- The toolkit commits are on `feat/android` in the submodule, local like `feat/wasm-runtime` under it.
-  **Both must be on the fork before this repository is pushed.**
+- The toolkit commits (including `feat/wasm-runtime` and `feat/android`) are on `main` (`8ff133d`) on the `sloppy-seconds/xboxrecomp` fork.
 - Open: a crash in DirectSound's voice list, not from this work (issue 065).
 
 ## Readable C
